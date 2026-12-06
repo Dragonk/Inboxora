@@ -37,6 +37,7 @@ function loadMainProcess() {
   };
   const app = {
     setName() {},
+    setAppUserModelId() {},
     requestSingleInstanceLock: () => false,
     quit() {},
     on() {},
@@ -172,6 +173,8 @@ test('resetHost is limited to the app and setup pages', async () => {
     const handler = proc.handlers.get('inboxora:resetHost');
     for (const [name, makeEvent] of untrustedEvents(proc)) {
       await assertUntrusted(handler, makeEvent(), [], `inboxora:resetHost (${name})`);
+      const config = JSON.parse(fs.readFileSync(path.join(proc.userData, 'inboxora-host.json'), 'utf8'));
+      assert.equal(config.host, HOST, `inboxora:resetHost must keep the host for ${name}`);
     }
 
     await handler(proc.event());
