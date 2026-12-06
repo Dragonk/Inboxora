@@ -38,8 +38,12 @@ test('offline browser and desktop use the same native translations without execu
 test('desktop locale IPC is owned by the configured main frame and refreshes all native launch surfaces', () => {
   const main = fs.readFileSync(path.join(__dirname,'../electron/main.cjs'),'utf8');
   const setter = main.slice(main.indexOf("ipcMain.handle('inboxora:language:set'"), main.indexOf("ipcMain.handle('inboxora:getHost'"));
+  const classifier = main.slice(main.indexOf('function classifyIpcSender'), main.indexOf('function assertTrustedAppSender'));
   assert.match(setter,/assertTrustedAppSender\(event\)/);
-  assert.match(setter,/event\.senderFrame !== mainWindow\.webContents\.mainFrame/);
+  // The main-frame restriction is shared by every privileged channel; only the
+  // configured application document may pass it.
+  assert.match(classifier,/frame !== mainWindow\.webContents\.mainFrame/);
+  assert.match(classifier,/classifyDocumentTrust\(/);
   assert.match(setter,/setupMenu\(\); refreshTrayMenu\(\); setupDockMenu\(\); setupTaskbarTasks\(\)/);
   for (const route of ['new-mail','open-calendar','open-contacts','sync']) assert.ok(main.includes(`'${route}'`));
   assert.match(main,/id: randomUUID\(\)/);
