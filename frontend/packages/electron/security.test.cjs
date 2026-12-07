@@ -43,6 +43,61 @@ test('matches configured hosts by exact origin instead of string prefix', () => 
   assert.equal(security.isSameOrigin('https://mail.example.com', 'https://mail.example.com:444'), false);
 });
 
+test('classifies IPC documents by configured origin and bundled setup pages', () => {
+  const localPages = [
+    'file:///opt/inboxora/native-shell/index.html',
+    'file:///opt/inboxora/native-shell/host-unavailable.html',
+  ];
+  const base = { host: 'https://mail.example.com', localPageUrls: localPages };
+
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'https://mail.example.com', frameUrl: 'https://mail.example.com/inbox' }),
+    'app',
+  );
+  // Electron can report a "null" origin for a frame; the URL is the fallback.
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'null', frameUrl: 'https://mail.example.com/inbox' }),
+    'app',
+  );
+
+  // The OIDC identity-provider document shares the same webContents, so only the
+  // exact configured origin may be trusted.
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'https://idp.example.test', frameUrl: 'https://idp.example.test/authorize' }),
+    'untrusted',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'https://mail.example.com.attacker.test', frameUrl: 'https://mail.example.com.attacker.test/' }),
+    'untrusted',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'https://mail.example.com:444', frameUrl: 'https://mail.example.com:444/' }),
+    'untrusted',
+  );
+
+  // The bundled setup pages keep working before any host is configured.
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'file://', frameUrl: localPages[0] }),
+    'local',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ host: null, frameOrigin: 'file://', frameUrl: localPages[1], localPageUrls: localPages }),
+    'local',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ host: null, frameOrigin: 'https://mail.example.com', frameUrl: 'https://mail.example.com/' }),
+    'untrusted',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'file://', frameUrl: 'file:///tmp/evil.html' }),
+    'untrusted',
+  );
+  assert.equal(
+    security.classifyDocumentTrust({ ...base, frameOrigin: 'null', frameUrl: 'about:blank' }),
+    'untrusted',
+  );
+});
+
 test('navigation policy allows configured-origin pages and a bounded OIDC redirect chain', () => {
   const policy = security.createNavigationPolicy(() => 'https://mail.example.com', { oidcTimeoutMs: 60_000 });
 

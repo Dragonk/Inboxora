@@ -101,7 +101,7 @@ export async function processEml(input: ProcessingInput, ceilings = { parts: 100
           if (size > byteLimit || total > byteLimit) throw new AttachmentProcessingError('LIMIT');
           if (input.action === 'eml-part' && index === input.index) chunks.push(chunk);
         }
-      } finally { part.release(); }
+      } finally { part.release?.(); }
       activeContent = undefined;
       const item = { index, filename: part.filename || 'attachment', type: part.contentType, size };
       attachments.push(item);

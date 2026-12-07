@@ -9,6 +9,7 @@ const https = require('https');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const {
+  classifyDocumentTrust,
   createNavigationPolicy,
   hasMatchingMacTeam,
   hasMatchingWindowsPublisher,
@@ -38,6 +39,10 @@ const {
 } = require('./desktop-settings.cjs');
 
 const CONFIG_FILE = 'inboxora-host.json';
+const INTERNAL_PAGE_URLS = [
+  pathToFileURL(path.join(__dirname, '..', 'native-shell', 'index.html')).toString(),
+  pathToFileURL(path.join(__dirname, '..', 'native-shell', 'host-unavailable.html')).toString(),
+];
 const UPDATE_STATUS_CHANNEL = 'inboxora:updates:status';
 const UPDATE_RELEASE_URL = 'https://api.github.com/repos/Dragonk/Inboxora/releases/latest';
 
@@ -1991,10 +1996,7 @@ function createWindow() {
   registerWindowAccelerators(mainWindow.webContents);
 
   const navigationPolicy = createNavigationPolicy(readHost);
-  const internalPages = new Set([
-    pathToFileURL(path.join(__dirname, '..', 'native-shell', 'index.html')).toString(),
-    pathToFileURL(path.join(__dirname, '..', 'native-shell', 'host-unavailable.html')).toString(),
-  ]);
+  const internalPages = new Set(INTERNAL_PAGE_URLS);
   const guardNavigation = (event, url, kind) => {
     if (internalPages.has(url)) {
       navigationPolicy.reset();
@@ -2116,58 +2118,61 @@ function isTrustedIpcSender(event) {
   return event.sender === mainWindow.webContents;
 }
 
+function senderFrameOf(event) {
+  try {
+    return event.senderFrame;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Stricter check for the channels the Inboxora UI owns.
+ * Classifies the document that sent an IPC message.
  *
  * `event.sender === mainWindow.webContents` is not enough: the same webContents
- * also hosts the local setup page and, while the navigation policy is in its
+ * also hosts the local setup pages and, while the navigation policy is in its
  * OIDC window, an identity-provider document. Those documents share the sender,
  * so the frame origin has to match the configured Inboxora host as well.
  */
+function classifyIpcSender(event) {
+  if (!isTrustedIpcSender(event)) return 'untrusted';
+
+  const frame = senderFrameOf(event);
+  if (!frame || frame !== mainWindow.webContents.mainFrame) return 'untrusted';
+
+  return classifyDocumentTrust({
+    host: readHost(),
+    frameOrigin: frame.origin,
+    frameUrl: frame.url,
+    localPageUrls: INTERNAL_PAGE_URLS,
+  });
+}
+
 function assertTrustedAppSender(event) {
-  if (!isTrustedIpcSender(event)) {
-    throw new Error('Untrusted IPC sender');
-  }
-
-  let frame = null;
-  try {
-    frame = event.senderFrame;
-  } catch {
-    frame = null;
-  }
-  if (!frame) throw new Error('Untrusted IPC sender');
-
-  const host = readHost();
-  if (!host) throw new Error('Untrusted IPC sender');
-
-  const origin = typeof frame.origin === 'string' && frame.origin && frame.origin !== 'null'
-    ? frame.origin
-    : (typeof frame.url === 'string' ? frame.url : '');
-
-  if (!origin || !isSameOrigin(host, origin)) {
-    throw new Error('Untrusted IPC sender');
-  }
+  if (classifyIpcSender(event) !== 'app') throw new Error('Untrusted IPC sender');
 }
 
-function assertTrustedIpcSender(event) {
-  if (!isTrustedIpcSender(event)) {
-    throw new Error('Untrusted IPC sender');
-  }
+// Host configuration is also writable from the bundled setup pages before an
+// Inboxora host exists. Remote documents (the OIDC identity provider) are not.
+function assertTrustedSetupOrAppSender(event) {
+  const trust = classifyIpcSender(event);
+  if (trust !== 'app' && trust !== 'local') throw new Error('Untrusted IPC sender');
 }
+
+// The preload script asks this before exposing the native bridge, so the OIDC
+// document never receives an API to call in the first place.
+ipcMain.on('inboxora:bridge:trusted', (event) => {
+  event.returnValue = classifyIpcSender(event) !== 'untrusted';
+});
 
 // Read-only setup metadata may also be read by the two bundled local pages.
 // Writes belong exclusively to the authenticated application's top-level frame.
 ipcMain.handle('inboxora:language:get', (event) => {
-  assertTrustedIpcSender(event);
-  const frame = event.senderFrame;
-  if (!frame || frame !== mainWindow.webContents.mainFrame) throw new Error('Untrusted IPC sender');
-  const localPages = ['index.html', 'host-unavailable.html'].map(name => pathToFileURL(path.join(__dirname, '..', 'native-shell', name)).href);
-  if (!localPages.includes(frame.url)) assertTrustedAppSender(event);
+  assertTrustedSetupOrAppSender(event);
   return { language: getNativeLanguage(), theme: getTitlebarTheme() };
 });
 ipcMain.handle('inboxora:language:set', (event, language) => {
   assertTrustedAppSender(event);
-  if (event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error('Untrusted IPC sender');
   if (typeof language !== 'string' || language.length > 24) throw new Error('Invalid language');
   const normalized = normalizeLanguage(language);
   if (readConfig().language !== normalized) {
@@ -2177,9 +2182,13 @@ ipcMain.handle('inboxora:language:set', (event, language) => {
   return { language: normalized };
 });
 
-ipcMain.handle('inboxora:getHost', () => readHost());
+ipcMain.handle('inboxora:getHost', (event) => {
+  assertTrustedSetupOrAppSender(event);
+  return readHost();
+});
 
-ipcMain.handle('inboxora:saveHost', async (_event, host) => {
+ipcMain.handle('inboxora:saveHost', async (event, host) => {
+  assertTrustedSetupOrAppSender(event);
   let normalized;
   try { normalized = normalizeHost(host); }
   catch (error) { throw new Error(nt(String(error?.message || '').includes('Public') ? 'hostHttpsRequired' : 'invalidHost')); }
@@ -2203,12 +2212,14 @@ ipcMain.handle('inboxora:saveHost', async (_event, host) => {
   return normalized;
 });
 
-ipcMain.handle('inboxora:resetHost', () => {
+ipcMain.handle('inboxora:resetHost', (event) => {
+  assertTrustedSetupOrAppSender(event);
   clearHost();
   loadSetup();
 });
 
-ipcMain.handle('inboxora:badge:set-unread-count', (_event, count) => {
+ipcMain.handle('inboxora:badge:set-unread-count', (event, count) => {
+  assertTrustedAppSender(event);
   const unreadCount = Math.max(0, Number.parseInt(count, 10) || 0);
   return setUnreadBadgeCount(unreadCount);
 });
@@ -2280,31 +2291,38 @@ ipcMain.handle('inboxora:titlebar:set-theme', (event, theme) => {
   return { applied: true, theme: persisted, height: TITLEBAR_HEIGHT };
 });
 
-ipcMain.handle('inboxora:updates:check', async (_event, { verbose } = {}) => {
+ipcMain.handle('inboxora:updates:check', async (event, { verbose } = {}) => {
+  assertTrustedAppSender(event);
   return checkForUpdates(verbose);
 });
 
-ipcMain.handle('inboxora:updates:install-downloaded', () => {
+ipcMain.handle('inboxora:updates:install-downloaded', (event) => {
+  assertTrustedAppSender(event);
   return installDownloadedUpdate();
 });
 
-ipcMain.handle('inboxora:updates:install-auto', () => {
+ipcMain.handle('inboxora:updates:install-auto', (event) => {
+  assertTrustedAppSender(event);
   return installDownloadedUpdate();
 });
 
-ipcMain.handle('inboxora:updates:copy-install-command-and-quit', (_event, options) => {
+ipcMain.handle('inboxora:updates:copy-install-command-and-quit', (event, options) => {
+  assertTrustedAppSender(event);
   return copyLinuxUpdateCommandAndQuit(options);
 });
 
-ipcMain.handle('inboxora:updates:open-download', () => {
+ipcMain.handle('inboxora:updates:open-download', (event) => {
+  assertTrustedAppSender(event);
   openDownloadedUpdatePath();
 });
 
-ipcMain.handle('inboxora:native-actions:pending', () => {
+ipcMain.handle('inboxora:native-actions:pending', (event) => {
+  assertTrustedAppSender(event);
   return Array.from(pendingNativeActions.values());
 });
 
-ipcMain.handle('inboxora:native-actions:ack', (_event, id) => {
+ipcMain.handle('inboxora:native-actions:ack', (event, id) => {
+  assertTrustedAppSender(event);
   pendingNativeActions.delete(id);
 });
 

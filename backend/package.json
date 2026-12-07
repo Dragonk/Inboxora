@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
-    "archiver": "^7.0.1",
+    "archiver": "^8.0.0",
     "bcryptjs": "^2.4.3",
     "busboy": "1.6.0",
     "connect-redis": "^7.1.0",
@@ -37,7 +37,7 @@
     "imapflow": "^1.0.162",
     "jose": "^6.2.3",
     "light-my-request": "6.6.0",
-    "mailparser": "3.9.32",
+    "mailparser": "3.15.2",
     "nodemailer": "^10.0.13",
     "office-crypto": "0.1.0",
     "otplib": "^12.0.1",
@@ -78,6 +78,7 @@
   },
   "overrides": {
     "brace-expansion": "^5.0.12",
+    "minimatch": "^11.0.8",
     "postcss": "^8.5.23"
   }
 }
