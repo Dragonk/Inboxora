@@ -165,7 +165,12 @@ export function parseICalendarDate(property: Pick<ICalProperty, 'value' | 'param
     return date && { date, allDay: false, timeZone: null };
   }
   const timeZone = parameters.TZID;
-  if (!timeZone) return null;
+  if (!timeZone) {
+    // RFC 5545 allows a floating time. It names no instant, so it is read as
+    // UTC - the same rule the provider adapters apply to unzoned stamps.
+    const date = utcDate(...numeric);
+    return date && { date, allDay: false, timeZone: null };
+  }
   if (!utcDate(...numeric)) return null;
   let date;
   const zone = zoneFor?.(timeZone);
@@ -175,6 +180,12 @@ export function parseICalendarDate(property: Pick<ICalProperty, 'value' | 'param
       date = ICAL.Time.fromData({ year, month, day, hour, minute, second }, zone).toJSDate();
     } catch { return null; }
   } else date = localDateInTimeZone(...numeric, timeZone);
+  if (!date) {
+    // An unknown TZID degrades to floating time rather than dropping the event.
+    console.warn(`Unknown calendar time zone "${timeZone}"; reading the time as UTC`);
+    const floating = utcDate(...numeric);
+    return floating && { date: floating, allDay: false, timeZone: null };
+  }
   return date && { date, allDay: false, timeZone };
 }
 
@@ -230,6 +241,7 @@ export function parseCalendarEvent(raw: unknown): ParsedICalendarEvent | null {
   const startsAt = parseICalendarDate(startProperty, zoneFor);
   if (!startsAt) return null;
   let endsAt: { date: Date; allDay: boolean; timeZone?: string | null };
+  let implicitEnd = false;
   if (endProperty) {
     const end = parseICalendarDate(endProperty, zoneFor);
     if (!end || end.allDay !== startsAt.allDay) return null;
@@ -240,8 +252,13 @@ export function parseCalendarEvent(raw: unknown): ParsedICalendarEvent | null {
     endsAt = { date: new Date(startsAt.date.getTime() + duration), allDay: startsAt.allDay };
   } else if (startsAt.allDay) {
     endsAt = { date: new Date(startsAt.date.getTime() + 24 * 60 * 60 * 1000), allDay: true, timeZone: null };
-  } else return null;
-  if (endsAt.date <= startsAt.date) return null;
+  } else {
+    // DTEND and DURATION are both optional: a timed event without either is
+    // instantaneous at its start rather than invalid.
+    endsAt = { date: startsAt.date, allDay: false, timeZone: startsAt.timeZone };
+    implicitEnd = true;
+  }
+  if (!implicitEnd && endsAt.date <= startsAt.date) return null;
   const [summary] = named('SUMMARY');
   return {
     uid: uid.value,
