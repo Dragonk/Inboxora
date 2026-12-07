@@ -30,6 +30,7 @@ import { validateHost, resolveForConnection } from '../services/hostValidation.j
 import { createSmtpTransport } from '../services/smtpTransport.js';
 import { getConnectionPolicy } from '../services/connectionPolicy.js';
 import { authLimiterConfig } from '../services/authLimiter.js';
+import { passwordPolicyError } from '../services/passwordPolicy.js';
 import { logAuthEvent } from '../services/authEvents.js';
 import { sendSystemEmail } from '../services/mailer.js';
 import { buildEndSessionUrl } from './oidc.js';
@@ -146,6 +147,10 @@ router.post('/register', authLimiter, async (req, res) => {
   if (hasControlCharacter) {
     return res.status(400).json({ error: 'Username contains invalid characters' });
   }
+  // The same policy as every other place a password is set: registration must
+  // not be the weakest entry point.
+  const registrationPolicyError = passwordPolicyError(password);
+  if (registrationPolicyError) return res.status(400).json({ error: registrationPolicyError });
 
   // Hash before opening the transaction — bcrypt is intentionally slow and we
   // don't want to hold a DB connection open while it runs.
@@ -1223,8 +1228,9 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
 router.post('/reset-password', authLimiter, async (req, res) => {
   const { token, password } = req.body;
   if (!token || typeof token !== 'string') return res.status(400).json({ error: 'Token required' });
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  const resetPolicyError = passwordPolicyError(password);
+  if (resetPolicyError) {
+    return res.status(400).json({ error: resetPolicyError });
   }
 
   const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
