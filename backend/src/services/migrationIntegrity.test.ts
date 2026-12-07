@@ -57,6 +57,16 @@ describe('migration integrity', () => {
     expect(sql).not.toContain('UPDATE email_accounts');
   });
 
+  it('indexes the retention prune by age instead of the sync columns', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0176_retention_prune_indexes.sql'), 'utf8');
+    for (const predicate of [
+      'ON conversation_rebuild_audit (created_at)',
+      'ON conversation_ingest_failures (created_at) WHERE resolved_at IS NOT NULL',
+      'ON conversation_ingest_failures (created_at) WHERE resolved_at IS NULL AND attempts >= 50',
+      "ON domain_outbox (updated_at) WHERE status = 'done'",
+    ]) expect(sql).toContain(predicate);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');
