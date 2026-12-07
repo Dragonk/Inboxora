@@ -149,12 +149,11 @@ describe('snooze wakeup on a Gmail API account', () => {
     // IMAP_ACCOUNT_CHANGED and kept the snooze record alive forever.
     expect(imapMove).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
-    // The confirmed flag write already recounted the destination folder, so the
-    // tail must not add its unread a second time. Exactly one delta per folder.
-    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
-      [ACCOUNT_ID, 'Snoozed', -1, -1],
-      [ACCOUNT_ID, 'INBOX', 1, 0],
-    ]);
+    // Gmail counts have exactly one mechanism: a row recount in the transaction
+    // that drops the record, never incremental deltas.
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledWith(expect.anything(), ACCOUNT_ID);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
   it('keeps the snooze record when Gmail does not confirm the move', async () => {
@@ -164,6 +163,7 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(false);
+    expect(mocks.refreshGmailFolderCounts).not.toHaveBeenCalled();
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
@@ -257,25 +257,20 @@ describe('snooze wakeup on a Gmail API account', () => {
     expect(snoozeDeleted()).toBe(false);
     // The marker is not written by the catch: it committed with the move projection.
     expect(snoozeRemarked()).toBeUndefined();
-    // The move's folder deltas are applied exactly once, including the unread the
-    // message already carries into the destination.
-    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
-      [ACCOUNT_ID, 'Snoozed', -1, -1],
-      [ACCOUNT_ID, 'INBOX', 1, 1],
-    ]);
+    // The catch reconciles the folders from the rows instead of guessing deltas.
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
-  it('does not add a destination unread for a message that was read before the move', async () => {
+  it('recounts the folder on a failed unread write whatever the message read state', async () => {
     due = { ...dueRow, is_read: true };
     mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
     mocks.pushGmailMessageFlag.mockRejectedValue(new Error('journal unavailable'));
 
     await manager._runSnoozeWakeup();
 
-    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
-      [ACCOUNT_ID, 'Snoozed', -1, 0],
-      [ACCOUNT_ID, 'INBOX', 1, 0],
-    ]);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
   it('resumes the existing unread intent instead of enqueueing another one', async () => {
@@ -329,31 +324,31 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     await manager._runSnoozeWakeup();
 
-    // The tail stopped at the failed delete, so no delta was applied.
+    // The recount and the delete share one transaction, so nothing is trusted
+    // from a cycle whose delete failed.
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
-    expect(mocks.refreshGmailFolderCounts).not.toHaveBeenCalled();
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
 
-    // The move marker committed with the move, so the retry finishes cleanup by
-    // reconciling the counts instead of trusting that the deltas ran.
+    // The move marker committed with the move, so the retry reconciles again
+    // instead of assuming the previous recount landed.
     due = { ...dueRow, snoozed_folder: 'INBOX' };
     await manager._runSnoozeWakeup();
 
     expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(1);
-    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(2);
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
-  it('adds the unread delta when the flag write is only deferred', async () => {
+  it('recounts the folder whatever the flag outcome is', async () => {
     mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
     mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'pending' });
 
     await manager._runSnoozeWakeup();
 
     expect(snoozeDeleted()).toBe(true);
-    // No publish() recount ran, so the tail still has to count the unread.
-    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
-      [ACCOUNT_ID, 'Snoozed', -1, -1],
-      [ACCOUNT_ID, 'INBOX', 1, 1],
-    ]);
+    // A pending flag write is finished by the worker later; the counts are not
+    // inferred from its outcome in either direction.
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 });
