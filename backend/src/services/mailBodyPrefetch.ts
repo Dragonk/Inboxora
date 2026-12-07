@@ -67,14 +67,20 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
   if (!ids.length) return;
   active.add(account.id);
   const client = await pool.connect().catch(error => { active.delete(account.id); throw error; });
+  const transport = account.mail_transport || 'imap_smtp';
+  const native = transport === 'gmail_api' || transport === 'microsoft_graph';
+  let claimed: PrefetchMessage[];
   try {
+    // The lock, the account check and the claim are one short transaction. Holding
+    // the session lock through the provider calls pinned a pool connection (max 20)
+    // for as long as the provider took; the claim marks the messages, so a second
+    // stream picks different ones instead of duplicating work.
+    await client.query('BEGIN');
     const limit = await readMailPrefetchLimit(client);
-    if (limit === 0) return;
+    if (limit === 0) { await client.query('COMMIT'); return; }
     const candidates = [...new Set(ids)].slice(0, limit);
-    const lock = await client.query<{ ok: boolean }>('SELECT pg_try_advisory_lock(hashtext($1), 147) AS ok', [`mail-body-prefetch:${account.id}`]);
-    if (!lock.rows[0].ok) return;
-    const transport = account.mail_transport || 'imap_smtp';
-    const native = transport === 'gmail_api' || transport === 'microsoft_graph';
+    const lock = await client.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext($1), 147) AS ok', [`mail-body-prefetch:${account.id}`]);
+    if (!lock.rows[0].ok) { await client.query('COMMIT'); return; }
     const owned = await client.query(`SELECT 1 FROM email_accounts a
       WHERE a.id=$1 AND a.user_id=$2 AND a.enabled=true
         AND COALESCE(a.mail_transport,'imap_smtp')=$3
@@ -83,7 +89,7 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
         AND ($5::boolean=false OR EXISTS (SELECT 1 FROM provider_connections pc
           WHERE pc.id=a.provider_connection_id AND pc.user_id=a.user_id AND pc.status='active'))`,
     [account.id,account.user_id,transport,account.provider_connection_id ?? null,native]);
-    if (!owned.rows.length) return;
+    if (!owned.rows.length) { await client.query('COMMIT'); return; }
     const messages = await client.query<PrefetchMessage>(`UPDATE messages SET body_prefetch_after=NOW()+INTERVAL '5 minutes'
       WHERE id IN (SELECT id FROM messages WHERE account_id=$1 AND id=ANY($2::uuid[]) AND is_deleted=false
         AND body_html IS NULL AND body_text IS NULL
@@ -95,8 +101,16 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
     // UPDATE ... RETURNING does not promise list order. Warm the first visible
     // messages first, rather than letting a larger batch reorder the reader's wait.
     const rank = new Map(candidates.map((id, index) => [id, index]));
-    messages.rows.sort((a,b) => rank.get(a.id)! - rank.get(b.id)!);
-    for (const message of messages.rows) {
+    claimed = messages.rows.sort((a,b) => rank.get(a.id)! - rank.get(b.id)!);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  try {
+    for (const message of claimed) {
       try {
         const body = await read(message);
         if (!body) continue;
@@ -108,7 +122,7 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
         if (!html && !text && !body.gmailComplete) continue;
         // Fence late completion by tenant, provider binding and row version;
         // never overwrite a body a foreground reader has already populated.
-        await client.query(`UPDATE messages m SET body_html=$1,body_text=$2,
+        await pool.query(`UPDATE messages m SET body_html=$1,body_text=$2,
           attachments=COALESCE($3::jsonb,m.attachments),
           graph_reader_body_complete=CASE WHEN $14 THEN true ELSE graph_reader_body_complete END,
           gmail_reader_body_complete=CASE WHEN $4 THEN true ELSE gmail_reader_body_complete END,
@@ -124,7 +138,7 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
         [html,text,attachments,body.gmailComplete===true,snippetFromBody(text ?? '',html),message.id,account.id,account.user_id,
           transport,account.provider_connection_id ?? null,message.provider_message_id,message.row_version,native,body.graphComplete===true]);
       } catch (error) {
-        await client.query('UPDATE email_accounts SET body_prefetch_after=NOW()+$3*INTERVAL \'1 second\' WHERE id=$1 AND user_id=$2',
+        await pool.query('UPDATE email_accounts SET body_prefetch_after=NOW()+$3*INTERVAL \'1 second\' WHERE id=$1 AND user_id=$2',
           [account.id,account.user_id,prefetchRetrySeconds(error)]);
         console.warn('Visible body prefetch paused:', toAppError(error).code ?? 'READ_FAILED');
         break;
@@ -132,6 +146,5 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
     }
   } finally {
     active.delete(account.id);
-    client.release(true); // release the account advisory lock even after an error
   }
 }
