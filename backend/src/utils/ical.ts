@@ -180,12 +180,6 @@ export function parseICalendarDate(property: Pick<ICalProperty, 'value' | 'param
       date = ICAL.Time.fromData({ year, month, day, hour, minute, second }, zone).toJSDate();
     } catch { return null; }
   } else date = localDateInTimeZone(...numeric, timeZone);
-  if (!date) {
-    // An unknown TZID degrades to floating time rather than dropping the event.
-    console.warn(`Unknown calendar time zone "${timeZone}"; reading the time as UTC`);
-    const floating = utcDate(...numeric);
-    return floating && { date: floating, allDay: false, timeZone: null };
-  }
   return date && { date, allDay: false, timeZone };
 }
 

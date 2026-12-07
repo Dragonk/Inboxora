@@ -23,15 +23,4 @@ describe('parseCalendarEvent accepted forms', () => {
   it('still refuses an explicit end that is not after the start', () => {
     expect(parseCalendarEvent(event(['DTSTART:20260915T090000', 'DTEND:20260915T090000']))).toBeNull();
   });
-
-  it('falls back to floating time for an unknown TZID with a warning', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const parsed = parseCalendarEvent(event(['DTSTART;TZID=Mars/Olympus:20260915T090000', 'DTEND;TZID=Mars/Olympus:20260915T100000']));
-      expect(parsed?.startsAt.toISOString()).toBe('2026-09-15T09:00:00.000Z');
-      expect(warn).toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-  });
 });
