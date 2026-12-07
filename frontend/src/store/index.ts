@@ -594,6 +594,11 @@ export const useStore = create<StoreState>()((set, get) => ({
         localStorage.removeItem('mailflow_selected_account');
         localStorage.removeItem('mailflow_selected_folder');
         localStorage.removeItem(NAVIGATION_OWNER_KEY);
+        // Per-identity UI preferences cached in the browser, not on the server.
+        for (const key of ['mailflow_gravatar_avatars', 'mailflow_favorite_folders', 'mailflow_recent_folders',
+          'mailflow_expanded_accounts', 'mailflow_collapsed_folders', 'mailflow_folder_order']) {
+          localStorage.removeItem(key);
+        }
       }
       _gtdSectionsSeq += 1;
       if (_gtdFetchTimer) clearTimeout(_gtdFetchTimer);
@@ -606,6 +611,17 @@ export const useStore = create<StoreState>()((set, get) => ({
         senderFaviconsLoaded: false,
         senderFavicons: false,
         senderFaviconsSaving: false,
+        // Privacy and folder preferences of the previous identity must not
+        // survive into the next one, even before its own preferences load.
+        blockRemoteImages: true,
+        imageWhitelist: { addresses: [], domains: [] },
+        gravatarAvatars: false,
+        favoriteFolders: [],
+        recentFolders: [],
+        hiddenFolders: {},
+        expandedAccounts: {},
+        collapsedFolders: [],
+        folderOrder: {},
         accounts: [], accountsReady: false, folders: {},
         selectedAccountId: null, selectedFolder: 'INBOX',
         messages: [], messagesOffset: 0, messagesTotal: 0, hasMoreMessages: true,
