@@ -1,6 +1,80 @@
 # Development changes - unreleased
 
-There are no unreleased changes after **4.4.6**.
+Not released yet. This page collects the changes that will become the release notes of the next
+release.
 
-For the current stable release, see [Release notes 4.4.6](Release-notes-4.4.6.md). Older
-versions are listed in [Archive](Archive.md).
+[Downloads](https://github.com/Dragonk/Inboxora/releases) -
+[Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
+[Upgrading](Upgrading.md)
+
+## Frontend dependency security patch
+
+The frontend production dependencies are patched for the advisories that made the
+`npm audit --omit=dev --audit-level=high` CI gate fail. There are no application changes and no
+version bump in this patch.
+
+## Backend dependency security patch
+
+The backend production dependencies are patched for the advisories that made the
+`npm audit --omit=dev --audit-level=high` CI gate fail. `npm audit --omit=dev` reports no
+vulnerabilities after the patch. The only code changes are the call sites the dependency upgrades
+required; there is no application version bump.
+
+## Security
+
+- `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed
+  (nested `<form>` and orphaned end tags).
+- `i18next` 26.0.8 -> 26.7.2: `deepExtend` recursed into inherited built-ins, allowing shared
+  built-in objects to be corrupted (denial of service).
+- `react-router-dom` 7.18.4 -> 7.18.7: `react-router` advisories for a denial of service during
+  SSR route-manifest path expansion and prototype pollution through the vendored turbo-stream
+  deserializer.
+- `mermaid` 11.17.2 -> 12.2.0: mermaid 11 pinned `katex ^0.16`, which is affected by a
+  trust-restriction bypass through existing prototype pollution; mermaid 12.2.0 depends on
+  `katex ^0.18`. The package is pinned exactly (no caret) because mermaid 12.3.0 removed
+  `[ ] ( ) { } |` from flowchart edge IDs, so diagrams such as `A e[1]@--> B` would no longer
+  parse.
+- `ws` 8.21.0 -> 8.23.1: memory exhaustion through unbounded automatic pong responses.
+- `cross-spawn` 7.0.6 -> 7.1.2: command injection on Windows when spawning batch files or
+  arguments containing backslashes before a quote.
+- `@hono/node-server` 2.1.3 -> 2.1.11 and `hono` 4.13.12 -> 4.13.23: a backslash in the request
+  path bypassing path-based access control at a reverse proxy, a process crash on an unhandled
+  `ECONNRESET` during WebSocket upgrade, and mount/router middleware, CSRF, form-validator and
+  CSS-helper issues.
+- `fast-xml-parser` 5.10.1 -> 5.12.1: quadratic-time (ReDoS-class) denial of service while
+  validating XML.
+- `archiver` 7.0.1 -> 8.0.0: archiver 7 pulled the vulnerable `glob`/`minimatch` chain through
+  `archiver-utils`; archiver 8 uses `readdir-glob`, whose `minimatch ^10` dependency is overridden
+  to `^11.0.8` to clear the remaining minimatch advisories (globparts amplification and
+  `minimatch.escape()` mismatch). The lockfile marks `minimatch` as a production dependency so
+  `npm ci --omit=dev` keeps it for `readdir-glob`. The attachment ZIP route now loads the named
+  `ZipArchive` export with a dynamic import (archiver 8 no longer provides the callable default
+  export) and constructs it; the dynamic import also keeps the backend starting on the whole
+  declared Node range (`>=22 <23`), including 22.0-22.11 where `require()` of an ES module is not
+  enabled by default. The ZIP output is unchanged.
+- `mailparser` 3.9.32 -> 3.15.2: it now bundles `nodemailer` 10.6.3 instead of 10.0.13, fixing
+  addressparser advisories where a nested comment, a semicolon in a quoted string or a `>` in a
+  quoted local part could turn display text into a recipient. The package now ships its own types,
+  in which `AttachmentStream.release` is nullable after use, so Inboxora calls it optionally.
+
+## Known safe limitations
+
+- `mermaid` stays at 12.2.0 until the bracketed edge-ID syntax is restored upstream or the
+  diagrams are migrated; the mermaid API used by Inboxora (`initialize`/`render`) is unchanged.
+- `minimatch` is forced to `^11.0.8` for `readdir-glob` through an npm override even though
+  `readdir-glob` declares `^10.2.2`; the archiver directory-walk path was exercised separately and
+  works with minimatch 11.
+- No database migration, configuration change or application version change is part of this
+  patch.
+
+## Validation
+
+- Frontend and backend `npm audit --omit=dev --audit-level=high` report no vulnerabilities.
+- Frontend typecheck, lint, the full unit suite (3969 passed), the i18n suite (2699 passed) and the
+  production build passed.
+- The Mermaid attachment e2e test passed against the built app, and `mermaid.parse` accepts
+  `flowchart TD\nA e[1]@--> B` on mermaid 12.2.0.
+- Backend typecheck, lint, the full unit suite (4366 passed, 819 skipped) and the production build
+  passed; the attachment ZIP test (`mail.graphBody.test.ts`) passes with archiver 8.
+- In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
+  installed the production tree and `import('archiver')` resolved.
