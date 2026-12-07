@@ -134,7 +134,11 @@ function rateLimit(config: { maxRequests: number; windowMs: number }) {
       res.setHeader('Retry-After', Math.ceil((byAccount?.limited ? byAccount.resetMs : byIp.resetMs) / 1000));
       return res.status(429).json({ error: 'Too many attempts. Please try again later.' });
     }
-    res.locals.resetRateLimit = () => { if (accountKey) void rlReset(accountKey); };
+    // A success clears both buckets. The address bucket would otherwise lock out
+    // everyone behind one NAT (or a test runner) after ten auth requests, while
+    // brute force on ANOTHER account stays bounded by that account's bucket,
+    // which a success here never touches.
+    res.locals.resetRateLimit = () => { void rlReset(`auth:${req.ip}`); if (accountKey) void rlReset(accountKey); };
     next();
   };
 }
