@@ -690,7 +690,10 @@
       "mfaSsoLockedNotice": "Vynucení MFA se nepoužije, pokud je přihlašování heslem vypnuté. Uživatelé se ověřují přes SSO, které spravuje vlastní požadavky MFA.",
       "recoveryEmailTitle": "E-mail pro obnovení",
       "recoveryEmailDesc": "Pokud ztratíte přístup k ověřovací aplikaci, obdržíte přihlašovací kód e-mailem.",
-      "recoveryEmailPh": "uzivatel@example.com"
+      "recoveryEmailPh": "uzivatel@example.com",
+      "recoveryCredentialCurrent": "Současné heslo",
+      "recoveryCredentialTotp": "Dvoufaktorový kód",
+      "recoveryPending": "Ověřovací odkaz byl odeslán na {{email}}. Adresa se aktivuje po jeho otevření."
     },
     "systemEmail": {
       "starttlsOption": "STARTTLS (port 587)",
@@ -3011,5 +3014,14 @@
     "savePermissions": "Uložit oprávnění",
     "permissionsSaved": "Oprávnění integrace byla aktualizována.",
     "operationsDescription": "Nedávné operace MCP jsou zde k dispozici pro kontrolu a diagnostiku."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Potvrzování záložního e-mailu…",
+    "workingDesc": "Chvíli to potrvá.",
+    "doneTitle": "Záložní e-mail potvrzen",
+    "doneDesc": "Tvůj záložní e-mail je aktivní. Můžeš na něj dostávat přihlašovací kódy a obnovit heslo.",
+    "errorTitle": "Záložní e-mail se nepodařilo potvrdit",
+    "errorDesc": "Odkaz je neplatný nebo vypršel. Vyžádej si nový v nastavení.",
+    "backToLogin": "Zpět na přihlášení"
   }
 }
