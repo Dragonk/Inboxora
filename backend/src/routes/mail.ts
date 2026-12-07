@@ -6,9 +6,7 @@ import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/mess
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
 import { Router } from 'express';
 import type { UnifiedInboxAccount } from '../services/unifiedInbox.js';
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
-const { ZipArchive } = require('archiver');
+import type { Archiver, ArchiverOptions } from 'archiver';
 import { query } from '../services/db.js';
 import { requireAuth } from '../middleware/auth.js';
 import { imapManager } from '../index.js';
@@ -794,6 +792,11 @@ router.get('/messages/:id/attachments.zip', async (req, res) => {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', attachmentDisposition(zipName));
 
+    // archiver 8 is ESM-only; a dynamic import also works on Node 22.0-22.11, where require(esm) is not enabled by default.
+    // @types/archiver still describes archiver 7's CommonJS default export, so the module shape is narrowed here.
+    const { ZipArchive } = await import('archiver') as unknown as {
+      ZipArchive: new (options?: ArchiverOptions) => Archiver;
+    };
     const archive = new ZipArchive({ zlib: { level: 6 } });
     archive.on('error', (err: Error) => {
       console.error('ZIP archive error:', err.message);

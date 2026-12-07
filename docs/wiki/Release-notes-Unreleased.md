@@ -46,9 +46,12 @@ required; there is no application version bump.
 - `archiver` 7.0.1 -> 8.0.0: archiver 7 pulled the vulnerable `glob`/`minimatch` chain through
   `archiver-utils`; archiver 8 uses `readdir-glob`, whose `minimatch ^10` dependency is overridden
   to `^11.0.8` to clear the remaining minimatch advisories (globparts amplification and
-  `minimatch.escape()` mismatch). The attachment ZIP route now constructs the named
-  `ZipArchive` export instead of calling the default export, which archiver 8 no longer provides;
-  the ZIP output is unchanged.
+  `minimatch.escape()` mismatch). The lockfile marks `minimatch` as a production dependency so
+  `npm ci --omit=dev` keeps it for `readdir-glob`. The attachment ZIP route now loads the named
+  `ZipArchive` export with a dynamic import (archiver 8 no longer provides the callable default
+  export) and constructs it; the dynamic import also keeps the backend starting on the whole
+  declared Node range (`>=22 <23`), including 22.0-22.11 where `require()` of an ES module is not
+  enabled by default. The ZIP output is unchanged.
 - `mailparser` 3.9.32 -> 3.15.2: it now bundles `nodemailer` 10.6.3 instead of 10.0.13, fixing
   addressparser advisories where a nested comment, a semicolon in a quoted string or a `>` in a
   quoted local part could turn display text into a recipient. The package now ships its own types,
@@ -73,3 +76,5 @@ required; there is no application version bump.
   `flowchart TD\nA e[1]@--> B` on mermaid 12.2.0.
 - Backend typecheck, lint, the full unit suite (4366 passed, 819 skipped) and the production build
   passed; the attachment ZIP test (`mail.graphBody.test.ts`) passes with archiver 8.
+- In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
+  installed the production tree and `import('archiver')` resolved.
