@@ -3,17 +3,19 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   enqueueMailFlagIntent: vi.fn(),
+  enqueueMailFlagIntentIfAbsent: vi.fn(),
   processMailFlagIntent: vi.fn(),
 }));
 
 vi.mock('./db.js', () => ({ query: mocks.query }));
 vi.mock('./mailFlagState.js', () => ({
   enqueueMailFlagIntent: mocks.enqueueMailFlagIntent,
+  enqueueMailFlagIntentIfAbsent: mocks.enqueueMailFlagIntentIfAbsent,
   enqueueMailFlagIntents: vi.fn(),
   processMailFlagIntent: mocks.processMailFlagIntent,
 }));
 
-import { resumeGmailMessageFlag } from './providerMailFlagWrite.js';
+import { recoverGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
 
 const options = {
   userId: 'user-1',
@@ -69,6 +71,42 @@ describe('resumeGmailMessageFlag', () => {
     mocks.query.mockResolvedValue({ rows: [{ status: 'reconciled', code: 'RECONCILED_PROVIDER_STATE' }] });
 
     await expect(resumeGmailMessageFlag(options)).resolves.toEqual({ status: 'outcome_unknown', code: 'RECONCILED_PROVIDER_STATE' });
+
+    expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
+  });
+});
+
+describe('recoverGmailMessageFlag', () => {
+  it('processes the intent it inserted when none existed', async () => {
+    mocks.enqueueMailFlagIntentIfAbsent.mockResolvedValue({ message_id: 'message-1', flag: '\\Seen', generation: '3' });
+    mocks.processMailFlagIntent.mockResolvedValue({ status: 'confirmed' });
+
+    await expect(recoverGmailMessageFlag(options)).resolves.toEqual({ status: 'confirmed' });
+
+    expect(mocks.enqueueMailFlagIntentIfAbsent).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'message-1', accountId: 'account-1', flag: '\\Seen', value: false,
+    }));
+    expect(mocks.processMailFlagIntent).toHaveBeenCalledWith('message-1', '\\Seen', expect.anything(), '3');
+  });
+
+  it('resumes an existing intent instead of overwriting it', async () => {
+    // A user read committed after the caller's lookup: the insert must not
+    // replace it, so recovery resumes the row that is already there.
+    mocks.enqueueMailFlagIntentIfAbsent.mockResolvedValue(null);
+    mocks.query.mockResolvedValue({ rows: [{ status: 'pending', code: null }] });
+    mocks.processMailFlagIntent.mockResolvedValue({ status: 'confirmed' });
+
+    await expect(recoverGmailMessageFlag(options)).resolves.toEqual({ status: 'confirmed' });
+
+    expect(mocks.enqueueMailFlagIntent).not.toHaveBeenCalled();
+    expect(mocks.processMailFlagIntent).toHaveBeenCalledWith('message-1', '\\Seen', expect.anything());
+  });
+
+  it('reports a permanent failure when nothing could be inserted or resumed', async () => {
+    mocks.enqueueMailFlagIntentIfAbsent.mockResolvedValue(null);
+    mocks.query.mockResolvedValue({ rows: [] });
+
+    await expect(recoverGmailMessageFlag(options)).resolves.toEqual({ status: 'permanent', code: 'RESOURCE_NOT_FOUND' });
 
     expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
   });

@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   gmailMessageMoveState: vi.fn(),
   pushGmailMessageFlag: vi.fn(),
   resumeGmailMessageFlag: vi.fn(),
+  recoverGmailMessageFlag: vi.fn(),
   refreshGmailFolderCounts: vi.fn(),
   adjustFolderCounts: vi.fn(),
 }));
@@ -49,6 +50,7 @@ vi.mock('./providers/google/gmailMailSync.js', async (importOriginal) => {
 vi.mock('./providerMailFlagWrite.js', () => ({
   pushGmailMessageFlag: mocks.pushGmailMessageFlag,
   resumeGmailMessageFlag: mocks.resumeGmailMessageFlag,
+  recoverGmailMessageFlag: mocks.recoverGmailMessageFlag,
 }));
 vi.mock('../utils/mailUtils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/mailUtils.js')>();
@@ -298,11 +300,16 @@ describe('snooze wakeup on a Gmail API account', () => {
     // No intent row at all: the earlier enqueue never persisted, so the read
     // state may predate the move. Retry instead of assuming the work completed.
     mocks.resumeGmailMessageFlag.mockResolvedValue(null);
-    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'pending' });
+    mocks.recoverGmailMessageFlag.mockResolvedValue({ status: 'pending' });
 
     await manager._runSnoozeWakeup();
 
-    expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
+    // The retry must ask for the unread write itself, not for whatever the row
+    // currently reads as: a row that says "read" may predate the move.
+    expect(mocks.recoverGmailMessageFlag).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: MESSAGE_ID, flag: '\\Seen', value: false,
+    }));
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalled();
   });
@@ -310,11 +317,15 @@ describe('snooze wakeup on a Gmail API account', () => {
   it('enqueues the unread write when the earlier enqueue never persisted', async () => {
     due = { ...dueRow, snoozed_folder: 'INBOX', is_read: false };
     mocks.resumeGmailMessageFlag.mockResolvedValue(null);
-    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+    mocks.recoverGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
 
     await manager._runSnoozeWakeup();
 
-    expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
+    expect(mocks.recoverGmailMessageFlag).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: MESSAGE_ID, flag: '\\Seen', value: false,
+    }));
+    // Recovery inserts only when absent; it never reserves a new generation.
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalled();
   });

@@ -1,6 +1,6 @@
 import type { EmailAccountRow } from './imapManager.js';
 import { query } from './db.js';
-import { enqueueMailFlagIntent, enqueueMailFlagIntents, processMailFlagIntent } from './mailFlagState.js';
+import { enqueueMailFlagIntent, enqueueMailFlagIntentIfAbsent, enqueueMailFlagIntents, processMailFlagIntent } from './mailFlagState.js';
 import type { MailFlagOutcome, MailFlagIntentInput, MailFlagPorts } from './mailFlagState.js';
 export interface ImapFlagPort {
     pluginFacade?: unknown;
@@ -115,6 +115,25 @@ export async function resumeGmailMessageFlag(options: NativeOptions): Promise<Ma
         return { status: 'permanent', ...(row.code ? { code: row.code } : {}) };
     }
     return processMailFlagIntent(options.messageId, options.flag, { manager: nativePort });
+}
+/**
+ * Persist the recovery unread write only when the journal has no intent for it,
+ * then process it.
+ *
+ * Recovery must not reserve a newer generation: if a user read committed after
+ * the caller's lookup, an upsert would replace it with an unread write. Inserting
+ * if absent leaves that row alone and resumes it instead.
+ */
+export async function recoverGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome> {
+    const intent = await enqueueMailFlagIntentIfAbsent({
+        userId: options.userId,
+        accountId: options.accountId,
+        messageId: options.messageId,
+        flag: options.flag,
+        value: options.value,
+    });
+    if (!intent) return await resumeGmailMessageFlag(options) ?? { status: 'permanent', code: 'RESOURCE_NOT_FOUND' };
+    return processMailFlagIntent(intent.message_id, intent.flag, { manager: nativePort }, intent.generation);
 }
 export function mailFlagResponse(outcomes: Array<MailFlagOutcome & {
     id: string;

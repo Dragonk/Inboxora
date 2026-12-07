@@ -35,7 +35,7 @@ import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
 import { moveGmailMessageToLabel, gmailMessageMoveState } from './providers/google/gmailMailMove.js';
 import { refreshGmailFolderCounts } from './providers/google/gmailMailSync.js';
-import { pushGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
+import { pushGmailMessageFlag, recoverGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { persistConversationCopyForRow } from './conversationRowIngest.js';
@@ -5920,10 +5920,11 @@ export class ImapManager {
       // Cleanup recovery resumes the intent the journal already holds instead of
       // reserving a new generation; a terminal row is reported by its outcome.
       let outcome = unreadOnly ? await resumeGmailMessageFlag(flagWrite) : null;
-      // No row means the earlier enqueue never persisted: retry it. A message
-      // that merely reads as read proves nothing, because that may predate the
-      // move; a later user read has its own intent row and is resumed above.
-      if (!outcome) outcome = await pushGmailMessageFlag(flagWrite);
+      // No row means the earlier enqueue never persisted: retry it, but only by
+      // inserting if still absent. A message that merely reads as read proves
+      // nothing (that may predate the move), and a user read that committed after
+      // the lookup above must not be replaced by a fresh unread generation.
+      if (!outcome) outcome = unreadOnly ? await recoverGmailMessageFlag(flagWrite) : await pushGmailMessageFlag(flagWrite);
       if (outcome?.status === 'permanent') {
         // The unread write cannot be retried. Keep the record (and its marker),
         // reconcile the folders the move already changed, and surface the failure.
