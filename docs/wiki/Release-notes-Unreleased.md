@@ -20,6 +20,16 @@ The backend production dependencies are patched for the advisories that made the
 vulnerabilities after the patch. The only code changes are the call sites the dependency upgrades
 required; there is no application version bump.
 
+## SSRF host validation
+
+Outbound fetches (mail unsubscribe links, calendar subscriptions, CardDAV discovery, web push)
+now resolve IPv6 addresses numerically before deciding whether a host is private: mapped,
+compatible, NAT64, ULA, link-local, multicast, Teredo and 6to4 forms that carried a loopback or
+link-local IPv4 were previously accepted as public text. A DNS answer with no address is refused
+instead of falling through to the platform resolver (except where an operator explicitly allows
+private hosts), and a stored web-push endpoint is revalidated on every delivery, not only when it
+was registered.
+
 ## Security
 
 - `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed
