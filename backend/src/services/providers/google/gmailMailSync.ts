@@ -625,8 +625,9 @@ export async function applyGmailMessage(
              account_id, uid, folder, provider_message_id, message_id, thread_id, provider_thread_id,
              provider_namespace, provider_labels, subject, from_name, from_email,
              to_addresses, cc_addresses, reply_to, list_unsubscribe, list_unsubscribe_post,
-             date, snippet, is_read, is_starred, has_attachments, is_archived, synced_at, provider_visibility_checked_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NOW(),CASE WHEN $23 THEN NOW() ELSE NULL END)
+             date, snippet, is_read, is_starred, has_attachments, is_archived, synced_at, provider_visibility_checked_at,
+             draft_bcc_addresses
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NOW(),CASE WHEN $23 THEN NOW() ELSE NULL END,$25::jsonb)
            ON CONFLICT (account_id, provider_message_id) WHERE provider_message_id IS NOT NULL DO UPDATE SET
              provider_visibility_checked_at = CASE WHEN messages.is_deleted OR messages.is_archived
                THEN NULL ELSE messages.provider_visibility_checked_at END,
@@ -642,6 +643,7 @@ export async function applyGmailMessage(
              from_email = EXCLUDED.from_email,
              to_addresses = EXCLUDED.to_addresses,
              cc_addresses = EXCLUDED.cc_addresses,
+             draft_bcc_addresses = EXCLUDED.draft_bcc_addresses,
              reply_to = EXCLUDED.reply_to,
              -- Metadata can be absent on a later provider response; retain the prior
              -- hydrated action rather than making a message falsely non-actionable.
@@ -677,6 +679,7 @@ export async function applyGmailMessage(
             JSON.stringify(local.toAddresses), JSON.stringify(local.ccAddresses), JSON.stringify(local.replyTo),
             local.listUnsubscribe, local.listUnsubscribePost,
             local.date, local.snippet, local.isRead, local.isStarred, local.hasAttachments, archived, LOCAL_WINS_SECONDS,
+            JSON.stringify(local.bccAddresses),
           ],
         );
         return result.rows[0] ?? null;

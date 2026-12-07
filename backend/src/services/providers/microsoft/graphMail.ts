@@ -254,6 +254,7 @@ export interface GraphMessage {
   from?: GraphRecipient | null;
   toRecipients?: GraphRecipient[] | null;
   ccRecipients?: GraphRecipient[] | null;
+  bccRecipients?: GraphRecipient[] | null;
   replyTo?: GraphRecipient[] | null;
   changeKey?: string | null;
   parentFolderId?: string | null;
@@ -274,6 +275,7 @@ export interface LocalGraphMessage {
   fromEmail: string | null;
   toAddresses: Array<{ name: string | null; address: string }>;
   ccAddresses: Array<{ name: string | null; address: string }>;
+  bccAddresses: Array<{ name: string | null; address: string }>;
   replyTo: Array<{ name: string | null; address: string }>;
   parsedHeaders: Record<string, string>;
   /** RFC 2369 action references, normalized from Graph internet headers. */
@@ -290,7 +292,7 @@ export interface LocalGraphMessage {
   isDraft: boolean;
 }
 
-export const GRAPH_MESSAGE_SELECT = 'id,internetMessageId,conversationId,subject,bodyPreview,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,from,toRecipients,ccRecipients,replyTo,changeKey,parentFolderId,internetMessageHeaders';
+export const GRAPH_MESSAGE_SELECT = 'id,internetMessageId,conversationId,subject,bodyPreview,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,from,toRecipients,ccRecipients,bccRecipients,replyTo,changeKey,parentFolderId,internetMessageHeaders';
 /**
  * Preferred Graph delta response size.
  *
@@ -375,6 +377,7 @@ export function localMessageForGraphMessage(message: GraphMessage): LocalGraphMe
     fromEmail: from?.address?.trim() || null,
     toAddresses: addresses(message.toRecipients),
     ccAddresses: addresses(message.ccRecipients),
+    bccAddresses: addresses(message.bccRecipients),
     replyTo: addresses(message.replyTo),
     parsedHeaders,
     listUnsubscribe: normalizedUnsubscribeHeader(parsedHeaders, 'list-unsubscribe'),
