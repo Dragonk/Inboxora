@@ -293,15 +293,16 @@ describe('snooze wakeup on a Gmail API account', () => {
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
-  it('does not revive an unread write when the user has since read the message', async () => {
+  it('retries a missing unread intent even when the message reads as read', async () => {
     due = { ...dueRow, snoozed_folder: 'INBOX', is_read: true };
-    // No intent left to resume and the message is read: enqueueing again would
-    // override the user's later read action.
+    // No intent row at all: the earlier enqueue never persisted, so the read
+    // state may predate the move. Retry instead of assuming the work completed.
     mocks.resumeGmailMessageFlag.mockResolvedValue(null);
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'pending' });
 
     await manager._runSnoozeWakeup();
 
-    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
+    expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalled();
   });
@@ -364,6 +365,8 @@ describe('snooze wakeup on a Gmail API account', () => {
     // The unread write cannot be retried, so the record is the only trace left.
     expect(snoozeDeleted()).toBe(false);
     expect(logged).toHaveBeenCalledWith(expect.stringContaining('keeping the snooze record'));
+    // The move already changed the folders; the failure path still reconciles them.
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the snooze record when a resumed intent settled as failed', async () => {
@@ -377,5 +380,6 @@ describe('snooze wakeup on a Gmail API account', () => {
     expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(false);
     expect(logged).toHaveBeenCalledWith(expect.stringContaining('keeping the snooze record'));
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
   });
 });

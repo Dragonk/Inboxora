@@ -5920,11 +5920,15 @@ export class ImapManager {
       // Cleanup recovery resumes the intent the journal already holds instead of
       // reserving a new generation; a terminal row is reported by its outcome.
       let outcome = unreadOnly ? await resumeGmailMessageFlag(flagWrite) : null;
-      if (!outcome && !(unreadOnly && row.is_read)) outcome = await pushGmailMessageFlag(flagWrite);
+      // No row means the earlier enqueue never persisted: retry it. A message
+      // that merely reads as read proves nothing, because that may predate the
+      // move; a later user read has its own intent row and is resumed above.
+      if (!outcome) outcome = await pushGmailMessageFlag(flagWrite);
       if (outcome?.status === 'permanent') {
-        // The unread write cannot be retried. Keep the record (and its marker) and
-        // surface the failure rather than dropping the only trace of the restore.
+        // The unread write cannot be retried. Keep the record (and its marker),
+        // reconcile the folders the move already changed, and surface the failure.
         console.error(`Snooze wakeup: Gmail rejected marking message ${row.message_id} unread (${outcome.code ?? 'unknown'}); keeping the snooze record`);
+        await withTransaction(client => refreshGmailFolderCounts(client, row.account_id));
         return false;
       }
       // A confirmed (or reconciled) write runs publish(), which recounts the

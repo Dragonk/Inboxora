@@ -106,10 +106,13 @@ export async function resumeGmailMessageFlag(options: NativeOptions): Promise<Ma
     );
     const row = existing.rows[0];
     if (!row) return null;
+    if (row.status === 'confirmed') return { status: 'confirmed' };
+    // A reconciled write is settled successfully: the provider state already
+    // matches the intent. Report it as processMailFlagIntent does, not as a
+    // permanent rejection, or cleanup would keep the record forever.
+    if (row.status === 'reconciled') return { status: 'outcome_unknown', code: row.code ?? 'RECONCILED_PROVIDER_STATE' };
     if (!['pending', 'writing', 'readback'].includes(row.status)) {
-        return row.status === 'confirmed'
-            ? { status: 'confirmed' }
-            : { status: 'permanent', ...(row.code ? { code: row.code } : {}) };
+        return { status: 'permanent', ...(row.code ? { code: row.code } : {}) };
     }
     return processMailFlagIntent(options.messageId, options.flag, { manager: nativePort });
 }

@@ -64,4 +64,12 @@ describe('resumeGmailMessageFlag', () => {
 
     expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
   });
+
+  it('reports a reconciled intent as a settled outcome, not permanent', async () => {
+    mocks.query.mockResolvedValue({ rows: [{ status: 'reconciled', code: 'RECONCILED_PROVIDER_STATE' }] });
+
+    await expect(resumeGmailMessageFlag(options)).resolves.toEqual({ status: 'outcome_unknown', code: 'RECONCILED_PROVIDER_STATE' });
+
+    expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
+  });
 });
