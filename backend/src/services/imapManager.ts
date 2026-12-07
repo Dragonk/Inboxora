@@ -33,7 +33,7 @@ import { graphFolderIdForPath, syncGraphMailFoldersForAccount } from './provider
 import { graphCreateMailFolder } from './providers/microsoft/graphMailMutations.js';
 import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js';
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
-import { moveGmailMessageToLabel } from './providers/google/gmailMailMove.js';
+import { moveGmailMessageToLabel, gmailMessageMoveState } from './providers/google/gmailMailMove.js';
 import { pushGmailMessageFlag } from './providerMailFlagWrite.js';
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
@@ -5859,25 +5859,58 @@ export class ImapManager {
     account: EmailAccountRow,
     row: { snooze_id: string; user_id: string; account_id: string; message_id: string; provider_message_id: string | null; original_folder: string; snoozed_folder: string; is_read: boolean | null },
   ): Promise<SnoozeWakeResult> {
-    if (!account.provider_connection_id || !row.provider_message_id) return { woken: false };
+    const connectionId = account.provider_connection_id;
+    const providerMessageId = row.provider_message_id;
+    if (!connectionId || !providerMessageId) return { woken: false };
+    const config = googleConfigFromEnv();
     // A previous cycle moved the message but could not journal the unread write:
     // snoozed_folder now names the destination and the move's counts are applied.
     const unreadOnly = row.snoozed_folder === row.original_folder;
     if (!unreadOnly) {
-      const moved = await moveGmailMessageToLabel({
+      const intentAt = `snooze-wakeup:${row.snooze_id}`;
+      const move = (intent: string) => moveGmailMessageToLabel({
         userId: row.user_id,
         accountId: row.account_id,
-        connectionId: account.provider_connection_id,
-        config: googleConfigFromEnv(),
+        connectionId,
+        config,
         resourceId: row.message_id,
-        providerMessageId: row.provider_message_id,
+        providerMessageId,
         destinationPath: row.original_folder,
         sourcePath: row.snoozed_folder,
         // Stable across wakeup retries: a retry after an unknown outcome must replay
         // the journal entry instead of re-sending the label change, which could
         // restore a folder the user has edited since.
-        intentAt: `snooze-wakeup:${row.snooze_id}`,
+        intentAt: intent,
+        // The marker commits with the local row in one transaction: if it cannot be
+        // written, the row is not re-homed either and the record still matches the
+        // snoozed folder, so the next cycle retries instead of losing the record.
+        onProjected: async (client, updated) => {
+          if (updated === 0) return;
+          await client.query('UPDATE snoozed_messages SET snoozed_folder = $1 WHERE id = $2', [row.original_folder, row.snooze_id]);
+        },
       });
+      let moved = await move(intentAt);
+      if (!moved.moved && moved.code === 'MUTATION_OUTCOME_UNKNOWN') {
+        // The journal replays the unknown outcome instead of calling Gmail. Read the
+        // provider's labels and decide: if the message is still in the source or
+        // already in the destination, one informed retry with a fresh intent is safe
+        // because it only removes the source and adds the destination.
+        const state = await gmailMessageMoveState({
+          userId: row.user_id,
+          accountId: row.account_id,
+          connectionId,
+          config,
+          providerMessageId,
+          sourcePath: row.snoozed_folder,
+          destinationPath: row.original_folder,
+        }).catch(error => {
+          console.warn('Snooze wakeup: could not read Gmail labels for a parked move:', error instanceof Error ? error.message : error);
+          return null;
+        });
+        if (state && (state.inSource || state.inDestination)) {
+          moved = await move(`${intentAt}:retry:${Date.now()}`);
+        }
+      }
       if (!moved.moved) {
         console.warn(`Snooze wakeup: Gmail did not move message ${row.message_id} back to ${row.original_folder}`);
         return { woken: false };
@@ -5889,7 +5922,7 @@ export class ImapManager {
         account,
         accountId: row.account_id,
         messageId: row.message_id,
-        providerMessageId: row.provider_message_id,
+        providerMessageId,
         flag: '\\Seen',
         value: false,
       });
@@ -5905,13 +5938,10 @@ export class ImapManager {
     } catch (error) {
       console.warn('Snooze wakeup: could not mark the message unread on Gmail:', error instanceof Error ? error.message : error);
       if (unreadOnly) return { woken: false };
-      // The move happened; keep the record findable from the destination folder so
-      // the unread write is retried instead of being lost with the record. The
-      // marker is written first: if it fails, no count is adjusted and the next
-      // cycle still sees the original state.
-      await query('UPDATE snoozed_messages SET snoozed_folder = $1 WHERE id = $2', [row.original_folder, row.snooze_id]);
+      // The marker committed with the move's local row, so the record is already
+      // findable from the destination; only the counts are applied here, once.
       adjustFolderCounts(row.account_id, row.snoozed_folder, -1, row.is_read ? 0 : -1);
-      adjustFolderCounts(row.account_id, row.original_folder, 1, 0);
+      adjustFolderCounts(row.account_id, row.original_folder, 1, row.is_read ? 0 : 1);
       return { woken: false };
     }
   }

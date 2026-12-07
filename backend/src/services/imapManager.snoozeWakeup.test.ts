@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   moveGmailMessageToLabel: vi.fn(),
+  gmailMessageMoveState: vi.fn(),
   pushGmailMessageFlag: vi.fn(),
   adjustFolderCounts: vi.fn(),
 }));
@@ -31,7 +32,10 @@ vi.mock('./providerAuthService.js', async (importOriginal) => ({
   googleConfigFromEnv: () => ({ clientId: 'google-client', clientSecret: 'google-secret', redirectUri: 'https://example.test/cb' }),
   microsoftConfigFromEnv: () => ({ clientId: 'microsoft-client', clientSecret: 'microsoft-secret', redirectUri: 'https://example.test/cb', tenantId: 'common' }),
 }));
-vi.mock('./providers/google/gmailMailMove.js', () => ({ moveGmailMessageToLabel: mocks.moveGmailMessageToLabel }));
+vi.mock('./providers/google/gmailMailMove.js', () => ({
+  moveGmailMessageToLabel: mocks.moveGmailMessageToLabel,
+  gmailMessageMoveState: mocks.gmailMessageMoveState,
+}));
 vi.mock('./providerMailFlagWrite.js', () => ({ pushGmailMessageFlag: mocks.pushGmailMessageFlag }));
 vi.mock('../utils/mailUtils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/mailUtils.js')>();
@@ -129,29 +133,102 @@ describe('snooze wakeup on a Gmail API account', () => {
     // IMAP_ACCOUNT_CHANGED and kept the snooze record alive forever.
     expect(imapMove).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
-    expect(mocks.adjustFolderCounts).toHaveBeenCalledWith(ACCOUNT_ID, 'Snoozed', -1, -1);
     // The confirmed flag write already recounted the destination folder, so the
-    // tail must not add its unread a second time.
-    expect(mocks.adjustFolderCounts).toHaveBeenCalledWith(ACCOUNT_ID, 'INBOX', 1, 0);
+    // tail must not add its unread a second time. Exactly one delta per folder.
+    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
+      [ACCOUNT_ID, 'Snoozed', -1, -1],
+      [ACCOUNT_ID, 'INBOX', 1, 0],
+    ]);
   });
 
   it('keeps the snooze record when Gmail does not confirm the move', async () => {
-    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: false, code: 'MUTATION_OUTCOME_UNKNOWN' });
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: false, code: 'PROVIDER_AUTH_REQUIRED' });
 
     await manager._runSnoozeWakeup();
 
     expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(false);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
   it('reuses one move identity across wakeup retries', async () => {
     mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: false, code: 'MUTATION_OUTCOME_UNKNOWN' });
+    mocks.gmailMessageMoveState.mockResolvedValue(null);
 
     await manager._runSnoozeWakeup();
     await manager._runSnoozeWakeup();
 
     const intents = mocks.moveGmailMessageToLabel.mock.calls.map(([input]) => (input as { intentAt?: string }).intentAt);
     expect(intents).toEqual([MOVE_INTENT, MOVE_INTENT]);
+  });
+
+  it('completes a parked move after the provider confirms it already applied', async () => {
+    mocks.moveGmailMessageToLabel
+      .mockResolvedValueOnce({ moved: false, code: 'MUTATION_OUTCOME_UNKNOWN' })
+      .mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.gmailMessageMoveState.mockResolvedValue({
+      inSource: false, inDestination: true, sourceLabelId: 'label-snoozed', destinationLabelId: 'label-inbox',
+    });
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+
+    await manager._runSnoozeWakeup();
+
+    // The retry is informed by the provider read, and its intent is distinct so the
+    // parked journal row cannot replay the unknown outcome forever.
+    expect(mocks.gmailMessageMoveState).toHaveBeenCalledWith(expect.objectContaining({
+      providerMessageId: 'gmail-provider-1', sourcePath: 'Snoozed', destinationPath: 'INBOX',
+    }));
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(2);
+    expect((mocks.moveGmailMessageToLabel.mock.calls[1][0] as { intentAt?: string }).intentAt).toMatch(new RegExp(`^${MOVE_INTENT}:retry:`));
+    expect(snoozeDeleted()).toBe(true);
+  });
+
+  it('retries a parked move when the provider still shows the snoozed label', async () => {
+    mocks.moveGmailMessageToLabel
+      .mockResolvedValueOnce({ moved: false, code: 'MUTATION_OUTCOME_UNKNOWN' })
+      .mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.gmailMessageMoveState.mockResolvedValue({
+      inSource: true, inDestination: false, sourceLabelId: 'label-snoozed', destinationLabelId: 'label-inbox',
+    });
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(2);
+    expect(snoozeDeleted()).toBe(true);
+  });
+
+  it('does not rewrite labels when a parked message left Snoozed for another folder', async () => {
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: false, code: 'MUTATION_OUTCOME_UNKNOWN' });
+    mocks.gmailMessageMoveState.mockResolvedValue({
+      inSource: false, inDestination: false, sourceLabelId: 'label-snoozed', destinationLabelId: 'label-inbox',
+    });
+
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(1);
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
+    expect(snoozeDeleted()).toBe(false);
+  });
+
+  it('writes the snooze marker inside the move projection transaction', async () => {
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+
+    await manager._runSnoozeWakeup();
+
+    const onProjected = (mocks.moveGmailMessageToLabel.mock.calls[0][0] as {
+      onProjected?: (client: { query: ReturnType<typeof vi.fn> }, updated: number) => Promise<void>;
+    }).onProjected;
+    const client = { query: vi.fn(async () => ({ rows: [], rowCount: 1 })) };
+    await onProjected?.(client, 1);
+    expect(client.query).toHaveBeenCalledWith(
+      'UPDATE snoozed_messages SET snoozed_folder = $1 WHERE id = $2', ['INBOX', SNOOZE_ID],
+    );
+    // A row that disappeared has nothing to mark.
+    client.query.mockClear();
+    await onProjected?.(client, 0);
+    expect(client.query).not.toHaveBeenCalled();
   });
 
   it('keeps the restored message retriable when the unread write cannot be journaled', async () => {
@@ -162,10 +239,27 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     // The message was moved, so the record must survive to retry the unread write.
     expect(snoozeDeleted()).toBe(false);
-    expect(snoozeRemarked()?.[1]).toEqual(['INBOX', SNOOZE_ID]);
-    // The move's folder deltas are applied exactly once, here; the unread one is not.
-    expect(mocks.adjustFolderCounts).toHaveBeenCalledWith(ACCOUNT_ID, 'Snoozed', -1, -1);
-    expect(mocks.adjustFolderCounts).toHaveBeenCalledWith(ACCOUNT_ID, 'INBOX', 1, 0);
+    // The marker is not written by the catch: it committed with the move projection.
+    expect(snoozeRemarked()).toBeUndefined();
+    // The move's folder deltas are applied exactly once, including the unread the
+    // message already carries into the destination.
+    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
+      [ACCOUNT_ID, 'Snoozed', -1, -1],
+      [ACCOUNT_ID, 'INBOX', 1, 1],
+    ]);
+  });
+
+  it('does not add a destination unread for a message that was read before the move', async () => {
+    due = { ...dueRow, is_read: true };
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.pushGmailMessageFlag.mockRejectedValue(new Error('journal unavailable'));
+
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
+      [ACCOUNT_ID, 'Snoozed', -1, 0],
+      [ACCOUNT_ID, 'INBOX', 1, 0],
+    ]);
   });
 
   it('retries only the unread write once the move was already kept', async () => {
@@ -190,6 +284,9 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     expect(snoozeDeleted()).toBe(true);
     // No publish() recount ran, so the tail still has to count the unread.
-    expect(mocks.adjustFolderCounts).toHaveBeenCalledWith(ACCOUNT_ID, 'INBOX', 1, 1);
+    expect(mocks.adjustFolderCounts.mock.calls).toEqual([
+      [ACCOUNT_ID, 'Snoozed', -1, -1],
+      [ACCOUNT_ID, 'INBOX', 1, 1],
+    ]);
   });
 });

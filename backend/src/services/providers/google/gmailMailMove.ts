@@ -1,6 +1,8 @@
-import { query } from '../../db.js';
+import { query, withTransaction } from '../../db.js';
+import type { PoolClient } from 'pg';
 import { gmailFolderPathByLabelId, gmailLabelIdForPath } from './gmailMailSync.js';
 import { gmailMoveIntent, gmailMoveMutationAdapter } from './gmailMailMutations.js';
+import { googleApiFetch } from './googleApiClient.js';
 import { runProviderMutation } from '../../providerMutationService.js';
 import type { GoogleConfig } from '../../providerAuthService.js';
 import { primaryFolderPathForGmailLabels } from './gmailLabels.js';
@@ -23,7 +25,7 @@ import { primaryFolderPathForGmailLabels } from './gmailLabels.js';
 export type MoveGmailMessageResult = { moved: true; folder: string } | { moved: false; code?: string };
 
 /** The stored label set with one label added and others removed, in one statement. */
-async function updateStoredLabels(input: {
+async function updateStoredLabels(client: PoolClient, input: {
   accountId: string;
   resourceId: string;
   addLabelIds: readonly string[];
@@ -33,7 +35,7 @@ async function updateStoredLabels(input: {
   if (input.folder === null) {
     // Gmail archive removes INBOX, not the remote message. Preserve the local identity
     // and mark the virtual All Mail/Archive state explicitly.
-    const archived = await query(
+    const archived = await client.query(
       `UPDATE messages SET is_archived = true, provider_labels = (
          SELECT array_agg(DISTINCT label ORDER BY label)
            FROM unnest(COALESCE(provider_labels, '{}'::text[]) || $3::text[]) AS label
@@ -44,7 +46,7 @@ async function updateStoredLabels(input: {
     );
     return archived.rowCount ?? 0;
   }
-  const updated = await query(
+  const updated = await client.query(
     `UPDATE messages
         SET folder = $3,
             provider_labels = (
@@ -56,7 +58,7 @@ async function updateStoredLabels(input: {
       WHERE id = $1 AND account_id = $2`,
     [input.resourceId, input.accountId, input.folder, [...input.addLabelIds], [...input.removeLabelIds]],
   );
-  if (updated.rowCount) await query('UPDATE messages SET is_archived = false WHERE id = $1 AND account_id = $2', [input.resourceId, input.accountId]);
+  if (updated.rowCount) await client.query('UPDATE messages SET is_archived = false WHERE id = $1 AND account_id = $2', [input.resourceId, input.accountId]);
   return updated.rowCount ?? 0;
 }
 
@@ -86,6 +88,12 @@ export async function moveGmailMessageToLabel(input: {
    * applied (and could undo a later edit). Defaults to now.
    */
   intentAt?: string;
+  /**
+   * Runs in the same transaction as the local move projection, so a caller's
+   * bookkeeping cannot commit separately from the row it describes: either both
+   * land or neither does.
+   */
+  onProjected?: (client: PoolClient, updated: number) => Promise<void>;
 }): Promise<MoveGmailMessageResult> {
   const destinationLabelId = await gmailLabelIdForPath({
     connectionId: input.connectionId,
@@ -132,12 +140,16 @@ export async function moveGmailMessageToLabel(input: {
     return { moved: false, ...(result.code ? { code: result.code } : {}) };
   }
 
-  const updated = await updateStoredLabels({
-    accountId: input.accountId,
-    resourceId: input.resourceId,
-    addLabelIds,
-    removeLabelIds,
-    folder: input.destinationPath,
+  const updated = await withTransaction(async client => {
+    const projected = await updateStoredLabels(client, {
+      accountId: input.accountId,
+      resourceId: input.resourceId,
+      addLabelIds,
+      removeLabelIds,
+      folder: input.destinationPath,
+    });
+    if (projected > 0 && input.onProjected) await input.onProjected(client, projected);
+    return projected;
   });
   if (updated === 0) {
     // A concurrent sync removed the row; the destination's next thread re-read
@@ -145,6 +157,47 @@ export async function moveGmailMessageToLabel(input: {
     console.warn(`Gmail move: the local row ${input.resourceId} was gone before it could be re-homed`);
   }
   return { moved: true, folder: input.destinationPath };
+}
+
+export type GmailMoveState = {
+  inSource: boolean;
+  inDestination: boolean;
+  sourceLabelId: string;
+  destinationLabelId: string;
+};
+
+/**
+ * Which side of a move a Gmail message is actually on, read from the provider.
+ *
+ * A move whose outcome is unknown may already have applied, and its journal entry
+ * then replays the unknown outcome instead of calling Gmail again. This read is the
+ * reconciliation that decides whether the move took effect, so the caller can
+ * complete the wakeup or retry the label change with provider state as evidence
+ * rather than blindly.
+ */
+export async function gmailMessageMoveState(input: {
+  userId: string;
+  accountId: string;
+  connectionId: string;
+  config: GoogleConfig;
+  providerMessageId: string;
+  sourcePath: string;
+  destinationPath: string;
+}): Promise<GmailMoveState | null> {
+  const sourceLabelId = await gmailLabelIdForPath({ connectionId: input.connectionId, accountId: input.accountId, path: input.sourcePath });
+  const destinationLabelId = await gmailLabelIdForPath({ connectionId: input.connectionId, accountId: input.accountId, path: input.destinationPath });
+  if (!sourceLabelId || !destinationLabelId) return null;
+  const message = await googleApiFetch<{ labelIds?: string[] }>(
+    { userId: input.userId, connectionId: input.connectionId, config: input.config },
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(input.providerMessageId)}?format=minimal`,
+  );
+  const labels = Array.isArray(message.labelIds) ? message.labelIds : [];
+  return {
+    inSource: labels.includes(sourceLabelId),
+    inDestination: labels.includes(destinationLabelId),
+    sourceLabelId,
+    destinationLabelId,
+  };
 }
 
 export type ArchiveGmailMessageResult = { archived: true; folder: string | null } | { archived: false; code?: string };
@@ -203,12 +256,12 @@ export async function archiveGmailMessage(input: {
   );
   const labels = (stored.rows[0]?.provider_labels ?? []).filter(label => label !== 'INBOX');
   const folder = stored.rows.length > 0 ? primaryFolderPathForGmailLabels(labels, pathByLabelId) : null;
-  await updateStoredLabels({
+  await withTransaction(client => updateStoredLabels(client, {
     accountId: input.accountId,
     resourceId: input.resourceId,
     addLabelIds: [],
     removeLabelIds: ['INBOX'],
     folder,
-  });
+  }));
   return { archived: true, folder };
 }
