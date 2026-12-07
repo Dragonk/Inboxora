@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { parseCalendarEvent } from './ical.js';
 
 // RFC 5545 permits forms this parser used to reject outright: a floating time,
