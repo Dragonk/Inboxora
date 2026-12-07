@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
+  transactionQuery: vi.fn(),
   moveGmailMessageToLabel: vi.fn(),
   gmailMessageMoveState: vi.fn(),
   pushGmailMessageFlag: vi.fn(),
@@ -19,7 +20,10 @@ vi.mock('imapflow', () => ({ ImapFlow: vi.fn() }));
 vi.mock('./mailBodyPrefetch.js', () => ({ prefetchVisibleBodies: vi.fn(), readNativePrefetchBody: vi.fn() }));
 vi.mock('./db.js', () => {
   const query = mocks.query;
-  return { query, withTransaction: vi.fn(async (callback: (client: { query: typeof query }) => Promise<unknown>) => callback({ query })) };
+  return {
+    query,
+    withTransaction: vi.fn(async (callback: (client: { query: typeof mocks.transactionQuery }) => Promise<unknown>) => callback({ query: mocks.transactionQuery })),
+  };
 });
 vi.mock('./mailFlagState.js', () => ({ deferMailFlagReadback: vi.fn(async () => {}), enqueueMailFlagIntent: vi.fn(async () => ({})) }));
 vi.mock('./messageParser.js', () => ({ parseMessage: vi.fn(), buildSnippetFromHtml: vi.fn(), snippetFromBody: vi.fn(), decodeMimeWords: vi.fn(), detectBulkFromParsedHeaders: vi.fn(), parseRawHeaders: vi.fn(), enrichParsedMetadata: vi.fn((parsed) => parsed) }));
@@ -82,19 +86,14 @@ const gmailAccount = {
 
 let manager: ImapManager;
 let due: typeof dueRow;
-let failSnoozeDelete: boolean;
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
   mocks.resumeGmailMessageFlag.mockResolvedValue(null);
+  mocks.transactionQuery.mockResolvedValue({ rows: [], rowCount: 1 });
   due = { ...dueRow };
-  failSnoozeDelete = false;
   mocks.query.mockImplementation(async (sql: unknown) => {
     const text = String(sql);
-    if (failSnoozeDelete && text.startsWith('DELETE FROM snoozed_messages')) {
-      failSnoozeDelete = false;
-      throw new Error('delete unavailable');
-    }
     if (text.includes('FROM snoozed_messages sm') && text.includes('JOIN messages m')) {
       return { rows: [due], rowCount: 1 };
     }
@@ -109,9 +108,10 @@ beforeEach(() => {
 afterEach(() => {
   clearInterval(manager._healthCheckTimer);
   clearInterval(manager._snippetSchedulerTimer);
+  vi.restoreAllMocks();
 });
 
-const snoozeDeleted = () => mocks.query.mock.calls.some(
+const snoozeDeleted = () => mocks.transactionQuery.mock.calls.some(
   ([sql, params]) => String(sql).startsWith('DELETE FROM snoozed_messages') && Array.isArray(params) && params[0] === SNOOZE_ID,
 );
 
@@ -149,10 +149,12 @@ describe('snooze wakeup on a Gmail API account', () => {
     // IMAP_ACCOUNT_CHANGED and kept the snooze record alive forever.
     expect(imapMove).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
-    // Gmail counts have exactly one mechanism: a row recount in the transaction
-    // that drops the record, never incremental deltas.
+    // Gmail counts have exactly one mechanism: a row recount on the transaction
+    // client, in the same callback as the record DELETE, never incremental deltas.
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
-    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledWith(expect.anything(), ACCOUNT_ID);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledWith({ query: mocks.transactionQuery }, ACCOUNT_ID);
+    expect(mocks.transactionQuery).toHaveBeenCalledWith('DELETE FROM snoozed_messages WHERE id = $1', [SNOOZE_ID]);
+    expect(mocks.query).not.toHaveBeenCalledWith('DELETE FROM snoozed_messages WHERE id = $1', [SNOOZE_ID]);
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
@@ -320,12 +322,12 @@ describe('snooze wakeup on a Gmail API account', () => {
     mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
     mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
     mocks.resumeGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
-    failSnoozeDelete = true;
+    mocks.transactionQuery.mockRejectedValueOnce(new Error('delete unavailable'));
 
     await manager._runSnoozeWakeup();
 
-    // The recount and the delete share one transaction, so nothing is trusted
-    // from a cycle whose delete failed.
+    // The recount and the delete share one transaction: the failed delete means
+    // nothing from that cycle is trusted.
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
 
@@ -350,5 +352,30 @@ describe('snooze wakeup on a Gmail API account', () => {
     // inferred from its outcome in either direction.
     expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
+  });
+
+  it('keeps the snooze record when Gmail permanently rejects the unread write', async () => {
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'permanent', code: 'RESOURCE_NOT_FOUND' });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await manager._runSnoozeWakeup();
+
+    // The unread write cannot be retried, so the record is the only trace left.
+    expect(snoozeDeleted()).toBe(false);
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('keeping the snooze record'));
+  });
+
+  it('keeps the snooze record when a resumed intent settled as failed', async () => {
+    due = { ...dueRow, snoozed_folder: 'INBOX' };
+    mocks.resumeGmailMessageFlag.mockResolvedValue({ status: 'permanent', code: 'PROVIDER_AUTH_REQUIRED' });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await manager._runSnoozeWakeup();
+
+    // A terminal row is not mistaken for pending work: no new generation, no delete.
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
+    expect(snoozeDeleted()).toBe(false);
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('keeping the snooze record'));
   });
 });

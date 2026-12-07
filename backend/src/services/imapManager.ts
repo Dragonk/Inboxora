@@ -5917,11 +5917,16 @@ export class ImapManager {
         flag: '\\Seen',
         value: false,
       };
-      // Cleanup recovery resumes the intent the journal already holds; only an
-      // enqueue that never persisted is retried, and never over a later read.
-      const outcome = unreadOnly
-        ? await resumeGmailMessageFlag(flagWrite) ?? (row.is_read ? null : await pushGmailMessageFlag(flagWrite))
-        : await pushGmailMessageFlag(flagWrite);
+      // Cleanup recovery resumes the intent the journal already holds instead of
+      // reserving a new generation; a terminal row is reported by its outcome.
+      let outcome = unreadOnly ? await resumeGmailMessageFlag(flagWrite) : null;
+      if (!outcome && !(unreadOnly && row.is_read)) outcome = await pushGmailMessageFlag(flagWrite);
+      if (outcome?.status === 'permanent') {
+        // The unread write cannot be retried. Keep the record (and its marker) and
+        // surface the failure rather than dropping the only trace of the restore.
+        console.error(`Snooze wakeup: Gmail rejected marking message ${row.message_id} unread (${outcome.code ?? 'unknown'}); keeping the snooze record`);
+        return false;
+      }
       // A confirmed (or reconciled) write runs publish(), which recounts the
       // destination folder; anything else is retried by the flag worker. Either way
       // the tail reconciles the counts from the rows, so no delta is inferred here.

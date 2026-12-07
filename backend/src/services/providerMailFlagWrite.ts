@@ -94,15 +94,23 @@ export async function pushGmailMessageFlag(options: NativeOptions): Promise<Mail
  *
  * A cleanup retry (the wakeup record could not be deleted after its unread write)
  * must not enqueue again: a new generation would override a later user action such as
- * marking the message read. Returns null when no intent exists, so the caller can
- * enqueue only when the earlier write was never persisted.
+ * marking the message read. A terminal row is reported by its settled outcome rather
+ * than as pending, so a failed write is not mistaken for durable work. Returns null
+ * when no intent exists, so the caller can enqueue only when the earlier write was
+ * never persisted.
  */
 export async function resumeGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome | null> {
-    const existing = await query<{ status: string }>(
-        'SELECT status FROM mail_flag_intents WHERE message_id = $1 AND flag = $2',
+    const existing = await query<{ status: string; code: string | null }>(
+        'SELECT status, code FROM mail_flag_intents WHERE message_id = $1 AND flag = $2',
         [options.messageId, options.flag],
     );
-    if (!existing.rows.length) return null;
+    const row = existing.rows[0];
+    if (!row) return null;
+    if (!['pending', 'writing', 'readback'].includes(row.status)) {
+        return row.status === 'confirmed'
+            ? { status: 'confirmed' }
+            : { status: 'permanent', ...(row.code ? { code: row.code } : {}) };
+    }
     return processMailFlagIntent(options.messageId, options.flag, { manager: nativePort });
 }
 export function mailFlagResponse(outcomes: Array<MailFlagOutcome & {

@@ -31,6 +31,8 @@ async function updateStoredLabels(client: PoolClient, input: {
   addLabelIds: readonly string[];
   removeLabelIds: readonly string[];
   folder: string | null;
+  /** The local path the message is leaving, so its label membership goes with it. */
+  sourcePath?: string | null;
 }): Promise<number> {
   if (input.folder === null) {
     // Gmail archive removes INBOX, not the remote message. Preserve the local identity
@@ -46,6 +48,7 @@ async function updateStoredLabels(client: PoolClient, input: {
     );
     return archived.rowCount ?? 0;
   }
+  const folder = input.folder;
   const updated = await client.query(
     `UPDATE messages
         SET folder = $3,
@@ -56,9 +59,23 @@ async function updateStoredLabels(client: PoolClient, input: {
             ),
             synced_at = NOW()
       WHERE id = $1 AND account_id = $2`,
-    [input.resourceId, input.accountId, input.folder, [...input.addLabelIds], [...input.removeLabelIds]],
+    [input.resourceId, input.accountId, folder, [...input.addLabelIds], [...input.removeLabelIds]],
   );
-  if (updated.rowCount) await client.query('UPDATE messages SET is_archived = false WHERE id = $1 AND account_id = $2', [input.resourceId, input.accountId]);
+  if (updated.rowCount) {
+    await client.query('UPDATE messages SET is_archived = false WHERE id = $1 AND account_id = $2', [input.resourceId, input.accountId]);
+    // Keep label memberships in step with the label change: folder counts and
+    // mailbox reads join message_labels, so a stale source row would keep counting
+    // the message in the folder it just left. Unrelated labels are untouched.
+    if (input.sourcePath && input.sourcePath !== folder) {
+      await client.query('DELETE FROM message_labels WHERE message_id = $1 AND account_id = $2 AND folder_path = $3',
+        [input.resourceId, input.accountId, input.sourcePath]);
+    }
+    for (const labelId of input.addLabelIds) {
+      await client.query(`INSERT INTO message_labels(message_id, account_id, label_id, folder_path)
+        VALUES($1,$2,$3,$4) ON CONFLICT(message_id,label_id) DO NOTHING`,
+        [input.resourceId, input.accountId, labelId, folder]);
+    }
+  }
   return updated.rowCount ?? 0;
 }
 
@@ -147,6 +164,7 @@ export async function moveGmailMessageToLabel(input: {
       addLabelIds,
       removeLabelIds,
       folder: input.destinationPath,
+      sourcePath: input.sourcePath ?? null,
     });
     if (projected > 0 && input.onProjected) await input.onProjected(client, projected);
     return projected;

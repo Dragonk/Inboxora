@@ -40,12 +40,28 @@ describe('resumeGmailMessageFlag', () => {
   });
 
   it('processes the existing intent without reserving a new generation', async () => {
-    mocks.query.mockResolvedValue({ rows: [{ status: 'pending' }] });
+    mocks.query.mockResolvedValue({ rows: [{ status: 'pending', code: null }] });
     mocks.processMailFlagIntent.mockResolvedValue({ status: 'confirmed' });
 
     await expect(resumeGmailMessageFlag(options)).resolves.toEqual({ status: 'confirmed' });
 
     expect(mocks.processMailFlagIntent).toHaveBeenCalledWith('message-1', '\\Seen', expect.anything());
     expect(mocks.enqueueMailFlagIntent).not.toHaveBeenCalled();
+  });
+
+  it('reports a confirmed intent without dispatching', async () => {
+    mocks.query.mockResolvedValue({ rows: [{ status: 'confirmed', code: null }] });
+
+    await expect(resumeGmailMessageFlag(options)).resolves.toEqual({ status: 'confirmed' });
+
+    expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed intent as permanent instead of pending', async () => {
+    mocks.query.mockResolvedValue({ rows: [{ status: 'failed', code: 'RESOURCE_NOT_FOUND' }] });
+
+    await expect(resumeGmailMessageFlag(options)).resolves.toEqual({ status: 'permanent', code: 'RESOURCE_NOT_FOUND' });
+
+    expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
   });
 });
