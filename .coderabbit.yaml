@@ -1,8 +1,8 @@
 # CodeRabbit configuration — https://docs.coderabbit.ai/reference/configuration
 #
-# CodeRabbit reviews every pull request against dev (main is the default branch and is covered
-# automatically) and is part of the merge gate: the "Inboxora PR gate" ruleset requires the
-# `CodeRabbit` commit status, the CI checks and resolved review conversations before merging.
+# CodeRabbit reviews every pull request against main and is part of the merge gate: the
+# "Inboxora PR gate" ruleset requires the `CodeRabbit` commit status, the CI checks and
+# resolved review conversations before merging.
 language: en-US
 
 reviews:
@@ -29,7 +29,7 @@ reviews:
     auto_pause_after_reviewed_commits: 0
     drafts: false
     base_branches:
-      - dev
+      - main
   pre_merge_checks:
     title:
       mode: warning
