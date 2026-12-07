@@ -4,6 +4,7 @@ import { createMcpRouter } from './mcp/server.js';
 import mcpApiRouter from './mcp/api.js';
 import { startSignatureTrustRefresh } from './services/attachments/signatureTrust.js';
 import express from 'express';
+import { csrfGuard, lockGuard } from './middleware/requestGuards.js';
 import type { NextFunction, Request, Response } from 'express';
 import 'express-async-errors'; // route a rejected async handler to the error middleware (Express 4 doesn't)
 import session from 'express-session';
@@ -217,37 +218,11 @@ app.use((err: Error & { type?: string; limit?: number; length?: number }, req: R
 });
 app.use(sessionMiddleware);
 
-// CSRF defense-in-depth for the cookie-authenticated /api surface. A mutating
-// request must carry a custom header that a cross-site <form> cannot set and a
-// cross-origin fetch cannot send without a CORS preflight — which the CORS policy
-// above restricts to FRONTEND_URL. SameSite=lax cookies are the primary defense;
-// this closes same-site/subdomain and legacy-browser gaps. The external DAV server
-// (/carddav) and OAuth flows (/oauth) are mounted outside /api and use their own
-// auth, so they are intentionally not gated here.
-const CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-const CSRF_EXEMPT_PREFIXES = ['/provider-webhooks/'];
-app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-  if (CSRF_SAFE_METHODS.has(req.method)) return next();
-  // A provider webhook authenticates itself and cannot set a browser header; exempting the prefix here is
-  // what lets it through without weakening the gate on the cookie-authenticated surface.
-  if (CSRF_EXEMPT_PREFIXES.some(prefix => req.path.startsWith(prefix))) return next();
-  if (req.get('X-Requested-With')) return next();
-  return res.status(403).json({ error: 'Missing required X-Requested-With header' });
-});
-
-// Screen-lock enforcement (#235). A locked session may only reach the endpoints
-// needed to render the lock screen, unlock, or sign out; everything else returns
-// 423 Locked until the PIN is verified (routes/auth.js sets req.session.locked).
-// Matches the full path (minus query) so it can't fail open on mount-relative paths.
-const LOCK_ALLOWED = new Set(['/api/auth/unlock', '/api/auth/logout', '/api/auth/me', '/api/health', '/api/version']);
-app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-  // A provider webhook has no session to lock, and a locked browser session must never stop synchronisation.
-  if (req.path.startsWith('/provider-webhooks/')) return next();
-  if (req.session?.locked && !LOCK_ALLOWED.has(req.originalUrl.split('?')[0])) {
-    return res.status(423).json({ error: 'Locked', locked: true });
-  }
-  next();
-});
+// The CSRF and screen-lock gates live in middleware/requestGuards.ts so each
+// branch is covered by its own tests; both apply to the cookie-authenticated
+// /api surface only.
+app.use('/api', csrfGuard);
+app.use('/api', lockGuard);
 
 // Make imap manager available globally
 export const imapManager = new ImapManager(wss);
