@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { withTransaction } from './db.js';
 import { decrypt, encrypt } from './encryption.js';
 import {
@@ -94,15 +95,29 @@ export async function readGrantForUser(client: PoolClient, input: {
   return row ? toGrantView(row) : null;
 }
 
+/**
+ * The identity of one acquired lease.
+ *
+ * The readable owner alone is not an identity: the default owner is shared by
+ * every process, and a grant generation moves under a legitimate holder when a
+ * racing writer stores a token. A random suffix makes the stored owner unique per
+ * acquisition, so release can only ever clear the lease it took.
+ */
+export interface RefreshLease {
+  generation: number;
+  leaseOwner: string;
+}
+
 /** Take the refresh lease. `null` means another worker holds an unexpired one. */
 export async function acquireRefreshLease(client: PoolClient, input: {
   grantId: string;
   owner: string;
   leaseSeconds?: number;
-}): Promise<{ generation: number } | null> {
+}): Promise<RefreshLease | null> {
   const leaseSeconds = Number.isFinite(input.leaseSeconds) && Number(input.leaseSeconds) > 0
     ? Math.floor(Number(input.leaseSeconds))
     : DEFAULT_LEASE_SECONDS;
+  const leaseOwner = `${input.owner}:${randomUUID()}`;
   const result = await client.query<{ generation: string | number }>(
     `UPDATE oauth_grants
         SET refresh_lease_owner = $2,
@@ -110,19 +125,33 @@ export async function acquireRefreshLease(client: PoolClient, input: {
             updated_at = NOW()
       WHERE id = $1 AND (refresh_lease_expires_at IS NULL OR refresh_lease_expires_at <= NOW())
       RETURNING generation`,
-    [input.grantId, input.owner, leaseSeconds],
+    [input.grantId, leaseOwner, leaseSeconds],
   );
   const row = result.rows[0];
-  return row ? { generation: Number(row.generation) } : null;
+  return row ? { generation: Number(row.generation), leaseOwner } : null;
 }
 
-export async function releaseRefreshLease(client: PoolClient, grantId: string): Promise<void> {
-  await client.query(
+/**
+ * Release the lease only if this acquisition still holds it.
+ *
+ * A late catch must not clear a lease another worker took over after ours
+ * expired: that would let a third worker refresh the same rotating token
+ * concurrently. The check is the exact stored owner, not the generation - the
+ * generation moves during a legitimate refresh race, and clearing our own lease
+ * after losing that race is exactly what makes the retry safe. Returns whether
+ * the lease was actually ours to release.
+ */
+export async function releaseRefreshLease(client: PoolClient, input: {
+  grantId: string;
+  leaseOwner: string;
+}): Promise<boolean> {
+  const result = await client.query(
     `UPDATE oauth_grants
         SET refresh_lease_expires_at = NULL, refresh_lease_owner = NULL, updated_at = NOW()
-      WHERE id = $1`,
-    [grantId],
+      WHERE id = $1 AND refresh_lease_owner = $2`,
+    [input.grantId, input.leaseOwner],
   );
+  return (result.rowCount ?? 0) > 0;
 }
 
 /**
@@ -327,7 +356,7 @@ async function getProviderAccessToken<TConfig>(profile: ProviderTokenProfile<TCo
     const guarded = await withTransaction(client => readGrantForUser(client, { userId: input.userId, connectionId: input.connectionId, audience }));
     const superseded = usableToken(guarded, now, skewMs);
     if (superseded) {
-      await withTransaction(client => releaseRefreshLease(client, initial.id)).catch(() => {});
+      await withTransaction(client => releaseRefreshLease(client, { grantId: initial.id, leaseOwner: lease.leaseOwner })).catch(() => {});
       return { ...superseded, refreshed: true };
     }
     const tokens = await profile.exchange({
@@ -364,7 +393,7 @@ async function getProviderAccessToken<TConfig>(profile: ProviderTokenProfile<TCo
       // The consent was revoked or the client changed: stop automatic refresh.
       await withTransaction(client => markGrantReauthRequired(client, { grantId: initial.id, reason: caught.code })).catch(() => {});
     } else {
-      await withTransaction(client => releaseRefreshLease(client, initial.id)).catch(() => {});
+      await withTransaction(client => releaseRefreshLease(client, { grantId: initial.id, leaseOwner: lease.leaseOwner })).catch(() => {});
     }
     throw caught;
   }
