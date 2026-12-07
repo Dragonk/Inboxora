@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Security
+- Frontend production dependencies patched for the advisories reported by `npm audit --omit=dev --audit-level=high` (3 high, 1 moderate, 2 low): `dompurify` 3.4.17 -> 3.5.1 (template-expression bypasses when sanitized output is reparsed), `i18next` 26.0.8 -> 26.7.2 (`deepExtend` recursing into inherited built-ins could corrupt shared built-in objects), `react-router-dom` 7.18.4 -> 7.18.7 (react-router denial of service during SSR route-manifest expansion and prototype pollution via the vendored turbo-stream deserializer), and `mermaid` 11.17.2 -> 12.2.0 (mermaid 11 pinned `katex ^0.16`, affected by a trust-restriction bypass through existing prototype pollution; mermaid 12.2.0 depends on `katex ^0.18`). `mermaid` is pinned exactly to 12.2.0 because 12.3.0 removed `[ ] ( ) { } |` from flowchart edge IDs, which would stop diagrams such as `A e[1]@--> B` from parsing; the API used by the app (`initialize`/`render`) is unchanged. `npm audit --omit=dev` reports no vulnerabilities after the patch.
+
 ## [4.4.6] - 2026-11-26
 
 ### Security
