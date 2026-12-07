@@ -49,6 +49,8 @@ beforeEach(() => {
       id: messageId, uid: 5, folder: 'INBOX', account_id: accountId,
       attachments: [{ part: '2', filename: 'source.bin', type: 'application/octet-stream', size: 4 }],
     }] : [] };
+    // The early receipt read finds nothing for a fresh key.
+    if (sql.includes('SELECT status, request_fingerprint, result')) return { rows: [] };
     if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
     if (sql.includes('DELETE FROM send_idempotency')) return { rows: [], rowCount: 1 };
     if (sql.includes('UPDATE send_idempotency')) return { rows: [], rowCount: 1 };
