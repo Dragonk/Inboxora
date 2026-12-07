@@ -99,12 +99,12 @@ describe('POST /oauth/microsoft/device', () => {
       if (String(url).startsWith(base)) return realFetch(url, init);
       return { ok: true, status: 200, json: async () => ({ error: 'authorization_pending' }) } as Response;
     }));
-    const first = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${started.flowId}`);
+    const first = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${started.flowId}`, { method: 'POST' });
     expect(first.status).toBe(200);
     expect((await first.json() as { status: string }).status).toBe('pending');
     const providerCallsAfterFirst = vi.mocked(fetch).mock.calls.length;
 
-    const second = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${started.flowId}`);
+    const second = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${started.flowId}`, { method: 'POST' });
     expect((await second.json() as { status: string }).status).toBe('pending');
     // The second poll answered from the flow's own state: no further call reached the provider.
     expect(vi.mocked(fetch).mock.calls.length).toBe(providerCallsAfterFirst);
@@ -120,14 +120,20 @@ describe('POST /oauth/microsoft/device', () => {
     expect(first.flowId).not.toBe(second.flowId);
 
     // Polling each id reaches its own flow rather than whichever started last.
-    const polledFirst = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${first.flowId}`);
+    const polledFirst = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${first.flowId}`, { method: 'POST' });
     expect(polledFirst.status).toBe(200);
-    const polledSecond = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${second.flowId}`);
+    const polledSecond = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${second.flowId}`, { method: 'POST' });
     expect(polledSecond.status).toBe(200);
 
     // And an id that is not this user's is refused rather than served.
-    const foreign = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=not-a-flow`);
+    const foreign = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=not-a-flow`, { method: 'POST' });
     expect(foreign.status).toBe(400);
+  });
+
+  it('refuses to poll over GET, because a poll changes state', async () => {
+    const started = await (await startDevice()).json() as { flowId?: string };
+    const response = await realFetch(`${base}/oauth/microsoft/device/poll?flowId=${started.flowId}`);
+    expect(response.status).toBe(404);
   });
 
   it('starts the flow when the method is enabled, returning only what the user needs', async () => {

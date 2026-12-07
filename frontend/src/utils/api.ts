@@ -461,7 +461,7 @@ export const api = {
     // The flow id names which pending flow to poll: a second start for another mailbox must not make
     // the first one unobservable.
     const suffix = flowId ? `?flowId=${encodeURIComponent(flowId)}` : '';
-    const res = await fetch(`/oauth/microsoft/device/poll${suffix}`, { credentials: 'include' });
+    const res = await fetch(`/oauth/microsoft/device/poll${suffix}`, { method: 'POST', credentials: 'include', headers: { [CSRF_HEADER]: 'XMLHttpRequest' } });
     return res.json();
   },
   // The provider (Graph) connection via device code: a public client, so it needs neither a secret nor
