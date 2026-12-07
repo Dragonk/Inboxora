@@ -80,6 +80,12 @@ export async function moveGmailMessageToLabel(input: {
   destinationPath: string;
   /** The local folder being left, when there is one. */
   sourcePath?: string | null;
+  /**
+   * A caller that retries can pass a stable value so a replay answers from the
+   * mutation journal instead of re-sending a label change that may already have
+   * applied (and could undo a later edit). Defaults to now.
+   */
+  intentAt?: string;
 }): Promise<MoveGmailMessageResult> {
   const destinationLabelId = await gmailLabelIdForPath({
     connectionId: input.connectionId,
@@ -101,7 +107,7 @@ export async function moveGmailMessageToLabel(input: {
     providerMessageId: input.providerMessageId,
     addLabelIds,
     removeLabelIds,
-    intentAt: new Date().toISOString(),
+    intentAt: input.intentAt ?? new Date().toISOString(),
   };
   const result = await runProviderMutation(
     {

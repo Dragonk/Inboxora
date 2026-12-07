@@ -1585,6 +1585,20 @@ function imapFlagProtectedSql(flag: 'Seen' | 'Flagged'): string {
 
 class MailFlagObservationError extends Error {}
 
+/**
+ * What one native snooze wakeup did, so the shared tail counts each change once.
+ *
+ * A provider wakeup is two effects (move and unread), and either may already have
+ * been applied and counted by the time it returns.
+ */
+type SnoozeWakeResult = {
+  woken: boolean;
+  /** The unread write was confirmed and its publish() already recounted the folder. */
+  unreadCounted?: boolean;
+  /** The wakeup already applied the move's folder-count deltas; the tail must not. */
+  countsAdjusted?: boolean;
+};
+
 // Lock before inspecting guards, so a concurrent user intent cannot create a
 // protected observation after we decided no readback was needed. Persist the
 // obligation in the same transaction as ingest, before its cursor can advance.
@@ -5833,58 +5847,83 @@ export class ImapManager {
    * is no new provider id or uid to adopt; the shared move helper re-homes the local
    * row itself. The unread flag goes through the durable flag journal
    * (`mailFlagState`), which is also what projects `UNREAD` back onto the local row
-   * once Gmail confirms, so a transient flag failure is retried by the flag worker
-   * instead of being lost.
+   * once Gmail confirms.
    *
-   * Returns false when the provider did not confirm the move, which the caller turns
-   * into a thrown error so the snooze record survives and the row is retried next
-   * cycle rather than being dropped.
+   * The move and the unread write fail separately: when the move already happened but
+   * the unread write could not be journaled, the snooze record is kept and re-pointed
+   * at the destination folder. The next cycle then retries only the unread write
+   * instead of re-applying the move (which could undo later label edits) or dropping
+   * the record with the message still read.
    */
   private async wakeSnoozedGmailMessage(
     account: EmailAccountRow,
-    row: { user_id: string; account_id: string; message_id: string; provider_message_id: string | null; original_folder: string; snoozed_folder: string },
-  ): Promise<boolean> {
-    if (!account.provider_connection_id || !row.provider_message_id) return false;
-    const moved = await moveGmailMessageToLabel({
-      userId: row.user_id,
-      accountId: row.account_id,
-      connectionId: account.provider_connection_id,
-      config: googleConfigFromEnv(),
-      resourceId: row.message_id,
-      providerMessageId: row.provider_message_id,
-      destinationPath: row.original_folder,
-      sourcePath: row.snoozed_folder,
-    });
-    if (!moved.moved) {
-      console.warn(`Snooze wakeup: Gmail did not move message ${row.message_id} back to ${row.original_folder}`);
-      return false;
+    row: { snooze_id: string; user_id: string; account_id: string; message_id: string; provider_message_id: string | null; original_folder: string; snoozed_folder: string; is_read: boolean | null },
+  ): Promise<SnoozeWakeResult> {
+    if (!account.provider_connection_id || !row.provider_message_id) return { woken: false };
+    // A previous cycle moved the message but could not journal the unread write:
+    // snoozed_folder now names the destination and the move's counts are applied.
+    const unreadOnly = row.snoozed_folder === row.original_folder;
+    if (!unreadOnly) {
+      const moved = await moveGmailMessageToLabel({
+        userId: row.user_id,
+        accountId: row.account_id,
+        connectionId: account.provider_connection_id,
+        config: googleConfigFromEnv(),
+        resourceId: row.message_id,
+        providerMessageId: row.provider_message_id,
+        destinationPath: row.original_folder,
+        sourcePath: row.snoozed_folder,
+        // Stable across wakeup retries: a retry after an unknown outcome must replay
+        // the journal entry instead of re-sending the label change, which could
+        // restore a folder the user has edited since.
+        intentAt: `snooze-wakeup:${row.snooze_id}`,
+      });
+      if (!moved.moved) {
+        console.warn(`Snooze wakeup: Gmail did not move message ${row.message_id} back to ${row.original_folder}`);
+        return { woken: false };
+      }
     }
-    await pushGmailMessageFlag({
-      userId: row.user_id,
-      account,
-      accountId: row.account_id,
-      messageId: row.message_id,
-      providerMessageId: row.provider_message_id,
-      flag: '\\Seen',
-      value: false,
-    }).then(outcome => {
-      // The intent is durable: anything short of confirmation is retried (or read
-      // back) by the flag worker, so it only deserves a warning here.
-      if (outcome.status !== 'confirmed' && outcome.status !== 'accepted') {
+    try {
+      const outcome = await pushGmailMessageFlag({
+        userId: row.user_id,
+        account,
+        accountId: row.account_id,
+        messageId: row.message_id,
+        providerMessageId: row.provider_message_id,
+        flag: '\\Seen',
+        value: false,
+      });
+      // A confirmed (or reconciled) write runs publish(), which recounts the
+      // destination folder with the message already unread; the tail must not add
+      // that unread a second time. Anything else leaves the count to the tail and to
+      // the worker's later recount.
+      const unreadCounted = outcome.status === 'confirmed' || outcome.code === 'RECONCILED_PROVIDER_STATE';
+      if (outcome.status !== 'confirmed' && outcome.status !== 'accepted' && !unreadCounted) {
         console.warn(`Snooze wakeup: Gmail did not confirm marking message ${row.message_id} unread (${outcome.status}${outcome.code ? `: ${outcome.code}` : ''})`);
       }
-    }).catch(error => console.warn('Snooze wakeup: could not mark the message unread on Gmail:', error instanceof Error ? error.message : error));
-    return true;
+      return { woken: true, unreadCounted, countsAdjusted: unreadOnly };
+    } catch (error) {
+      console.warn('Snooze wakeup: could not mark the message unread on Gmail:', error instanceof Error ? error.message : error);
+      if (unreadOnly) return { woken: false };
+      // The move happened; keep the record findable from the destination folder so
+      // the unread write is retried instead of being lost with the record. The
+      // marker is written first: if it fails, no count is adjusted and the next
+      // cycle still sees the original state.
+      await query('UPDATE snoozed_messages SET snoozed_folder = $1 WHERE id = $2', [row.original_folder, row.snooze_id]);
+      adjustFolderCounts(row.account_id, row.snoozed_folder, -1, row.is_read ? 0 : -1);
+      adjustFolderCounts(row.account_id, row.original_folder, 1, 0);
+      return { woken: false };
+    }
   }
 
   /** Wake one snoozed native message through the provider that owns it. */
   private async wakeSnoozedNativeMessage(
     account: EmailAccountRow,
-    row: { user_id: string; account_id: string; message_id: string; provider_message_id: string | null; original_folder: string; snoozed_folder: string },
-  ): Promise<boolean> {
-    if (account.mail_transport === 'microsoft_graph') return this.wakeSnoozedGraphMessage(account, row);
+    row: { snooze_id: string; user_id: string; account_id: string; message_id: string; provider_message_id: string | null; original_folder: string; snoozed_folder: string; is_read: boolean | null },
+  ): Promise<SnoozeWakeResult> {
+    if (account.mail_transport === 'microsoft_graph') return { woken: await this.wakeSnoozedGraphMessage(account, row) };
     if (account.mail_transport === 'gmail_api') return this.wakeSnoozedGmailMessage(account, row);
-    return false;
+    return { woken: false };
   }
 
   async _runSnoozeWakeup() {
@@ -5917,11 +5956,15 @@ export class ImapManager {
         // non-UIDPLUS cases — is skipped entirely. The snooze record, the counts and
         // the broadcast after this block are shared.
         if (account.mail_transport === 'microsoft_graph' || account.mail_transport === 'gmail_api') {
-          const woken = await this.wakeSnoozedNativeMessage(account, row);
-          if (!woken) throw new Error(`${account.mail_transport} did not confirm the snooze wakeup`);
+          const result = await this.wakeSnoozedNativeMessage(account, row);
+          if (!result.woken) throw new Error(`${account.mail_transport} did not confirm the snooze wakeup`);
           await query('DELETE FROM snoozed_messages WHERE id = $1', [row.snooze_id]);
-          adjustFolderCounts(row.account_id, row.snoozed_folder, -1, row.is_read ? 0 : -1);
-          adjustFolderCounts(row.account_id, row.original_folder, 1, 1);
+          // A wakeup that already applied its move deltas (Gmail retry after an
+          // unread write that could not be journaled) must not count them again.
+          if (!result.countsAdjusted) {
+            adjustFolderCounts(row.account_id, row.snoozed_folder, -1, row.is_read ? 0 : -1);
+            adjustFolderCounts(row.account_id, row.original_folder, 1, result.unreadCounted ? 0 : 1);
+          }
           this.broadcast({ type: 'snooze_wakeup', accountId: row.account_id }, row.user_id);
           continue;
         }
