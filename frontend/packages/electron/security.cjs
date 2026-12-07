@@ -52,6 +52,30 @@ function isSameOrigin(configuredHost, candidateUrl) {
   }
 }
 
+function frameOriginValue(frameOrigin, frameUrl) {
+  if (typeof frameOrigin === 'string' && frameOrigin && frameOrigin !== 'null') return frameOrigin;
+  return typeof frameUrl === 'string' ? frameUrl : '';
+}
+
+/**
+ * Classifies the document that owns an IPC frame.
+ *
+ * Returns `'app'` for the configured Inboxora origin, `'local'` for one of the
+ * bundled native-shell pages, and `'untrusted'` for everything else. The OIDC
+ * identity-provider document shares the main window's webContents with the
+ * application, so matching the sender alone would trust it; only the exact
+ * configured origin does.
+ */
+function classifyDocumentTrust({ host, frameOrigin, frameUrl, localPageUrls = [] } = {}) {
+  if (typeof frameUrl === 'string' && localPageUrls.includes(frameUrl)) return 'local';
+  if (typeof host !== 'string' || !host) return 'untrusted';
+
+  const origin = frameOriginValue(frameOrigin, frameUrl);
+  if (!origin) return 'untrusted';
+
+  return isSameOrigin(host, origin) ? 'app' : 'untrusted';
+}
+
 function isOidcStart(url) {
   return /^\/auth\/oidc\/[^/]+\/start\/?$/.test(url.pathname);
 }
@@ -134,6 +158,7 @@ function hasMatchingMacTeam(installedOutput, downloadedOutput) {
 }
 
 module.exports = {
+  classifyDocumentTrust,
   createNavigationPolicy,
   hasMatchingMacTeam,
   hasMatchingWindowsPublisher,
