@@ -31,10 +31,12 @@ import { learnLocalRecipient } from './contactRecipientLearning.js';
 import { deleteGraphMessagePermanently } from './providers/microsoft/graphMailMove.js';
 import { graphFolderIdForPath, syncGraphMailFoldersForAccount } from './providers/microsoft/graphMailSync.js';
 import { graphCreateMailFolder } from './providers/microsoft/graphMailMutations.js';
+import { gmailCreateLabel } from './providers/google/gmailMailMutations.js';
+import { gmailLabelIdForPath, syncGmailMailLabelsForAccount } from './providers/google/gmailMailSync.js';
 import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js';
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
 import { runProviderMutation } from './providerMutationService.js';
-import { microsoftConfigFromEnv } from './providerAuthService.js';
+import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { persistConversationCopyForRow } from './conversationRowIngest.js';
 import { providerFetchQuery, providerCapabilitiesFromClient } from './providerThreadAdapter.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
@@ -5185,8 +5187,22 @@ export class ImapManager {
     // labels capability, the folder routes and GTD, and every one of them would
     // otherwise need its own copy of the rule.
     if (account.mail_transport && account.mail_transport !== 'imap_smtp') {
-      if (!account.provider_connection_id) throw new Error(`ensureFolder: account ${account.id} has no Microsoft connection`);
+      if (!account.provider_connection_id) throw new Error(`ensureFolder: account ${account.id} has no provider connection`);
       const connectionId = account.provider_connection_id;
+      if (account.mail_transport === 'gmail_api') {
+        const config = googleConfigFromEnv();
+        const resolve = () => gmailLabelIdForPath({ connectionId, accountId: account.id, path });
+        if (await resolve()) return { path, created: false };
+        try {
+          await gmailCreateLabel({ userId: account.user_id, connectionId, config }, path);
+        } catch (error) {
+          // A concurrent create is not a failure: discovery below finds the label.
+          if (!(await resolve())) throw error;
+        }
+        await syncGmailMailLabelsForAccount({ userId: account.user_id, connectionId, accountId: account.id, config });
+        if (!(await resolve())) throw new Error(`ensureFolder: Gmail did not create or discover "${path}"`);
+        return { path, created: true };
+      }
       const resolve = () => graphFolderIdForPath({ connectionId, accountId: account.id, path });
       if (await resolve()) return { path, created: false };
       await graphCreateMailFolder({ userId: account.user_id, connectionId, config: microsoftConfigFromEnv() }, path);
