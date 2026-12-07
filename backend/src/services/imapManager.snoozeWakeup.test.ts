@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   moveGmailMessageToLabel: vi.fn(),
   gmailMessageMoveState: vi.fn(),
   pushGmailMessageFlag: vi.fn(),
+  resumeGmailMessageFlag: vi.fn(),
   adjustFolderCounts: vi.fn(),
 }));
 
@@ -36,7 +37,10 @@ vi.mock('./providers/google/gmailMailMove.js', () => ({
   moveGmailMessageToLabel: mocks.moveGmailMessageToLabel,
   gmailMessageMoveState: mocks.gmailMessageMoveState,
 }));
-vi.mock('./providerMailFlagWrite.js', () => ({ pushGmailMessageFlag: mocks.pushGmailMessageFlag }));
+vi.mock('./providerMailFlagWrite.js', () => ({
+  pushGmailMessageFlag: mocks.pushGmailMessageFlag,
+  resumeGmailMessageFlag: mocks.resumeGmailMessageFlag,
+}));
 vi.mock('../utils/mailUtils.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../utils/mailUtils.js')>();
   return { ...actual, adjustFolderCounts: mocks.adjustFolderCounts };
@@ -76,6 +80,7 @@ let due: typeof dueRow;
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
+  mocks.resumeGmailMessageFlag.mockResolvedValue(null);
   due = { ...dueRow };
   mocks.query.mockImplementation(async (sql: unknown) => {
     const text = String(sql);
@@ -262,18 +267,44 @@ describe('snooze wakeup on a Gmail API account', () => {
     ]);
   });
 
-  it('retries only the unread write once the move was already kept', async () => {
+  it('resumes the existing unread intent instead of enqueueing another one', async () => {
     due = { ...dueRow, snoozed_folder: 'INBOX' };
-    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+    mocks.resumeGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
 
     await manager._runSnoozeWakeup();
 
     expect(mocks.moveGmailMessageToLabel).not.toHaveBeenCalled();
-    expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
+    expect(mocks.resumeGmailMessageFlag).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: MESSAGE_ID, flag: '\\Seen', value: false,
+    }));
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
     // The move's deltas were applied in the failed cycle; publish() recounts the
     // destination on confirmation, so this cycle must not adjust counts again.
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
+  });
+
+  it('does not revive an unread write when the user has since read the message', async () => {
+    due = { ...dueRow, snoozed_folder: 'INBOX', is_read: true };
+    // No intent left to resume and the message is read: enqueueing again would
+    // override the user's later read action.
+    mocks.resumeGmailMessageFlag.mockResolvedValue(null);
+
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
+    expect(snoozeDeleted()).toBe(true);
+  });
+
+  it('enqueues the unread write when the earlier enqueue never persisted', async () => {
+    due = { ...dueRow, snoozed_folder: 'INBOX', is_read: false };
+    mocks.resumeGmailMessageFlag.mockResolvedValue(null);
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
+    expect(snoozeDeleted()).toBe(true);
   });
 
   it('adds the unread delta when the flag write is only deferred', async () => {

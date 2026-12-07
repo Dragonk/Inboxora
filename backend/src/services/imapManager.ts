@@ -34,7 +34,7 @@ import { graphCreateMailFolder } from './providers/microsoft/graphMailMutations.
 import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js';
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
 import { moveGmailMessageToLabel, gmailMessageMoveState } from './providers/google/gmailMailMove.js';
-import { pushGmailMessageFlag } from './providerMailFlagWrite.js';
+import { pushGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { persistConversationCopyForRow } from './conversationRowIngest.js';
@@ -5917,7 +5917,7 @@ export class ImapManager {
       }
     }
     try {
-      const outcome = await pushGmailMessageFlag({
+      const flagWrite = {
         userId: row.user_id,
         account,
         accountId: row.account_id,
@@ -5925,13 +5925,18 @@ export class ImapManager {
         providerMessageId,
         flag: '\\Seen',
         value: false,
-      });
+      };
+      // Cleanup recovery resumes the intent the journal already holds; only an
+      // enqueue that never persisted is retried, and never over a later read.
+      const outcome = unreadOnly
+        ? await resumeGmailMessageFlag(flagWrite) ?? (row.is_read ? null : await pushGmailMessageFlag(flagWrite))
+        : await pushGmailMessageFlag(flagWrite);
       // A confirmed (or reconciled) write runs publish(), which recounts the
       // destination folder with the message already unread; the tail must not add
       // that unread a second time. Anything else leaves the count to the tail and to
       // the worker's later recount.
-      const unreadCounted = outcome.status === 'confirmed' || outcome.code === 'RECONCILED_PROVIDER_STATE';
-      if (outcome.status !== 'confirmed' && outcome.status !== 'accepted' && !unreadCounted) {
+      const unreadCounted = outcome !== null && (outcome.status === 'confirmed' || outcome.code === 'RECONCILED_PROVIDER_STATE');
+      if (outcome && outcome.status !== 'confirmed' && outcome.status !== 'accepted' && !unreadCounted) {
         console.warn(`Snooze wakeup: Gmail did not confirm marking message ${row.message_id} unread (${outcome.status}${outcome.code ? `: ${outcome.code}` : ''})`);
       }
       return { woken: true, unreadCounted, countsAdjusted: unreadOnly };

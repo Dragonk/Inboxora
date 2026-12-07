@@ -1,4 +1,5 @@
 import type { EmailAccountRow } from './imapManager.js';
+import { query } from './db.js';
 import { enqueueMailFlagIntent, enqueueMailFlagIntents, processMailFlagIntent } from './mailFlagState.js';
 import type { MailFlagOutcome, MailFlagIntentInput, MailFlagPorts } from './mailFlagState.js';
 export interface ImapFlagPort {
@@ -87,6 +88,22 @@ export async function pushGraphMessageFlag(options: NativeOptions): Promise<Mail
 }
 export async function pushGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome> {
     return pushProviderMessageFlag({ ...options, uid: 0, folder: '', manager: nativePort });
+}
+/**
+ * Retry the flag intent the journal already holds instead of reserving a new generation.
+ *
+ * A cleanup retry (the wakeup record could not be deleted after its unread write)
+ * must not enqueue again: a new generation would override a later user action such as
+ * marking the message read. Returns null when no intent exists, so the caller can
+ * enqueue only when the earlier write was never persisted.
+ */
+export async function resumeGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome | null> {
+    const existing = await query<{ status: string }>(
+        'SELECT status FROM mail_flag_intents WHERE message_id = $1 AND flag = $2',
+        [options.messageId, options.flag],
+    );
+    if (!existing.rows.length) return null;
+    return processMailFlagIntent(options.messageId, options.flag, { manager: nativePort });
 }
 export function mailFlagResponse(outcomes: Array<MailFlagOutcome & {
     id: string;
