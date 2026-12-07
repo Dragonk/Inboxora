@@ -548,7 +548,7 @@ router.post('/2fa/verify-email-otp', authLimiter, async (req, res) => {
 });
 
 // GET /api/auth/2fa/enrollment/setup — generate TOTP QR for forced enrollment
-router.get('/2fa/enrollment/setup', async (req, res) => {
+router.post('/2fa/enrollment/setup', async (req, res) => {
   if (!req.session.pendingUserId || !req.session.pendingMFAEnrollment) {
     return res.status(400).json({ error: 'No pending enrollment' });
   }

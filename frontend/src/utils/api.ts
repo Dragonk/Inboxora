@@ -260,14 +260,14 @@ export const api = {
 
   // TOTP / 2FA
   totp: {
-    setup: () => request('GET', '/totp/setup'),
+    setup: () => request('POST', '/totp/setup'),
     enable: (code: string) => request('POST', '/totp/enable', { code }),
     disable: (password: string) => request('POST', '/totp/disable', { password }),
     cancel: () => request('POST', '/totp/cancel'),
     challenge: (code: string, rememberDevice: boolean) => request('POST', '/auth/2fa/challenge', { code, rememberDevice }),
     sendEmailOtp: () => request('POST', '/auth/2fa/send-email-otp'),
     verifyEmailOtp: (code: string, rememberDevice: boolean) => request('POST', '/auth/2fa/verify-email-otp', { code, rememberDevice }),
-    enrollmentSetup: () => request('GET', '/auth/2fa/enrollment/setup'),
+    enrollmentSetup: () => request('POST', '/auth/2fa/enrollment/setup'),
     enrollmentEnable: (code: string) => request('POST', '/auth/2fa/enrollment/enable', { code }),
   },
 
