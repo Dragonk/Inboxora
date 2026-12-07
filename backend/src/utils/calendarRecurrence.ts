@@ -284,8 +284,35 @@ export function mergeCalendarResource(raw: string | null | undefined, replacemen
     target.removeAllProperties(field);
     for (const property of replacement.getAllProperties(field)) target.addProperty(new ICAL.Property(structuredClone(property.toJSON())));
   }
-  if (cancel) target.updatePropertyWithValue('status', 'CANCELLED');
-  else if (target.getFirstPropertyValue('status') === 'CANCELLED') target.removeAllProperties('status');
+  if (cancel) {
+    target.updatePropertyWithValue('status', 'CANCELLED');
+    // A cancelled override is identified by its RECURRENCE-ID: iTIP clients
+    // match the CANCEL on it, so DTSTART/DTEND must name that occurrence and
+    // not the master's first one.
+    const idProperty = target.getFirstProperty('recurrence-id');
+    const id = idProperty?.getFirstValue() as ICAL.Time | null;
+    if (id) {
+      const masterStart = master.getFirstPropertyValue('dtstart') as ICAL.Time | null;
+      const masterEnd = master.getFirstPropertyValue('dtend') as ICAL.Time | null;
+      const duration = masterStart && masterEnd ? masterEnd.subtractDate(masterStart) : null;
+      target.removeAllProperties('dtstart');
+      target.removeAllProperties('dtend');
+      target.removeAllProperties('duration');
+      const dtstart = new ICAL.Property('dtstart');
+      dtstart.setValue(id.clone());
+      const tzid = idProperty?.getParameter('tzid');
+      if (tzid) dtstart.setParameter('tzid', tzid);
+      target.addProperty(dtstart);
+      if (duration) {
+        const end = id.clone();
+        end.addDuration(duration);
+        const dtend = new ICAL.Property('dtend');
+        dtend.setValue(end);
+        if (tzid) dtend.setParameter('tzid', tzid);
+        target.addProperty(dtend);
+      }
+    }
+  } else if (target.getFirstPropertyValue('status') === 'CANCELLED') target.removeAllProperties('status');
   return root.toString();
 }
 

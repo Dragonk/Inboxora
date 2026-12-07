@@ -46,6 +46,15 @@ describe('recurring calendar resources', () => {
    expect(events).toHaveLength(3);
    expect(startIso(findEvent(events, 'Moved'))).toBe('2026-04-06T09:00:00.000Z');
  });
+ it('writes a cancellation at the occurrence it names, not at the series start', () => {
+   const replacement = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:series', 'DTSTART;TZID=Europe/Warsaw:20260322T090000', 'DTEND;TZID=Europe/Warsaw:20260322T100000', 'SUMMARY:Weekly', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+   const merged = mergeCalendarResource(resource(), replacement, '2026-04-05T09:00:00', true);
+   // iTIP clients pair the CANCEL with the instance named by RECURRENCE-ID.
+   expect(merged).toMatch(/RECURRENCE-ID;TZID=Europe\/Warsaw:20260405T090000/);
+   expect(merged).toMatch(/DTSTART;TZID=Europe\/Warsaw:20260405T090000/);
+   expect(merged).toMatch(/DTEND;TZID=Europe\/Warsaw:20260405T100000/);
+   expect(merged).toMatch(/STATUS:CANCELLED/);
+ });
  it('edits and cancels one instance without removing recurrence or alarms', () => {
    const raw = resource('BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Reminder\r\nEND:VALARM');
    const replacement = resource().replace('SUMMARY:Weekly','SUMMARY:Changed').replace('20260322T090000','20260329T120000').replace('20260322T100000','20260329T130000');
