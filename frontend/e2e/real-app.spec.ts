@@ -98,7 +98,9 @@ test('V3 calendar creates, reloads and deletes an event against the live API', a
     await expect(editor).toBeHidden();
     await page.reload(); await navigate();
     await selectCalendarView(page, 'agenda');
-    await page.getByTestId('calendar-agenda-view').getByRole('button', { name: new RegExp(name) }).click();
+    // The agenda lists an event once per day it occupies, so one crossing midnight
+    // (or a leftover from an earlier retry) resolves to more than one button.
+    await page.getByTestId('calendar-agenda-view').getByRole('button', { name: new RegExp(name) }).first().click();
     // Every event opens the read-only preview first (its description renders like a
     // message body); the editor is one step further, behind Edit.
     const preview = page.getByTestId('calendar-event-preview');
