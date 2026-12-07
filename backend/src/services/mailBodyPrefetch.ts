@@ -77,10 +77,10 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
     // stream picks different ones instead of duplicating work.
     await client.query('BEGIN');
     const limit = await readMailPrefetchLimit(client);
-    if (limit === 0) { await client.query('COMMIT'); return; }
+    if (limit === 0) { await client.query('COMMIT'); active.delete(account.id); return; }
     const candidates = [...new Set(ids)].slice(0, limit);
     const lock = await client.query<{ ok: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext($1), 147) AS ok', [`mail-body-prefetch:${account.id}`]);
-    if (!lock.rows[0].ok) { await client.query('COMMIT'); return; }
+    if (!lock.rows[0].ok) { await client.query('COMMIT'); active.delete(account.id); return; }
     const owned = await client.query(`SELECT 1 FROM email_accounts a
       WHERE a.id=$1 AND a.user_id=$2 AND a.enabled=true
         AND COALESCE(a.mail_transport,'imap_smtp')=$3
@@ -89,7 +89,7 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
         AND ($5::boolean=false OR EXISTS (SELECT 1 FROM provider_connections pc
           WHERE pc.id=a.provider_connection_id AND pc.user_id=a.user_id AND pc.status='active'))`,
     [account.id,account.user_id,transport,account.provider_connection_id ?? null,native]);
-    if (!owned.rows.length) { await client.query('COMMIT'); return; }
+    if (!owned.rows.length) { await client.query('COMMIT'); active.delete(account.id); return; }
     const messages = await client.query<PrefetchMessage>(`UPDATE messages SET body_prefetch_after=NOW()+INTERVAL '5 minutes'
       WHERE id IN (SELECT id FROM messages WHERE account_id=$1 AND id=ANY($2::uuid[]) AND is_deleted=false
         AND body_html IS NULL AND body_text IS NULL
@@ -105,6 +105,8 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
+    // The loop below is never entered, so its finally cannot clean this up.
+    active.delete(account.id);
     throw error;
   } finally {
     client.release();
