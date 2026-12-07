@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   gmailMessageMoveState: vi.fn(),
   pushGmailMessageFlag: vi.fn(),
   resumeGmailMessageFlag: vi.fn(),
+  refreshGmailFolderCounts: vi.fn(),
   adjustFolderCounts: vi.fn(),
 }));
 
@@ -37,6 +38,10 @@ vi.mock('./providers/google/gmailMailMove.js', () => ({
   moveGmailMessageToLabel: mocks.moveGmailMessageToLabel,
   gmailMessageMoveState: mocks.gmailMessageMoveState,
 }));
+vi.mock('./providers/google/gmailMailSync.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./providers/google/gmailMailSync.js')>();
+  return { ...actual, refreshGmailFolderCounts: mocks.refreshGmailFolderCounts };
+});
 vi.mock('./providerMailFlagWrite.js', () => ({
   pushGmailMessageFlag: mocks.pushGmailMessageFlag,
   resumeGmailMessageFlag: mocks.resumeGmailMessageFlag,
@@ -77,13 +82,19 @@ const gmailAccount = {
 
 let manager: ImapManager;
 let due: typeof dueRow;
+let failSnoozeDelete: boolean;
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
   mocks.resumeGmailMessageFlag.mockResolvedValue(null);
   due = { ...dueRow };
+  failSnoozeDelete = false;
   mocks.query.mockImplementation(async (sql: unknown) => {
     const text = String(sql);
+    if (failSnoozeDelete && text.startsWith('DELETE FROM snoozed_messages')) {
+      failSnoozeDelete = false;
+      throw new Error('delete unavailable');
+    }
     if (text.includes('FROM snoozed_messages sm') && text.includes('JOIN messages m')) {
       return { rows: [due], rowCount: 1 };
     }
@@ -279,8 +290,9 @@ describe('snooze wakeup on a Gmail API account', () => {
     }));
     expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
-    // The move's deltas were applied in the failed cycle; publish() recounts the
-    // destination on confirmation, so this cycle must not adjust counts again.
+    // The move marker does not prove the count deltas ran, so cleanup recounts
+    // instead of adjusting again (publish() already handled the unread).
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledWith(expect.anything(), ACCOUNT_ID);
     expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
@@ -294,6 +306,7 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     expect(mocks.pushGmailMessageFlag).not.toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalled();
   });
 
   it('enqueues the unread write when the earlier enqueue never persisted', async () => {
@@ -305,6 +318,29 @@ describe('snooze wakeup on a Gmail API account', () => {
 
     expect(mocks.pushGmailMessageFlag).toHaveBeenCalled();
     expect(snoozeDeleted()).toBe(true);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalled();
+  });
+
+  it('reconciles the folder counts when a completed wakeup could not delete its record', async () => {
+    mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'INBOX' });
+    mocks.pushGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+    mocks.resumeGmailMessageFlag.mockResolvedValue({ status: 'confirmed' });
+    failSnoozeDelete = true;
+
+    await manager._runSnoozeWakeup();
+
+    // The tail stopped at the failed delete, so no delta was applied.
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
+    expect(mocks.refreshGmailFolderCounts).not.toHaveBeenCalled();
+
+    // The move marker committed with the move, so the retry finishes cleanup by
+    // reconciling the counts instead of trusting that the deltas ran.
+    due = { ...dueRow, snoozed_folder: 'INBOX' };
+    await manager._runSnoozeWakeup();
+
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(1);
+    expect(mocks.refreshGmailFolderCounts).toHaveBeenCalledTimes(1);
+    expect(mocks.adjustFolderCounts).not.toHaveBeenCalled();
   });
 
   it('adds the unread delta when the flag write is only deferred', async () => {

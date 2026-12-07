@@ -34,6 +34,7 @@ import { graphCreateMailFolder } from './providers/microsoft/graphMailMutations.
 import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js';
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
 import { moveGmailMessageToLabel, gmailMessageMoveState } from './providers/google/gmailMailMove.js';
+import { refreshGmailFolderCounts } from './providers/google/gmailMailSync.js';
 import { pushGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
@@ -1595,8 +1596,11 @@ type SnoozeWakeResult = {
   woken: boolean;
   /** The unread write was confirmed and its publish() already recounted the folder. */
   unreadCounted?: boolean;
-  /** The wakeup already applied the move's folder-count deltas; the tail must not. */
-  countsAdjusted?: boolean;
+  /**
+   * The move marker is set but does not prove the count deltas ran; the tail must
+   * reconcile the folder counts from the rows instead of applying deltas.
+   */
+  reconcileCounts?: boolean;
 };
 
 // Lock before inspecting guards, so a concurrent user intent cannot create a
@@ -5939,7 +5943,7 @@ export class ImapManager {
       if (outcome && outcome.status !== 'confirmed' && outcome.status !== 'accepted' && !unreadCounted) {
         console.warn(`Snooze wakeup: Gmail did not confirm marking message ${row.message_id} unread (${outcome.status}${outcome.code ? `: ${outcome.code}` : ''})`);
       }
-      return { woken: true, unreadCounted, countsAdjusted: unreadOnly };
+      return { woken: true, unreadCounted, reconcileCounts: unreadOnly };
     } catch (error) {
       console.warn('Snooze wakeup: could not mark the message unread on Gmail:', error instanceof Error ? error.message : error);
       if (unreadOnly) return { woken: false };
@@ -5993,10 +5997,17 @@ export class ImapManager {
         if (account.mail_transport === 'microsoft_graph' || account.mail_transport === 'gmail_api') {
           const result = await this.wakeSnoozedNativeMessage(account, row);
           if (!result.woken) throw new Error(`${account.mail_transport} did not confirm the snooze wakeup`);
-          await query('DELETE FROM snoozed_messages WHERE id = $1', [row.snooze_id]);
-          // A wakeup that already applied its move deltas (Gmail retry after an
-          // unread write that could not be journaled) must not count them again.
-          if (!result.countsAdjusted) {
+          if (result.reconcileCounts) {
+            // The move marker proves the message was re-homed, not that the count
+            // deltas ran (the flag journal only recounts unread). Recompute the
+            // counts from the rows and delete the record in one transaction, so a
+            // retry can neither double-count nor skip the deltas.
+            await withTransaction(async client => {
+              await refreshGmailFolderCounts(client, row.account_id);
+              await client.query('DELETE FROM snoozed_messages WHERE id = $1', [row.snooze_id]);
+            });
+          } else {
+            await query('DELETE FROM snoozed_messages WHERE id = $1', [row.snooze_id]);
             adjustFolderCounts(row.account_id, row.snoozed_folder, -1, row.is_read ? 0 : -1);
             adjustFolderCounts(row.account_id, row.original_folder, 1, result.unreadCounted ? 0 : 1);
           }
