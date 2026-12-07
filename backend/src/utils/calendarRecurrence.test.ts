@@ -46,6 +46,14 @@ describe('recurring calendar resources', () => {
    expect(events).toHaveLength(3);
    expect(startIso(findEvent(events, 'Moved'))).toBe('2026-04-06T09:00:00.000Z');
  });
+ it('deduplicates an exception that spells the same occurrence in another zone form', () => {
+   // The rule yields 2026-03-29 09:00 Europe/Warsaw (07:00Z, after the DST switch),
+   // while the exception names the same instant in UTC. Both are one occurrence.
+   const exception = ['BEGIN:VEVENT', 'UID:series', 'RECURRENCE-ID:20260329T070000Z', 'DTSTART;TZID=Europe/Warsaw:20260329T110000', 'DTEND;TZID=Europe/Warsaw:20260329T120000', 'SUMMARY:Moved', 'END:VEVENT'].join('\r\n');
+   const events = projectCalendarResource(row(resource('', exception)), from, to);
+   expect(events.filter(event => event.summary === 'Moved')).toHaveLength(1);
+   expect(events).toHaveLength(4);
+ });
  it('edits and cancels one instance without removing recurrence or alarms', () => {
    const raw = resource('BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Reminder\r\nEND:VALARM');
    const replacement = resource().replace('SUMMARY:Weekly','SUMMARY:Changed').replace('20260322T090000','20260329T120000').replace('20260322T100000','20260329T130000');
