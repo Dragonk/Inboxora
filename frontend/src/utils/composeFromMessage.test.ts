@@ -36,6 +36,28 @@ function requireString(value: unknown): string {
   return value;
 }
 
+describe('a compose flow that outlived its session', () => {
+  it('does not open the composer when the identity changed while the body loaded', async () => {
+    let opened = false;
+    let stale = false;
+    const getMessageBody = async () => { stale = true; return { text: 'quoted' }; };
+    await openReplyFromMessage(
+      { account_id: 'a', from_email: 'f@example.com' },
+      { accounts: [], openCompose: () => { opened = true; }, getMessageBody, isStale: () => stale },
+    );
+    assert.equal(opened, false);
+  });
+
+  it('opens the composer while the session is still the same', async () => {
+    let opened = false;
+    await openForwardFromMessage(
+      { account_id: 'a', from_email: 'f@example.com', subject: 'S' },
+      { openCompose: () => { opened = true; }, getMessageBody: async () => null, isStale: () => false },
+    );
+    assert.equal(opened, true);
+  });
+});
+
 describe('openReplyFromMessage reply target', () => {
   it('prefers reply_to[0] over from', async () => {
     const h = harness();
