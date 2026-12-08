@@ -156,6 +156,9 @@ async function applyLabel(client: PoolClient, context: LabelContext, remoteId: s
       await client.query('UPDATE folders SET path = $2, updated_at = NOW() WHERE id = $1', [folderId, local.path]);
       const moved = await client.query('UPDATE messages SET folder = $2 WHERE account_id = $1 AND folder = $3', [context.accountId, local.path, previousPath]);
       movedMessages = moved.rowCount ?? 0;
+      // Mailbox reads and folder counts join label memberships by path, so a
+      // renamed label must move them in the same transaction as the messages.
+      await client.query('UPDATE message_labels SET folder_path = $2 WHERE account_id = $1 AND folder_path = $3', [context.accountId, local.path, previousPath]);
     }
   } else {
     const inserted = await client.query<{ id: string }>(
