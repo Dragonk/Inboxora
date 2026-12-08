@@ -34,12 +34,12 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Assert exact tested SHA
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -107,12 +107,12 @@ jobs:
           --health-retries 20
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Assert exact tested SHA
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -161,6 +161,10 @@ jobs:
           REQUIRE_DEFAULT_RECIPIENTS_POSTGRES: "1"
           REQUIRE_SCHEDULED_MAIL_POSTGRES: "1"
           REQUIRE_MCP_POSTGRES: "1"
+          # These two gate suites that were never executed in CI; a job without
+          # them reports the areas as covered while every case skips.
+          REQUIRE_PUSH_POSTGRES: "1"
+          REQUIRE_MAIL_POSTGRES: "1"
           ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         # `providerSchemaUpgrade.integration.test.ts` creates and drops a database of
         # its own, so the role needs CREATEDB (the service user has it) and this job
@@ -224,6 +228,16 @@ jobs:
             src/services/providers/google src/services/providers/microsoft \
             src/services/providers/externalCollectionLinks.integration.test.ts \
             src/services/providerPushSubscriptions.integration.test.ts \
+            src/routes/push.integration.test.ts \
+            src/services/accountDeletionCleanup.integration.test.ts \
+            src/services/gmailLegacyCharsetCacheRefresh.integration.test.ts \
+            src/services/gmailNativePg.integration.test.ts \
+            src/services/microsoftConsentSequence.integration.test.ts \
+            src/services/nativeAccountService.integration.test.ts \
+            src/services/providerGoogleWrites.integration.test.ts \
+            src/services/providerOAuthLiveShape.integration.test.ts \
+            src/services/providers/davWriteBack.integration.test.ts \
+            src/services/userIntegrationsMultiSource.integration.test.ts \
             src/routes/carddavAccount.integration.test.ts \
             src/routes/davPg.integration.test.ts
 
@@ -281,12 +295,12 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Assert exact tested SHA
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -327,8 +341,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           cache: npm

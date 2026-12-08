@@ -1986,7 +1986,7 @@ function CalendarAppearanceSettingsTab() {
             <input data-testid="calendar-work-hours-end" type="time" value={calendarWorkHoursEnd} onChange={event => setCalendarWorkHoursEnd(event.target.value)} aria-describedby={calendarWorkHoursError ? 'calendar-work-hours-error' : undefined} style={inputStyle} />
             <span className="settings-choice-description">{t('calendar.workHoursEndDescription')}</span>
           </label>
-          {calendarWorkHoursError && <div id="calendar-work-hours-error" role="alert" style={{ gridColumn: '1 / -1', fontSize: 12, color: 'var(--red)' }}>{calendarWorkHoursError}</div>}
+          {calendarWorkHoursError && <div id="calendar-work-hours-error" role="alert" style={{ gridColumn: '1 / -1', fontSize: 12, color: 'var(--red)' }}>{t(calendarWorkHoursError)}</div>}
           <SettingsChoices label={t('calendar.dayAgenda')} description={t('calendar.showAgendaDescription')}
             testId="calendar-agenda-setting" value={calendarShowAgenda ? 'show' : 'hide'}
             onChange={value => setCalendarShowAgenda(value === 'show')}
@@ -8401,6 +8401,9 @@ function SecurityTab() {
   // Personal: recovery email for email-OTP fallback
   const [recoveryEmail, setRecoveryEmail] = useState('');
   const [recoveryEmailLoaded, setRecoveryEmailLoaded] = useState('');
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryTotpCode, setRecoveryTotpCode] = useState('');
+  const [recoveryPendingEmail, setRecoveryPendingEmail] = useState('');
   const [recoverySaving, setRecoverySaving] = useState(false);
   const [recoverySaved, setRecoverySaved] = useState(false);
   const [recoveryError, setRecoveryError] = useState('');
@@ -8491,10 +8494,20 @@ function SecurityTab() {
     setRecoverySaving(true);
     setRecoveryError('');
     try {
-      await api.updateRecoveryEmail(recoveryEmail.trim() || null);
-      setRecoveryEmailLoaded(recoveryEmail.trim());
-      setRecoverySaved(true);
-      setTimeout(() => setRecoverySaved(false), 3000);
+      const result = await api.updateRecoveryEmail(
+        recoveryEmail.trim() || null,
+        recoveryTotpCode.trim() ? { totpCode: recoveryTotpCode.trim() } : { password: recoveryPassword },
+      );
+      setRecoveryPassword('');
+      setRecoveryTotpCode('');
+      if (result.pending) {
+        setRecoveryPendingEmail(result.pendingEmail || '');
+      } else {
+        setRecoveryEmailLoaded(recoveryEmail.trim());
+        setRecoveryPendingEmail('');
+        setRecoverySaved(true);
+        setTimeout(() => setRecoverySaved(false), 3000);
+      }
     } catch (err) {
       setRecoveryError(toAppError(err).message);
     } finally {
@@ -9019,20 +9032,57 @@ function SecurityTab() {
           onFocus={e => e.target.style.borderColor = 'var(--accent)'}
           onBlur={e => e.target.style.borderColor = 'var(--border)'}
         />
+        <input
+          type="password"
+          value={recoveryPassword}
+          onChange={e => setRecoveryPassword(e.target.value)}
+          placeholder={t('admin.security.recoveryCredentialCurrent')}
+          autoComplete="current-password"
+          style={{
+            width: '100%', padding: '8px 10px', borderRadius: 8,
+            border: '1px solid var(--border)', background: 'var(--bg-primary)',
+            color: 'var(--text-primary)', fontSize: 14, outline: 'none',
+            boxSizing: 'border-box', marginBottom: 10,
+          }}
+          onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+          onBlur={e => e.target.style.borderColor = 'var(--border)'}
+        />
+        {Boolean(user?.totpEnabled) && (
+          <input
+            value={recoveryTotpCode}
+            onChange={e => setRecoveryTotpCode(e.target.value)}
+            placeholder={t('admin.security.recoveryCredentialTotp')}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            style={{
+              width: '100%', padding: '8px 10px', borderRadius: 8,
+              border: '1px solid var(--border)', background: 'var(--bg-primary)',
+              color: 'var(--text-primary)', fontSize: 14, outline: 'none',
+              boxSizing: 'border-box', marginBottom: 10,
+            }}
+            onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+            onBlur={e => e.target.style.borderColor = 'var(--border)'}
+          />
+        )}
+        {recoveryPendingEmail && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+            {t('admin.security.recoveryPending', { email: recoveryPendingEmail })}
+          </div>
+        )}
         {recoveryError && (
           <div style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{recoveryError}</div>
         )}
         <button
           onClick={saveRecoveryEmail}
-          disabled={recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded}
+          disabled={recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded || (!recoveryPassword && !recoveryTotpCode.trim())}
           style={{
             padding: '8px 18px',
             background: recoverySaved ? 'rgba(34,197,94,0.15)' : 'var(--accent)',
             border: recoverySaved ? '1px solid rgba(34,197,94,0.4)' : 'none',
             borderRadius: 7, color: recoverySaved ? '#22c55e' : 'white',
             fontSize: 13, fontWeight: 500,
-            cursor: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded) ? 'not-allowed' : 'pointer',
-            opacity: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded) ? 0.6 : 1,
+            cursor: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded || (!recoveryPassword && !recoveryTotpCode.trim())) ? 'not-allowed' : 'pointer',
+            opacity: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded || (!recoveryPassword && !recoveryTotpCode.trim())) ? 0.6 : 1,
           }}
         >
           {recoverySaving ? t('common.saving') : recoverySaved ? t('admin.security.protectionSaved') : t('common.save')}

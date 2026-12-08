@@ -32,8 +32,10 @@ on:
   push:
     branches: [dev]
 
+# Read-only by default: pull-request runs verify and never commit. The one job
+# that pushes regenerated screenshots requests `contents: write` for itself.
 permissions:
-  contents: write
+  contents: read
   pull-requests: read
 
 concurrency:
@@ -51,19 +53,21 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_docs_screenshots == 'true'
     name: Regenerate and verify
+    outputs:
+      stale: ${{ steps.staleness.outputs.stale }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # `github.ref_name` is "1/merge" on a pull_request — not a branch — so it can
           # never be fetched. `github.ref` is always a real ref ("refs/pull/N/merge",
           # "refs/heads/dev"); a dispatch may override the branch explicitly.
           ref: ${{ inputs.branch || github.ref }}
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -121,7 +125,7 @@ jobs:
 
       - name: Upload the generated screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docs-screenshots-${{ github.run_id }}
           if-no-files-found: error
@@ -136,17 +140,6 @@ jobs:
           echo "::error::media/screenshots/ is out of date. Download the docs-screenshots artifact (it includes diff images) and commit the regenerated set, or dispatch this workflow with 'commit' enabled."
           exit 1
 
-      - name: Commit the regenerated screenshots
-        if: steps.staleness.outputs.stale == 'true' && github.event_name == 'workflow_dispatch' && inputs.commit
-        env:
-          BRANCH: ${{ inputs.branch || github.ref_name }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add media/screenshots
-          git commit -m "docs(screenshots): regenerate from ${GITHUB_SHA:0:7}"
-          git push origin "HEAD:${BRANCH}"
-
       - name: Summary
         run: |
           {
@@ -160,6 +153,35 @@ jobs:
             echo "populated content) before it is written, and the regenerated set is compared"
             echo "with the committed one at a 0.2 % pixel tolerance."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job that writes: a manual dispatch may commit the regenerated set.
+  commit:
+    needs: screenshots
+    if: github.event_name == 'workflow_dispatch' && inputs.commit && needs.screenshots.outputs.stale == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs-screenshots-${{ github.run_id }}
+          path: artifacts/docs-screenshots
+
+      - name: Commit the regenerated screenshots
+        env:
+          BRANCH: ${{ inputs.branch || github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp artifacts/docs-screenshots/media/screenshots/*.png media/screenshots/
+          git add media/screenshots
+          git commit -m "docs(screenshots): regenerate from ${GITHUB_SHA:0:7}"
+          git push origin "HEAD:${BRANCH}"
 
   result:
     name: docs-screenshots result

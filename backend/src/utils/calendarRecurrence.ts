@@ -121,17 +121,22 @@ export function projectCalendarResourceWithStatus(row: ProjectedEvent & { raw_ic
   const recurring = master && (master.hasProperty('rrule') || master.hasProperty('rdate'));
   const event = new ICAL.Event(base);
   const result: ProjectedEvent[] = [];
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
+  // One occurrence is one instant: an exception written as UTC must replace
+  // the rule's wall-clock occurrence of the same moment, and it is the
+  // exception that carries the user's edit.
+  const occurrenceKey = (time: ICAL.Time): string =>
+    String(dateOf(time, base.getFirstProperty('dtstart'), zoneFor)?.getTime() ?? time.toString());
   const fromTime = from instanceof Date ? from.getTime() : new Date(from).getTime();
   const toTime = to instanceof Date ? to.getTime() : new Date(to).getTime();
-  const append = (details: { item: ICAL.Event; startDate: ICAL.Time; endDate: ICAL.Time }, recurrenceId: string): void => {
+  const append = (details: { item: ICAL.Event; startDate: ICAL.Time; endDate: ICAL.Time }, recurrenceId: string, recurrenceTime?: ICAL.Time | null, overrides = false): void => {
     const component = details.item.component;
     if (String(component.getFirstPropertyValue('status')).toUpperCase() === 'CANCELLED') return;
     const startsAt = dateOf(details.startDate, component.getFirstProperty('dtstart') || base.getFirstProperty('dtstart'), zoneFor);
     const endsAt = dateOf(details.endDate, component.getFirstProperty('dtend') || component.getFirstProperty('dtstart') || base.getFirstProperty('dtstart'), zoneFor);
-    if (!startsAt || !endsAt || startsAt.getTime() >= toTime || endsAt.getTime() <= fromTime || seen.has(recurrenceId)) return;
-    seen.add(recurrenceId);
-    result.push({ ...metadata,
+    const key = recurrenceTime ? occurrenceKey(recurrenceTime) : recurrenceId;
+    if (!startsAt || !endsAt || startsAt.getTime() >= toTime || endsAt.getTime() <= fromTime) return;
+    const projected: ProjectedEvent = { ...metadata,
       ...(recurring ? { id: `${row.id}@${recurrenceId}`, series_id: row.id, recurrence_id: recurrenceId, recurring: true } : {}),
       summary: (component.getFirstPropertyValue('summary') as string | null) ?? metadata.summary ?? null,
       description: calendarDescription(component) ?? calendarDescription(base) ?? metadata.description,
@@ -140,7 +145,15 @@ export function projectCalendarResourceWithStatus(row: ProjectedEvent & { raw_ic
       organizer: String(component.getFirstPropertyValue('organizer') || metadata.organizer || '').replace(/^mailto:/i, '') || null,
       attendees: component.hasProperty('attendee') ? component.getAllProperties('attendee').map(property => String(property.getFirstValue()).replace(/^mailto:/i, '')) : metadata.attendees || [],
       starts_at: startsAt, ends_at: endsAt, all_day: details.startDate.isDate,
-    });
+    };
+    const existing = indexByKey.get(key);
+    if (existing !== undefined) {
+      // An exception wins over the rule's occurrence without moving it.
+      if (overrides) result[existing] = projected;
+      return;
+    }
+    indexByKey.set(key, result.length);
+    result.push(projected);
   };
   if (!recurring) {
     append({ item: event, startDate: event.startDate, endDate: event.endDate }, '');
@@ -176,7 +189,7 @@ export function projectCalendarResourceWithStatus(row: ProjectedEvent & { raw_ic
         const instant = dateOf(occurrence, base.getFirstProperty('dtstart'), zoneFor);
         if (instant && instant.getTime() >= toTime) break;
       }
-      append(event.getOccurrenceDetails(occurrence), occurrence.toString());
+      append(event.getOccurrenceDetails(occurrence), occurrence.toString(), occurrence);
     }
   } catch (caught) {
     const error = toAppError(caught);
@@ -190,7 +203,7 @@ export function projectCalendarResourceWithStatus(row: ProjectedEvent & { raw_ic
   for (const exception of components.filter(component => component.hasProperty('recurrence-id'))) {
     try {
       const item = new ICAL.Event(exception);
-      append({ item, startDate: item.startDate, endDate: item.endDate }, item.recurrenceId.toString());
+      append({ item, startDate: item.startDate, endDate: item.endDate }, item.recurrenceId.toString(), item.recurrenceId, true);
     } catch { /* one damaged exception must not drop the rest of the resource */ }
   }
   status.events = result;

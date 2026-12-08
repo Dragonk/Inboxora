@@ -839,7 +839,10 @@
       "mfaSsoLockedNotice": "当密码登录被禁用时，MFA 强制不适用。用户通过 SSO 进行身份验证，SSO 管理自己的 MFA 要求。",
       "recoveryEmailTitle": "恢复邮箱",
       "recoveryEmailDesc": "如果您失去对认证器应用的访问权限，可通过电子邮件接收登录码。",
-      "recoveryEmailPh": "you@email.com"
+      "recoveryEmailPh": "you@email.com",
+      "recoveryCredentialCurrent": "当前密码",
+      "recoveryCredentialTotp": "双重验证码",
+      "recoveryPending": "确认链接已发送至 {{email}}。打开链接后该地址才会生效。"
     },
     "shortcuts": {
       "title": "键盘快捷键",
@@ -2256,6 +2259,8 @@
     "workDaysDescription": "在周视图和工作周视图中显示为工作日的日期。",
     "workHoursStartDescription": "工作时间高亮显示的起始小时。",
     "workHoursEndDescription": "工作时间高亮显示的结束小时。",
+    "workHoursInvalid": "工作时间必须在开始时间之后结束。",
+    "workHoursSaveFailed": "无法保存工作时间，已恢复之前的范围。",
     "defaultInviteAccount": "日历邀请的默认发件账户",
     "defaultInviteAccountNone": "无默认 — 每个事件单独选择",
     "defaultInviteAccountDescription": "邀请活动参与者时默认选择的账户或别名。",
@@ -3011,5 +3016,14 @@
     "savePermissions": "保存权限",
     "permissionsSaved": "集成权限已更新。",
     "operationsDescription": "最近的 MCP 操作会显示在这里，便于检查和诊断。"
+  },
+  "recoveryEmailConfirm": {
+    "working": "正在确认备用邮箱…",
+    "workingDesc": "请稍候。",
+    "doneTitle": "备用邮箱已确认",
+    "doneDesc": "备用邮箱已生效，可用于接收登录验证码和重置密码。",
+    "errorTitle": "无法确认备用邮箱",
+    "errorDesc": "链接无效或已过期，请在设置中重新申请。",
+    "backToLogin": "返回登录"
   }
 }

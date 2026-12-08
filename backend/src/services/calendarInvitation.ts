@@ -22,6 +22,19 @@ function formatInvitationDate(value: string | number | Date, allDay: boolean): s
   return allDay ? date.toISOString().slice(0, 10).replaceAll('-', '') : formatICalendarDate(date);
 }
 
+/**
+ * A RECURRENCE-ID names an occurrence in the series' own wall clock. Re-reading a
+ * zone-less value through `new Date` would apply the server's zone and shift it,
+ * so the wall clock is kept verbatim as a floating time.
+ */
+function formatRecurrenceId(value: string | number | Date, allDay: boolean): string {
+  if (typeof value === 'string' && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(value) && !/^\d{4}-?\d{2}-?\d{2}$/.test(value)) {
+    const match = value.match(/^(\d{4})-?(\d{2})-?(\d{2})[T ](\d{2}):?(\d{2}):?(\d{2})/);
+    if (match) return `${match[1]}${match[2]}${match[3]}T${match[4]}${match[5]}${match[6]}`;
+  }
+  return formatInvitationDate(value, allDay);
+}
+
 function foldICalendarLine(line: string) {
   const chunks: string[] = [];
   let chunk = '';
@@ -95,7 +108,7 @@ function invitationIcal({ uid, summary, description, location, organizerEmail, a
   ];
   if (method === 'CANCEL') lines.push('STATUS:CANCELLED');
   // A scoped message names the occurrence it is about, in the instant form the local resource stores.
-  if (recurrenceId) lines.push(`RECURRENCE-ID:${formatInvitationDate(recurrenceId, allDay)}`);
+  if (recurrenceId) lines.push(`RECURRENCE-ID:${formatRecurrenceId(recurrenceId, allDay)}`);
   if (rrule) lines.push(`RRULE:${String(rrule).replace(/[\r\n]/g, '')}`);
   if (summary) lines.push(`SUMMARY:${escapeICalendarText(summary)}`);
   lines.push(...descriptionContentLines(description, escapeICalendarText));
