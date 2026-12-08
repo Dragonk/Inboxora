@@ -3,10 +3,29 @@
     email {$ACME_EMAIL}
 }
 
+# TLS settings for the Caddy -> frontend (nginx) hop. The frontend serves HTTPS
+# on port 443 with the certificate from ./certs (self-signed when none is
+# supplied). Select one with FRONTEND_TLS_MODE:
+#   verify   (default) - validate the frontend certificate against a trusted CA
+#   insecure           - legacy unverified hop, explicit opt-in only
+(frontend_tls_verify) {
+    # The auto-generated self-signed certificate is its own CA, so the default
+    # is the certificate nginx serves. Point this at your CA certificate when
+    # the frontend uses a CA-signed certificate (for example /etc/caddy/certs/ca.crt).
+    tls_trusted_ca_certs {$FRONTEND_TLS_CA_CERT:/etc/caddy/certs/cert.pem}
+    # Name the frontend certificate is issued for. The auto-generated
+    # certificate covers localhost; set your certificate's DNS name (for
+    # example frontend or mail.example.com) when you supply your own.
+    tls_server_name {$FRONTEND_TLS_SERVER_NAME:localhost}
+}
+(frontend_tls_insecure) {
+    tls_insecure_skip_verify
+}
+
 {$DOMAIN} {
     reverse_proxy frontend:443 {
         transport http {
-            tls_insecure_skip_verify
+            import frontend_tls_{$FRONTEND_TLS_MODE:verify}
         }
     }
 }

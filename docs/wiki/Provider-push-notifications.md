@@ -122,11 +122,22 @@ by Google.
 
 ### 5. Create a Pub/Sub push subscription
 
-Create a push subscription for the topic and point it at:
+A Pub/Sub push subscription cannot set custom headers, so the shared token has to
+travel in the endpoint URL. Create a push subscription for the topic and point it at:
 
 ```text
 <APP_URL>/api/provider-webhooks/gmail?token=<GOOGLE_PUBSUB_VERIFICATION_TOKEN>
 ```
+
+That URL is the one place the token is exposed: every reverse proxy and load
+balancer on the delivery path can write the request line to its access log. The
+nginx configurations shipped with Inboxora (`contrib/nginx.conf` and
+`frontend/nginx.conf`) log `/api/provider-webhooks/` by path only; if you run
+another proxy, redact the query string for that path there too. Inboxora also
+accepts the token as `Authorization: Bearer <token>` or
+`x-inboxora-pubsub-token` for senders that can set headers, strips the token from
+the request URL as soon as it is read, and warns (without printing the token) when
+it arrives in the query.
 
 For example:
 
