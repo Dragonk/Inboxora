@@ -120,7 +120,7 @@ separate, mutable test build. Native apps connect to your server rather than rep
 
 **Upgrading?** Back up PostgreSQL and the matching `.env`, retain your current database/volume
 names, and update backend and frontend together. Startup applies the migration chain through
-**0173**. Follow the [upgrade guide](docs/wiki/Upgrading.md#upgrading-to-446); do not delete an
+**0176**. Follow the [upgrade guide](docs/wiki/Upgrading.md#upgrading-to-447); do not delete an
 account, reset cursors or recreate volumes to clear a migration error.
 
 ## Platforms
@@ -160,7 +160,7 @@ The reviewed source lives in [`docs/wiki/`](docs/wiki/); all versioned changes r
 
 ## Development
 
-Work is integrated on `dev`; `main` receives changes through reviewed pull requests. GitHub
+Work is integrated on `main`; every change arrives through a reviewed pull request. GitHub
 Actions runs unit, PostgreSQL, migration, browser, translation and screenshot checks. Stable
 images and app packages are built from the release tag.
 

@@ -59,6 +59,17 @@ docker compose logs --tail=100 backend
 Replace all backend replicas together. Allow startup migrations to finish before directing
 users to the new application, then check its health through the configured public URL.
 
+## Upgrading to 4.4.7
+
+From 4.4.6, use the standard upgrade steps and deploy matching backend and frontend
+**4.4.7** images. The migration chain (through `0176`) is applied by the backend at startup;
+for a rolling deployment apply it first. No new required configuration: the session
+lifetime can be tuned with `SESSION_IDLE_TIMEOUT_MINUTES` and
+`SESSION_ABSOLUTE_TIMEOUT_DAYS`, and `OIDC_CA_CERT`, `FRONTEND_TLS_*` and
+`INBOXORA_NO_SANDBOX` are optional. Android 4.4.7 uses `versionCode 4040700`.
+Cleartext HTTP is now limited to `localhost`, `127.0.0.1` and `10.0.2.2` on Android.
+See [Release notes 4.4.7](Release-notes-4.4.7.md).
+
 ## Upgrading to 4.4.6
 
 From 4.4.5, use the standard upgrade steps and deploy matching backend and frontend
