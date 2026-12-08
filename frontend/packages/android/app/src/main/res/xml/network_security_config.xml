@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext HTTP is off by default; HTTPS is unaffected. The exceptions are
+  the hosts used by local development and the Android emulator, so a debug
+  build can still reach a server on the machine running it.
+
+  A self-hosted Inboxora server reached over plain HTTP on another private
+  address (for example 192.168.x.x) is deliberately not exempt: configure
+  HTTPS for it, or tunnel it to localhost. See the release notes.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>
