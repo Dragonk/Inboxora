@@ -84,6 +84,21 @@ describe('verifying the 2FA email code', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  it('consumes the token, regenerates the session and signs the user in', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'token-1' }] })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 'user-1', username: 'ada', is_admin: false }] });
+
+    const response = await verify({ code: ' 123456 ' });
+
+    expect(response.status).toBe(200);
+    expect(query).toHaveBeenCalledWith('UPDATE email_otp_tokens SET used_at = NOW() WHERE id = $1', ['token-1']);
+    expect(session.regenerate).toHaveBeenCalled();
+    expect(session.userId).toBe('user-1');
+    expect(session.username).toBe('ada');
+  });
+
   it('refuses an unknown or expired code without consuming anything', async () => {
     const response = await verify({ code: '123456' });
     expect(response.status).toBe(401);
