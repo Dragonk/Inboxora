@@ -51,6 +51,7 @@ const MESSAGE: GmailMessage = {
       ['From', 'Jan Kowalski <jan@example.test>'],
       ['To', 'Me <me@example.test>, Other <other@example.test>'],
       ['Cc', 'cc@example.test'],
+      ['Bcc', 'hidden@example.test'],
       ['Reply-To', 'noreply@example.test'],
       ['Subject', '=?UTF-8?B?RmFrdHVyYQ==?='],
       ['Message-ID', '<invoice-1@example.test>'],
@@ -107,6 +108,7 @@ describe('projecting a Gmail message onto the local row', () => {
       { name: 'Other', address: 'other@example.test' },
     ]);
     expect(local.ccAddresses).toEqual([{ name: null, address: 'cc@example.test' }]);
+    expect(local.bccAddresses).toEqual([{ name: null, address: 'hidden@example.test' }]);
     expect(local.replyTo).toEqual([{ name: null, address: 'noreply@example.test' }]);
     expect(local.date?.toISOString()).toBe('2026-09-01T09:30:00.000Z');
   });

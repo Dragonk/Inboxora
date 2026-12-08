@@ -102,7 +102,7 @@ export interface GmailHistoryPage {
  * conversation without fetching the body.
  */
 export const GMAIL_METADATA_HEADERS: readonly string[] = Object.freeze([
-  'From', 'To', 'Cc', 'Reply-To', 'Subject', 'Date', 'Message-ID', 'In-Reply-To', 'References',
+  'From', 'To', 'Cc', 'Bcc', 'Reply-To', 'Subject', 'Date', 'Message-ID', 'In-Reply-To', 'References',
   'List-Unsubscribe', 'List-Unsubscribe-Post',
 ]);
 
@@ -127,6 +127,7 @@ export interface LocalGmailMessage {
   fromEmail: string | null;
   toAddresses: Array<{ name: string | null; address: string }>;
   ccAddresses: Array<{ name: string | null; address: string }>;
+  bccAddresses: Array<{ name: string | null; address: string }>;
   replyTo: Array<{ name: string | null; address: string }>;
   /** Complete lower-cased header map for rule conditions. */
   parsedHeaders: Record<string, string>;
@@ -238,6 +239,7 @@ export function localMessageForGmailMessage(
     fromEmail: from?.address ?? null,
     toAddresses: addresses(headers.get('to')),
     ccAddresses: addresses(headers.get('cc')),
+    bccAddresses: addresses(headers.get('bcc')),
     replyTo: addresses(headers.get('reply-to')),
     parsedHeaders: Object.fromEntries(headers),
     listUnsubscribe: decodeMimeWords(headers.get('list-unsubscribe') ?? '').trim() || null,

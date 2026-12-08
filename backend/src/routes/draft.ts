@@ -357,6 +357,16 @@ router.post('/draft', async (req, res) => {
 
     const draftsFolder = await resolveDraftsFolder(account);
     if (!draftsFolder) return res.status(422).json({ error: 'No Drafts folder found for this account' });
+    // A client that omits BCC (an externally saved draft re-saved, an API caller)
+    // must not clear the blind recipients already stored for this draft.
+    const storedBcc = bcc === undefined && existingDraft
+      ? (await query<{ draft_bcc_addresses: Array<{ name: string; email: string }> }>(
+          `SELECT m.draft_bcc_addresses FROM messages m JOIN email_accounts a ON a.id = m.account_id
+            WHERE m.account_id = $1 AND m.uid::text = $2::text AND m.folder = $3 AND a.user_id = $4 LIMIT 1`,
+          [existingDraft.accountId, existingDraft.uid, existingDraft.folder, sessionUserId(req)],
+        )).rows[0]?.draft_bcc_addresses
+      : undefined;
+    const bccForRecord = bcc !== undefined ? mapRecipientList(bcc) : storedBcc ?? [];
 
     // A native account saves the draft as the provider's own object. The branch is decided from the row
     // already loaded, and only a native account pays for resolving (and enforcing) the provider target:
@@ -386,7 +396,7 @@ router.post('/draft', async (req, res) => {
         fromEmail: meta.fromEmail,
         to: mapRecipientList(to),
         cc: mapRecipientList(cc),
-        bcc: mapRecipientList(bcc),
+        bcc: bccForRecord,
         aliasId: meta.aliasId,
         inReplyTo: meta.inReplyTo,
         references: meta.references,
@@ -489,7 +499,7 @@ router.post('/draft', async (req, res) => {
         fromEmail: meta.fromEmail,
         to: mapRecipientList(to),
         cc: mapRecipientList(cc),
-        bcc: mapRecipientList(bcc),
+        bcc: bccForRecord,
         aliasId: meta.aliasId,
         inReplyTo: meta.inReplyTo,
         references: meta.references,
@@ -550,7 +560,7 @@ router.post('/draft', async (req, res) => {
           fromEmail: meta.fromEmail,
           to: mapRecipientList(to),
           cc: mapRecipientList(cc),
-          bcc: mapRecipientList(bcc),
+          bcc: bccForRecord,
           aliasId: meta.aliasId,
           inReplyTo: meta.inReplyTo,
           references: meta.references,
