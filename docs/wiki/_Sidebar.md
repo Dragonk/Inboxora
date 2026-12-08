@@ -21,7 +21,7 @@
 - **Reference**
   - [V3 interface](V3-interface.md)
 - **Releases**
-  - [4.4.7 — latest](Release-notes-4.4.7.md)
+  - [4.4.8 — latest](Release-notes-4.4.8.md)
   - [Development changes](Release-notes-Unreleased.md)
 
 <details>
@@ -29,6 +29,7 @@
 
 [All previous release notes](Archive.md)
 
+- [4.4.7](Release-notes-4.4.7.md)
 - [4.4.6](Release-notes-4.4.6.md)
 - [4.4.5](Release-notes-4.4.5.md)
 - [4.4.4](Release-notes-4.4.4.md)

@@ -8,6 +8,7 @@ and URLs are unchanged so existing release links and bookmarks keep working.
 
 ## Previous releases
 
+- [4.4.7](Release-notes-4.4.7.md)
 - [4.4.6](Release-notes-4.4.6.md)
 - [4.4.5](Release-notes-4.4.5.md)
 - [4.4.4](Release-notes-4.4.4.md)
