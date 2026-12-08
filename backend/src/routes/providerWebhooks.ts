@@ -275,6 +275,67 @@ interface PubSubEnvelope {
   subscription?: string;
 }
 
+/** The non-URL header form, kept alongside `Authorization: Bearer` for existing senders. */
+const PUBSUB_TOKEN_HEADER = 'x-inboxora-pubsub-token';
+
+/**
+ * A URL with any `token` query parameter removed.
+ *
+ * A query string is part of the request line, and every reverse proxy in front of Inboxora writes that line
+ * to its access log. The token must keep working from the query (Google Pub/Sub push cannot set custom
+ * headers on its subscription), but once it has been read nothing else in this process should be able to
+ * log it again.
+ */
+function withoutTokenQuery(rawUrl: string): string {
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart === -1) return rawUrl;
+  const params = new URLSearchParams(rawUrl.slice(queryStart + 1));
+  if (!params.has('token')) return rawUrl;
+  params.delete('token');
+  const rest = params.toString();
+  return rest ? `${rawUrl.slice(0, queryStart)}?${rest}` : rawUrl.slice(0, queryStart);
+}
+
+let warnedAboutQueryToken = false;
+
+/**
+ * The Pub/Sub tokens a request presents, from every supported place.
+ *
+ * Headers are preferred: they are not part of the URL, so no proxy access log records them. The query form
+ * stays accepted because it is the only one Google Pub/Sub push can use, and it is scrubbed from the request
+ * URL as soon as it is read. All presented values are returned (rather than picking one) so a provider that
+ * adds its own `Authorization` header - Pub/Sub can authenticate the push with an OIDC token - does not hide
+ * a token the subscription also carries in its URL.
+ */
+function presentedPubSubTokens(req: Request): string[] {
+  const tokens: string[] = [];
+  const authorization = (req.get('authorization') ?? '').trim();
+  const bearer = /^Bearer\s+(.+)$/i.exec(authorization)?.[1]?.trim();
+  if (bearer) tokens.push(bearer);
+  const header = req.get(PUBSUB_TOKEN_HEADER);
+  if (header) tokens.push(header);
+
+  const rawQueryToken: unknown = req.query.token;
+  const queryToken = typeof rawQueryToken === 'string' ? rawQueryToken : '';
+  if (rawQueryToken !== undefined) {
+    req.url = withoutTokenQuery(req.url);
+    req.originalUrl = withoutTokenQuery(req.originalUrl);
+  }
+  if (queryToken) {
+    tokens.push(queryToken);
+    if (!warnedAboutQueryToken) {
+      warnedAboutQueryToken = true;
+      // Never the token itself: this warning exists because the URL is already in a log somewhere.
+      console.warn(
+        'Gmail webhook: the Pub/Sub token arrived in the query string, which reverse proxies record in access ' +
+        'logs. Prefer the Authorization: Bearer header (or x-inboxora-pubsub-token) where the sender supports ' +
+        'it, and redact the query string from access logs for this path.',
+      );
+    }
+  }
+  return tokens;
+}
+
 /**
  * A Gmail notification, delivered by Cloud Pub/Sub.
  *
@@ -287,8 +348,9 @@ router.post('/gmail', async (req: Request, res: Response) => {
   if (pushDisabled(res)) return;
 
   const token = googlePubSubVerificationToken();
-  const presented = String(req.get('x-inboxora-pubsub-token') ?? req.query.token ?? '');
-  if (!token || !presented || !pushSecretMatches(presented, pushTokenHash())) return rejectNotification(res);
+  const presented = presentedPubSubTokens(req);
+  const expectedHash = pushTokenHash();
+  if (!token || !presented.some(candidate => pushSecretMatches(candidate, expectedHash))) return rejectNotification(res);
 
   const envelope = (req.body ?? {}) as PubSubEnvelope;
   const data = envelope.message?.data;

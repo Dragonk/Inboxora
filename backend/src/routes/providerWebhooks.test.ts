@@ -74,9 +74,12 @@ const subscription = (overrides: Record<string, unknown> = {}) => ({
 
 let server: Server;
 let base = '';
+// What a request logger would print at the end of a response: the URL as the app left it.
+const finishedRequests: string[] = [];
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  finishedRequests.length = 0;
   process.env.PROVIDER_PUSH_ENABLED = 'true';
   process.env.APP_URL = 'https://mail.example.test';
   process.env.GOOGLE_PUBSUB_TOPIC = 'projects/example/topics/inboxora';
@@ -87,6 +90,10 @@ beforeEach(async () => {
   mocks.enqueueProviderSyncHint.mockResolvedValue({ enqueued: true, coalesced: false });
   if (!server) {
     const app = express();
+    app.use((req, res, next) => {
+      res.on('finish', () => finishedRequests.push(`${req.method} ${req.originalUrl}`));
+      next();
+    });
     app.use(express.json());
     app.use('/api/provider-webhooks', webhookRoutes);
     await new Promise<void>((resolve, reject) => { server = app.listen(0, () => resolve()); server.once('error', reject); });
@@ -330,9 +337,54 @@ describe('Gmail Pub/Sub notifications', () => {
     expect(mocks.query.mock.calls.some(([sql]) => /UPDATE .*history/i.test(String(sql)))).toBe(false);
   });
 
+  it('accepts the token from the Authorization header, the legacy header and the query', async () => {
+    mocks.query.mockResolvedValue({ rows: [{ id: 'connection-1', user_id: 'user-1' }] });
+    mocks.findLiveSubscription.mockResolvedValue(subscription({
+      provider: 'google', resource_type: 'mail', provider_subscription_id: 'gmail-watch', secret_kind: 'pubsub_token',
+    }));
+
+    const responses = [
+      await post('/gmail', envelope(), { authorization: 'Bearer pubsub-token-value-1234567890' }),
+      await post('/gmail', envelope(), authHeaders),
+      // Google Pub/Sub push cannot set custom headers, so the query form has to keep working.
+      await post('/gmail?token=pubsub-token-value-1234567890', envelope()),
+      // Pub/Sub may authenticate the push with its own OIDC Bearer token; that must not hide the URL token.
+      await post('/gmail?token=pubsub-token-value-1234567890', envelope(), { authorization: 'Bearer google-oidc-jwt' }),
+    ];
+
+    expect(responses.map(response => response.status)).toEqual([200, 200, 200, 200]);
+    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(4);
+  });
+
+  it('never leaves the token in a loggable URL or in console output, whichever way it is presented', async () => {
+    mocks.query.mockResolvedValue({ rows: [{ id: 'connection-1', user_id: 'user-1' }] });
+    mocks.findLiveSubscription.mockResolvedValue(subscription({
+      provider: 'google', resource_type: 'mail', provider_subscription_id: 'gmail-watch', secret_kind: 'pubsub_token',
+    }));
+    const logged: string[] = [];
+    const spies = (['log', 'warn', 'error'] as const).map(level =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(arg => String(arg)).join(' '));
+      }));
+
+    try {
+      await post('/gmail', envelope(), { authorization: 'Bearer pubsub-token-value-1234567890' });
+      await post('/gmail', envelope(), authHeaders);
+      await post('/gmail?token=pubsub-token-value-1234567890', envelope());
+    } finally {
+      spies.forEach(spy => spy.mockRestore());
+    }
+
+    // The URL a logger sees at the end of the request and everything written to the console.
+    expect([...finishedRequests, ...logged].join('\n')).not.toContain('pubsub-token-value-1234567890');
+    // The legacy form still authenticates, so the scrubbing happened after the token was read.
+    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(3);
+  });
+
   it('rejects a wrong or missing Pub/Sub token', async () => {
     expect(await (await post('/gmail', envelope(), { 'x-inboxora-pubsub-token': 'wrong' })).json()).toEqual({ accepted: false });
     expect(await (await post('/gmail', envelope())).json()).toEqual({ accepted: false });
+    expect(await (await post('/gmail?token=wrong', envelope())).json()).toEqual({ accepted: false });
     expect(mocks.enqueueProviderSyncHint).not.toHaveBeenCalled();
   });
 

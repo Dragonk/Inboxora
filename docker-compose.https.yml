@@ -13,6 +13,7 @@
 services:
   frontend:
     # Remove the host-port binding — Caddy proxies to frontend:443 internally.
-    # The certs volume is kept because nginx still serves HTTPS internally
-    # (Caddy connects with tls_insecure_skip_verify via the Docker network).
+    # The certs volume is kept because nginx still serves HTTPS internally;
+    # Caddy verifies that certificate against a trusted CA (FRONTEND_TLS_* in
+    # the Caddyfile), not by skipping verification.
     ports: !reset []
