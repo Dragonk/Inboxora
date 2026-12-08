@@ -7,6 +7,23 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Android deep-link and intent gating
+
+An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
+untrusted input. The Android shell now accepts only the published routes (`compose`, `calendar`,
+`contacts`, `sync`) in the exact `inboxora://<route>` shape, rejects credentials, ports, queries,
+fragments and extra path segments, and drops links longer than 8 KiB. Queued intents are handed to
+the WebView only after the web app reports a signed-in, unlocked session; the queue is released once
+and cleared when the configured server changes. The web layer re-checks the session before running
+an action, so an intent that outlives a logout or lock does not act in a later session.
+
+### Validation
+
+`InboxoraDeepLinkTest` covers the accepted routes, rejected schemes/authorities, oversized URLs and
+the mailto limit; the frontend session gate is covered by `nativeActionSecurity.test.ts`. Frontend
+typecheck and ESLint pass. The Android sources were syntax-checked only: this checkout has no
+Capacitor/AndroidX artifacts, so the Gradle Android build was not run.
+
 ## Frontend dependency security patch
 
 The frontend production dependencies are patched for the advisories that made the

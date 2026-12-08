@@ -70,6 +70,12 @@ export async function installCapacitorNativeBridge(): Promise<boolean> {
         return result?.host || host;
       },
       resetHost: async () => callNative('resetHost'),
+      // Tells the Android shell whether an authenticated, unlocked session is on
+      // screen. Queued deep links and notification intents are only released then.
+      session: {
+        ...existingBridge.session,
+        setReady: async (ready: boolean) => callNative('setSessionReady', { ready }),
+      },
       badges: {
         ...existingBridge.badges,
         setUnreadCount: async (count: number) => callNative('setUnreadCount', { count }),
