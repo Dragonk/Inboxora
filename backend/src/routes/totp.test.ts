@@ -54,7 +54,7 @@ describe('TOTP enrollment', () => {
   });
 
   it('enables TOTP only for a valid code against the pending secret', async () => {
-    const setup = await fetch(`${base}/api/totp/setup`);
+    const setup = await fetch(`${base}/api/totp/setup`, { method: 'POST' });
     expect(setup.status).toBe(200);
     // The setup generated its own secret; take it from the response and verify with it.
     const generated = (await setup.json()) as { secret: string };
@@ -74,15 +74,15 @@ describe('TOTP enrollment', () => {
   });
 
   it('conflicts when another session enabled it first', async () => {
-    await fetch(`${base}/api/totp/setup`);
-    const { secret } = await (await fetch(`${base}/api/totp/setup`)).json() as { secret: string };
+    await fetch(`${base}/api/totp/setup`, { method: 'POST' });
+    const { secret } = await (await fetch(`${base}/api/totp/setup`, { method: 'POST' })).json() as { secret: string };
     mocks.query.mockResolvedValueOnce({ rows: [] });
     const response = await post('/enable', { code: authenticator.generate(secret) });
     expect(response.status).toBe(409);
   });
 
   it('discards a pending setup on cancel', async () => {
-    await fetch(`${base}/api/totp/setup`);
+    await fetch(`${base}/api/totp/setup`, { method: 'POST' });
     const response = await post('/cancel');
     expect(await response.json()).toEqual({ ok: true });
     // The pending secret is gone, so enabling now refuses.
