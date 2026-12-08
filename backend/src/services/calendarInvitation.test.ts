@@ -54,6 +54,23 @@ describe('sendCalendarInvitation', () => {
     expect(sendMail).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a wall-clock RECURRENCE-ID as local time instead of shifting it through the server zone', async () => {
+    const { sendMail, transport } = createMailTransportMock();
+    createAccountSmtpTransport.mockResolvedValue({ account: { email_address: 'organizer@example.test' }, transport });
+
+    const prepared = await prepareCalendarInvitation({
+      account: { id: 'account-1' }, attendees: ['guest@example.test'], summary: 'Weekly', uid: 'event-recurring',
+      startsAt: new Date('2026-09-15T09:00:00.000Z'), endsAt: new Date('2026-09-15T10:00:00.000Z'),
+      recurrenceId: '2026-09-15T09:00:00', method: 'CANCEL',
+    });
+
+    await prepared.dispatch();
+    const [mail] = sendMail.mock.calls[0]!;
+    const ical = String(mail.attachments[0].content);
+    // The series stores a wall clock; it must not be re-zoned by the server.
+    expect(ical).toContain('RECURRENCE-ID:20260915T090000\r\n');
+  });
+
   it('sends a METHOD:REQUEST iCalendar attachment from the selected account', async () => {
     const { sendMail, transport } = createMailTransportMock();
     createAccountSmtpTransport.mockResolvedValue({ account: { email_address: 'organizer@example.test', sender_name: 'Organizer' }, transport });

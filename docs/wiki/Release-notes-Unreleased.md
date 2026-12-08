@@ -7,6 +7,23 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Android deep-link and intent gating
+
+An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
+untrusted input. The Android shell now accepts only the published routes (`compose`, `calendar`,
+`contacts`, `sync`) in the exact `inboxora://<route>` shape, rejects credentials, ports, queries,
+fragments and extra path segments, and drops links longer than 8 KiB. Queued intents are handed to
+the WebView only after the web app reports a signed-in, unlocked session; the queue is released once
+and cleared when the configured server changes. The web layer re-checks the session before running
+an action, so an intent that outlives a logout or lock does not act in a later session.
+
+### Validation
+
+`InboxoraDeepLinkTest` covers the accepted routes, rejected schemes/authorities, oversized URLs and
+the mailto limit; the frontend session gate is covered by `nativeActionSecurity.test.ts`. Frontend
+typecheck and ESLint pass. The Android sources were syntax-checked only: this checkout has no
+Capacitor/AndroidX artifacts, so the Gradle Android build was not run.
+
 ## Frontend dependency security patch
 
 The frontend production dependencies are patched for the advisories that made the
@@ -118,6 +135,49 @@ frontend/packages/electron/*.test.cjs` passes (48 tests).
   addressparser advisories where a nested comment, a semicolon in a quoted string or a `>` in a
   quoted local part could turn display text into a recipient. The package now ships its own types,
   in which `AttachmentStream.release` is nullable after use, so Inboxora calls it optionally.
+
+## Session cookie lifetime and rolling refresh
+
+The session cookie no longer keeps one fixed 7-day expiry from sign-in. It is now
+rolling: every authenticated response re-issues it, so normal use keeps a session
+alive, while an abandoned browser, a shared computer or a stolen cookie stops
+working after an idle window. The idle window defaults to **24 hours**, and a
+session is destroyed after an absolute **7 days** however active it is. Both are
+configurable:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SESSION_IDLE_TIMEOUT_MINUTES` | `1440` (24 h) | Inactivity after which the session expires. |
+| `SESSION_ABSOLUTE_TIMEOUT_DAYS` | `7` | Hard cap on a session's total lifetime. |
+
+Invalid or non-positive values keep the default, and the idle window never
+exceeds the absolute lifetime. The absolute deadline is stored on the session, so
+a rolling refresh cannot extend a session past it; a session found past the
+deadline is destroyed and its cookie cleared.
+
+In production, a request that arrives through the trusted HTTPS proxy
+(`req.secure`, derived from `X-Forwarded-Proto` with `trust proxy`) upgrades the
+cookie to `Secure`, even when the stored session was created over cleartext, and a
+`Secure` cookie is never downgraded. Cleartext HTTP deployments keep working
+without `Secure`, so local/homelab access over plain HTTP is not broken - but it
+should stay on a trusted network.
+
+The cookie name is unchanged (`connect.sid`), so the upgrade signs nobody out.
+A `__Host-` prefixed cookie is deliberately not used yet: renaming the cookie
+would invalidate every existing session at once and needs a coordinated release.
+
+Existing sessions adopt the absolute deadline on their first request after the
+upgrade (so they last at most 7 more days) and the idle window on the same
+request.
+
+### Validation
+
+`backend/src/middleware/sessionSecurity.test.ts` covers the environment parsing
+(defaults, invalid values, idle capped by absolute), the cookie attributes
+(`HttpOnly`, `SameSite=Lax`, `Secure` only over HTTPS), rolling re-issue, the
+upgrade to `Secure` on HTTPS in production without a downgrade over cleartext, and
+that a session past its absolute deadline is destroyed and its cookie cleared.
+Backend `tsc --noEmit` and ESLint pass.
 
 ## Known safe limitations
 

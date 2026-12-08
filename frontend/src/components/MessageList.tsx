@@ -1402,8 +1402,12 @@ export default function MessageList() {
       return fn(id).catch(err => ({ __failed: true, id, message: toAppError(err).message }));
     };
 
+    // The call fires 4.5s later; a logout in between must not let it update the
+    // next session's UI (or leave the undo window acting on a reset store).
+    const epochAtSchedule = useStore.getState().authEpoch;
     timers.set('__call__', setTimeout(async () => {
       if (settled) return;
+      if (useStore.getState().authEpoch !== epochAtSchedule) return;
       timers.delete('__call__');
       const results = await Promise.allSettled(ids.map(performCall));
       const failed: string[] = [];

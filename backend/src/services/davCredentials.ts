@@ -1,9 +1,8 @@
 import bcrypt from 'bcryptjs';
 import { query } from './db.js';
-import { findActiveDavAppPassword } from './davAppPasswords.js';
+import { DUMMY_DAV_SECRET_HASH, findActiveDavAppPassword } from './davAppPasswords.js';
 import type { DavMaxMode } from './davAppPasswords.js';
 
-const DUMMY_DAV_SECRET_HASH = bcrypt.hashSync('mailflow-dav-timing-equalizer', 12);
 
 export interface DavCredential {
   userId: string;

@@ -10,6 +10,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const {
   classifyDocumentTrust,
+  permissionAllowed,
   createNavigationPolicy,
   hasMatchingMacTeam,
   hasMatchingWindowsPublisher,
@@ -109,7 +110,10 @@ if (process.platform === 'linux' && typeof app.setDesktopName === 'function') {
   app.setDesktopName('Inboxora.desktop');
 }
 
-if (process.platform === 'linux' && process.env.APPIMAGE) {
+// Keep Chromium's renderer sandbox in a distributed AppImage. Some hosts without
+// unprivileged user namespaces cannot start a sandboxed AppImage at all, so that
+// exceptional case is an explicit opt-in rather than the default.
+if (process.platform === 'linux' && process.env.APPIMAGE && process.env.INBOXORA_NO_SANDBOX === '1') {
   app.commandLine.appendSwitch('no-sandbox');
 }
 
@@ -1972,6 +1976,18 @@ function createWindow() {
       sandbox: true,
     },
   });
+
+  // Renderer permissions are denied unless the main document and a short
+  // allowlist agree: Electron grants them by default and the OIDC document
+  // shares this window.
+  const mainSession = mainWindow.webContents.session;
+  const permissionRequestAllowed = (webContents, permission, requestingUrl) => webContents === mainWindow?.webContents
+    && permissionAllowed({ permission, requestingUrl, host: readHost(), localPageUrls: INTERNAL_PAGE_URLS });
+  mainSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(permissionRequestAllowed(webContents, permission, details?.requestingUrl ?? webContents?.getURL?.()));
+  });
+  mainSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
+    permissionRequestAllowed(webContents, permission, requestingOrigin));
 
   mainWindow.once('ready-to-show', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;

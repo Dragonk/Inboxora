@@ -162,6 +162,9 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
   const lockKey = `conversation-rebuild:${userId}`;
   const liveLockKey = conversationSerializeKey(userId, accountId);
   const client = await pool.connect();
+  // A client whose ROLLBACK failed is still inside a transaction; it must be
+  // destroyed rather than returned to the pool.
+  let discardClient = false;
   try {
     await client.query('SELECT pg_advisory_lock(hashtext($1), hashtext($2))', [lockKey, lockKey + ':2']);
     // Share the same per-account lock as live ingest. This is intentionally outside
@@ -201,8 +204,8 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
         wouldChange = await dryRunBatch(client, rows.rows, userId);
       } finally {
         // Always ROLLBACK — swallow any rollback error so it doesn't mask
-        // the original exception from dryRunBatch.
-        try { await client.query('ROLLBACK'); } catch { /* connection may be dirty */ }
+        // the original exception from dryRunBatch, but discard the client.
+        try { await client.query('ROLLBACK'); } catch { discardClient = true; }
       }
     }
 
@@ -247,7 +250,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
           await client.query('COMMIT');
           break;
         } catch (err) {
-          await client.query('ROLLBACK').catch(() => {});
+          await client.query('ROLLBACK').catch(() => { discardClient = true; });
           if (isRetryableWriteError(err) && attempt < maxWriteRetries) {
             attempt++;
             await new Promise(resolve => setTimeout(resolve, 25 * 2 ** (attempt - 1)));
@@ -267,6 +270,6 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
   } finally {
     await client.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [liveLockKey, liveLockKey + ':2']).catch(() => {});
     await client.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [lockKey, lockKey + ':2']).catch(() => {});
-    client.release();
+    client.release(discardClient);
   }
 }

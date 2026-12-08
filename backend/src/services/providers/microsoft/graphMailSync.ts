@@ -566,8 +566,8 @@ export async function applyGraphMailMessagesPage(
             `INSERT INTO messages (
                account_id, uid, folder, provider_message_id, message_id, thread_id, subject, from_name, from_email,
                to_addresses, cc_addresses, reply_to, list_unsubscribe, list_unsubscribe_post,
-               date, snippet, is_read, is_starred, has_attachments, synced_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,NOW())
+               date, snippet, is_read, is_starred, has_attachments, synced_at, draft_bcc_addresses
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,NOW(),$22::jsonb)
              ON CONFLICT (account_id, provider_message_id) WHERE provider_message_id IS NOT NULL DO UPDATE SET
              provider_visibility_checked_at = CASE WHEN messages.is_deleted OR messages.is_archived
                THEN NULL ELSE messages.provider_visibility_checked_at END,
@@ -580,6 +580,7 @@ export async function applyGraphMailMessagesPage(
                from_email = CASE WHEN $21::jsonb ? 'from' THEN EXCLUDED.from_email ELSE messages.from_email END,
                to_addresses = CASE WHEN $21::jsonb ? 'toRecipients' THEN EXCLUDED.to_addresses ELSE messages.to_addresses END,
                cc_addresses = CASE WHEN $21::jsonb ? 'ccRecipients' THEN EXCLUDED.cc_addresses ELSE messages.cc_addresses END,
+               draft_bcc_addresses = CASE WHEN $21::jsonb ? 'bccRecipients' THEN EXCLUDED.draft_bcc_addresses ELSE messages.draft_bcc_addresses END,
                reply_to = CASE WHEN $21::jsonb ? 'replyTo' THEN EXCLUDED.reply_to ELSE messages.reply_to END,
                -- Graph delta entries may omit internet headers; retain prior hydration.
                list_unsubscribe = COALESCE(EXCLUDED.list_unsubscribe, messages.list_unsubscribe),
@@ -614,6 +615,7 @@ export async function applyGraphMailMessagesPage(
               local.listUnsubscribe, local.listUnsubscribePost,
               local.date, local.snippet, local.isRead, local.isStarred, local.hasAttachments, LOCAL_WINS_SECONDS,
               JSON.stringify(graphDeltaFields(message)),
+              JSON.stringify(local.bccAddresses),
             ],
           );
           return result.rows[0] ?? null;

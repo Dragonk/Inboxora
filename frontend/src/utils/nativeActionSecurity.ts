@@ -11,6 +11,16 @@ export function isTrustedNativeMessage(event: NativeMessageEvent, expectedWindow
   return event.source === expectedWindow && event.origin === expectedWindow.location.origin;
 }
 
+export interface NativeActionSessionState {
+  user: unknown;
+  isLocked: boolean;
+}
+
+/** Native actions may only run for a signed-in, unlocked session. */
+export function isNativeActionSessionActive(state: NativeActionSessionState): boolean {
+  return Boolean(state.user) && !state.isLocked;
+}
+
 export function createBoundedActionIdTracker(limit = 1000) {
   const ids = new Set<string>();
 

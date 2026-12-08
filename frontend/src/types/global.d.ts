@@ -137,6 +137,12 @@ interface InboxoraNativeActions {
   getPending?(): Promise<Array<{ id?: string; type?: string; [key: string]: unknown }>>;
 }
 
+interface InboxoraNativeSession {
+  // True only while an authenticated, unlocked session is on screen; queued
+  // intents are released by the Android shell after this call.
+  setReady?(ready: boolean): Promise<unknown>;
+}
+
 interface InboxoraNativeBridge {
   // 'electron' only in the Inboxora Electron shell; Capacitor Android omits it.
   shell?: string;
@@ -146,6 +152,7 @@ interface InboxoraNativeBridge {
   getHost?(): Promise<unknown>;
   saveHost?(host: string): Promise<unknown>;
   resetHost?(): Promise<unknown>;
+  session?: InboxoraNativeSession;
   notifications?: InboxoraNativeNotifications;
   badges?: InboxoraNativeBadges;
   attachments?: InboxoraNativeAttachments;
