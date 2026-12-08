@@ -82,6 +82,31 @@ const eventBody = {
 };
 
 describe('creating an event in a write-enabled CalDAV calendar', () => {
+  it('reuses the resource of a retried create instead of writing twice', async () => {
+    let writtenUid = '';
+    mocks.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (String(sql).includes('SELECT id FROM calendar_events WHERE calendar_id')) {
+        // The replay only finds the row when the retry addresses the same UID.
+        return { rows: writtenUid && params[1] === writtenUid ? [{ id: 'event-1' }] : [] };
+      }
+      return { rows: [{ id: 'event-1' }] };
+    });
+    mocks.put.mockImplementationOnce(async (input: { uid: string }) => {
+      writtenUid = input.uid;
+      return { status: 'confirmed', created: true, etag: 'etag-1' };
+    });
+    const send = () => fetch(`${base}/api/calendar/events`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-idempotency-key': 'create-1' },
+      body: JSON.stringify(eventBody),
+    });
+
+    expect((await send()).status).toBe(201);
+    expect((await send()).status).toBe(201);
+
+    expect(mocks.put).toHaveBeenCalledOnce();
+  });
+
   it('forwards the resource to the source and answers with the projected row', async () => {
     mocks.query.mockResolvedValueOnce({ rows: [{ id: 'event-1' }] });
     const response = await call('POST', '/events', eventBody);

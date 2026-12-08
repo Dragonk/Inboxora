@@ -1224,7 +1224,19 @@ router.post('/events', async (req, res) => {
   }
   if (target.kind === 'caldav') {
     // The source owns the collection, so it is written first and the projection follows from that answer.
-    const caldavUid = crypto.randomUUID();
+    // A client retry key names the same resource: a fresh id would create a duplicate event and mail the
+    // invitation again on every retry.
+    const caldavUid = providerIdempotencyKey
+      ? `inboxora-${crypto.createHash('sha256').update(`${calendarId}:${providerIdempotencyKey}`).digest('hex')}`
+      : crypto.randomUUID();
+    if (providerIdempotencyKey) {
+      const replay = await query<{ id: string }>(
+        'SELECT id FROM calendar_events WHERE calendar_id = $1 AND uid = $2 AND user_id = $3',
+        [calendarId, caldavUid, sessionUserId(req)],
+      );
+      // The earlier attempt already committed: answer with it instead of writing again.
+      if (replay.rows[0]) return res.status(201).json({ event: { id: replay.rows[0].id } });
+    }
     const caldavRaw = localEventIcal({ uid: caldavUid, summary, description, location, url, organizer, attendees: normalizedAttendees, allDay: Boolean(allDay), ...times, rrule });
     const written = await writeCaldavEventResource({
       userId: sessionUserId(req), target, method: 'PUT', filename: `${caldavUid}.ics`, uid: caldavUid,
