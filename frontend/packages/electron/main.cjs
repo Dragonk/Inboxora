@@ -17,6 +17,7 @@ const {
   isSameOrigin,
   normalizeHost,
 } = require('./security.cjs');
+const { verifyUpdateArtifact } = require('./update-security.cjs');
 const {
   MAILTO_PROG_ID,
   TITLEBAR_HEIGHT,
@@ -1156,19 +1157,6 @@ function hashFile(filePath) {
   });
 }
 
-async function verifyExpectedDigest(filePath) {
-  const digest = String(updateInfo?.digest || '').trim();
-  if (!digest) return;
-
-  const match = digest.match(/^sha256:([a-f0-9]{64})$/i);
-  if (!match) throw new Error('The release asset has an unsupported digest.');
-
-  const actual = await hashFile(filePath);
-  if (actual.toLowerCase() !== match[1].toLowerCase()) {
-    throw new Error('The update digest does not match the release asset.');
-  }
-}
-
 function readWindowsSignature(filePath) {
   const script = [
     '$signature = Get-AuthenticodeSignature -LiteralPath $args[0]',
@@ -1228,11 +1216,20 @@ function verifyPlatformSignature(filePath) {
       throw new Error('The update is not signed by the installed Inboxora team.');
     }
   }
+
+  // Linux has no Authenticode or Apple code signature for this application to
+  // verify. update-security.cjs therefore requires the published SHA-256 digest
+  // there and refuses an update without one.
 }
 
 async function verifyDownloadedUpdate(filePath) {
-  await verifyExpectedDigest(filePath);
-  verifyPlatformSignature(filePath);
+  await verifyUpdateArtifact({
+    filePath,
+    digest: updateInfo?.digest,
+    platform: process.platform,
+    hashFile,
+    verifyPlatformSignature,
+  });
 }
 
 function isUpdateDownloadItem(item) {
@@ -1281,7 +1278,7 @@ function initializeUpdateDownloads(window) {
         } catch (error) {
           downloadedUpdate = null;
           console.error('Downloaded update failed security verification:', error);
-          notifyUpdateError('The downloaded update could not be verified and will not be opened.');
+          notifyUpdateError(`The downloaded update could not be verified and will not be opened: ${error.message}`);
         }
       }
 

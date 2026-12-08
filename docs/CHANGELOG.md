@@ -26,12 +26,18 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ### Security
 AD
 AD
+AD
+- Desktop update verification fails closed: a downloaded update with no published SHA-256 digest is rejected on Linux, where there is no code signature to verify, and an unsupported digest format is now an error on every platform instead of skipping the check. The Windows Authenticode publisher match and the macOS TeamIdentifier match remain mandatory, and a published digest is always verified when present.
+- Android deep links (`inboxora://` and `mailto:`) are validated before use (exact scheme, known route host, no credentials/port/query/fragment/extra path, 8 KiB length limit) and are held by the shell until the web app reports an authenticated, unlocked session; they are then released once, and queued links are discarded when the server changes.
+n
 - Android: the app no longer allows cleartext HTTP to every host. `AndroidManifest.xml` dropped `android:usesCleartextTraffic="true"` in favour of `android:networkSecurityConfig="@xml/network_security_config"`, which denies cleartext by default and exempts only `localhost`, `127.0.0.1` and the Android emulator host `10.0.2.2`; HTTPS is unaffected. A self-hosted Inboxora server reached over plain HTTP at another private address (for example `192.168.x.x`) is therefore blocked by the platform and must be served over HTTPS (or tunnelled to localhost). The OIDC/SSO flow in the WebView needs no extra exception because it runs over HTTPS.
+n
 - Gmail Pub/Sub webhook tokens no longer reach logs. The endpoint accepts the shared token from `Authorization: Bearer <token>` (preferred), the existing `x-inboxora-pubsub-token` header, or the legacy `token` query parameter, which stays supported because Google Pub/Sub push cannot set custom headers; a query token is removed from the request URL as soon as it is read and logs one warning that never contains it. The shipped nginx configurations (`contrib/nginx.conf`, `frontend/nginx.conf`) log `/api/provider-webhooks/` by path only, without the query string.
 AD
 - Caddy no longer skips TLS verification of the frontend: the HTTPS hop validates the nginx certificate against a trusted CA (`FRONTEND_TLS_CA_CERT`, by default the frontend certificate itself) and a server name (`FRONTEND_TLS_SERVER_NAME`, default `localhost`, which the auto-generated certificate covers). `FRONTEND_TLS_MODE=insecure` keeps the old `tls_insecure_skip_verify` behavior as an explicit opt-in.
 n
 - Android deep links (`inboxora://` and `mailto:`) are validated before use (exact scheme, known route host, no credentials/port/query/fragment/extra path, 8 KiB length limit) and are held by the shell until the web app reports an authenticated, unlocked session; they are then released once, and queued links are discarded when the server changes.
+n
 n
 n
 - SSRF host validation parses IPv6 numerically and matches it against blocked CIDR prefixes (`::ffff:0:0/96`, `::/96`, `64:ff9b::/96`, ULA, link-local, multicast, Teredo, 6to4 carrying a private IPv4) instead of comparing text prefixes; `resolveForConnection` fails closed when DNS returns no addresses (except for an explicit `allowPrivate`), and web-push endpoints are revalidated on every delivery.
