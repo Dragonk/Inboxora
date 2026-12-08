@@ -57,6 +57,15 @@ describe('migration integrity', () => {
     expect(sql).not.toContain('UPDATE email_accounts');
   });
 
+  it('indexes the retention prune by age instead of the sync columns', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0176_retention_prune_indexes.sql'), 'utf8');
+    for (const predicate of [
+      'ON conversation_rebuild_audit (created_at)',
+      'ON conversation_ingest_failures (created_at) WHERE resolved_at IS NOT NULL',
+      'ON conversation_ingest_failures (created_at) WHERE resolved_at IS NULL AND attempts >= 50',
+      "ON domain_outbox (updated_at) WHERE status = 'done'",
+    ]) expect(sql).toContain(predicate);
+  });
   it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
     const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
     // An interrupted CONCURRENTLY build leaves an INVALID index, which
