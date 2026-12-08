@@ -80,6 +80,8 @@ beforeEach(() => {
   query.mockImplementation(async sql => {
     if (sql.includes('FROM email_accounts')) return { rows: [currentAccount] };
     if (sql.includes('SELECT preferences FROM users')) return { rows: [{ preferences: {} }] };
+    if (sql.includes('SELECT status, request_fingerprint, result')) return { rows: [] };
+    if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
     if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
     if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
