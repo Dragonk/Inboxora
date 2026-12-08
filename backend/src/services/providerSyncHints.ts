@@ -63,6 +63,8 @@ export interface ClaimedSyncHint {
   resourceType: SyncHintResourceType;
   collectionId: string | null;
   claimedAt: string;
+  /** The worker that owns the claim; completion and failure are fenced on it. */
+  claimOwner: string;
   attempts: number;
 }
 
@@ -74,7 +76,7 @@ export async function claimDueSyncHints(input: { owner: string; limit?: number }
   const limit = Math.min(Math.max(1, input.limit ?? 20), 200);
   const result = await query<{
     id: string; user_id: string; provider_connection_id: string; provider: 'microsoft' | 'google';
-    resource_type: SyncHintResourceType; collection_id: string | null; claimed_at: string; attempts: number;
+    resource_type: SyncHintResourceType; collection_id: string | null; claimed_at: string; claim_owner: string; attempts: number;
   }>(
     `UPDATE provider_sync_hints
         SET claimed_at = NOW(), claim_owner = $1, attempts = attempts + 1, updated_at = NOW()
@@ -86,7 +88,7 @@ export async function claimDueSyncHints(input: { owner: string; limit?: number }
          FOR UPDATE SKIP LOCKED
          LIMIT $2
       )
-      RETURNING id, user_id, provider_connection_id, provider, resource_type, collection_id, claimed_at, attempts`,
+      RETURNING id, user_id, provider_connection_id, provider, resource_type, collection_id, claimed_at, claim_owner, attempts`,
     [input.owner, limit],
   );
   return result.rows.map(row => ({
@@ -97,6 +99,7 @@ export async function claimDueSyncHints(input: { owner: string; limit?: number }
     resourceType: row.resource_type,
     collectionId: row.collection_id,
     claimedAt: row.claimed_at,
+    claimOwner: row.claim_owner,
     attempts: row.attempts,
   }));
 }
@@ -108,31 +111,33 @@ export async function claimDueSyncHints(input: { owner: string; limit?: number }
  * bumped `requested_at`, so the row survives and the next pass syncs again. This is the whole reason a
  * notification cannot be swallowed by a concurrent sync.
  */
-export async function completeSyncHint(hintId: string): Promise<{ cleared: boolean }> {
+export async function completeSyncHint(input: { hintId: string; owner: string }): Promise<{ cleared: boolean }> {
   const result = await query(
     `DELETE FROM provider_sync_hints
-      WHERE id = $1 AND requested_at <= claimed_at`,
-    [hintId],
+      WHERE id = $1 AND claim_owner = $2 AND requested_at <= claimed_at`,
+    [input.hintId, input.owner],
   );
   if ((result.rowCount ?? 0) > 0) return { cleared: true };
-  // A newer notification arrived during the run: release the claim so the next pass runs again.
+  // A newer notification arrived during the run: release our claim so the next
+  // pass runs again. Fenced on the owner: a hint re-claimed after the claim
+  // expired belongs to another worker, whose run must not be cancelled here.
   await query(
     `UPDATE provider_sync_hints SET claimed_at = NULL, claim_owner = NULL, updated_at = NOW()
-      WHERE id = $1`,
-    [hintId],
+      WHERE id = $1 AND claim_owner = $2`,
+    [input.hintId, input.owner],
   );
   return { cleared: false };
 }
 
 /** A failed attempt: keep the hint, record why, and let the next pass retry after the debounce window. */
-export async function failSyncHint(input: { hintId: string; code: string; retryDelayMs?: number }): Promise<void> {
+export async function failSyncHint(input: { hintId: string; owner: string; code: string; retryDelayMs?: number }): Promise<void> {
   const delaySeconds = Math.max(5, Math.floor((input.retryDelayMs ?? 60_000) / 1000));
   await query(
     `UPDATE provider_sync_hints
-        SET claimed_at = NULL, claim_owner = NULL, last_error_code = $2,
-            run_after = NOW() + make_interval(secs => $3), updated_at = NOW()
-      WHERE id = $1`,
-    [input.hintId, input.code, delaySeconds],
+        SET claimed_at = NULL, claim_owner = NULL, last_error_code = $3,
+            run_after = NOW() + make_interval(secs => $4), updated_at = NOW()
+      WHERE id = $1 AND claim_owner = $2`,
+    [input.hintId, input.owner, input.code, delaySeconds],
   );
 }
 

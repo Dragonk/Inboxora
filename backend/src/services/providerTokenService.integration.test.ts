@@ -20,7 +20,7 @@ import {
   upsertProviderConnection,
   type OAuthProvider,
 } from './providerAuthService.js';
-import { acquireRefreshLease, getGoogleAccessToken, getMicrosoftAccessToken, readGrantForUser } from './providerTokenService.js';
+import { acquireRefreshLease, getGoogleAccessToken, getMicrosoftAccessToken, readGrantForUser, releaseRefreshLease } from './providerTokenService.js';
 import { disconnectProviderConnection } from './providerConnectionService.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
@@ -174,6 +174,36 @@ describeOrSkip('OAuth grant refresh (PostgreSQL)', () => {
     await expect(getGoogleAccessToken({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl }))
       .rejects.toMatchObject({ code: 'REFRESH_IN_PROGRESS' });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('does not release a lease another worker took over', async () => {
+    const connectionId = await seedGrant({
+      subject: 'sub-lease-fence', accessToken: 'access-old', refreshToken: 'rt-fence',
+      expiresAt: new Date(Date.now() - 1000),
+    });
+    const stored = await inTransaction(client => readGrantForUser(client, { userId: USER_ID, connectionId }));
+    if (!stored) throw new Error('expected the seeded grant');
+    const first = await inTransaction(client => acquireRefreshLease(client, { grantId: stored.id, owner: 'worker-a' }));
+    expect(first).not.toBeNull();
+    // Worker A's lease expires and worker B takes it over at the same generation.
+    await autocommit(client => client.query(
+      "UPDATE oauth_grants SET refresh_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", [stored.id],
+    ));
+    const second = await inTransaction(client => acquireRefreshLease(client, { grantId: stored.id, owner: 'worker-b' }));
+    expect(second).not.toBeNull();
+
+    // A late catch from worker A must not clear worker B's live lease.
+    expect(await inTransaction(client => releaseRefreshLease(client, {
+      grantId: stored.id, leaseOwner: first!.leaseOwner,
+    }))).toBe(false);
+    const held = await autocommit(client => client.query<{ refresh_lease_owner: string | null }>(
+      'SELECT refresh_lease_owner FROM oauth_grants WHERE id = $1', [stored.id],
+    ));
+    expect(held.rows[0]?.refresh_lease_owner).toMatch(/^worker-b:/);
+
+    expect(await inTransaction(client => releaseRefreshLease(client, {
+      grantId: stored.id, leaseOwner: second!.leaseOwner,
+    }))).toBe(true);
   });
 
   it('refreshes a token only once when two workers race', async () => {
