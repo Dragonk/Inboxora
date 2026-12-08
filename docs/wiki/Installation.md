@@ -94,6 +94,7 @@ migrations as a release, and rolling back to an older image is not supported.
 | --- | --- | --- |
 | `APP_URL` | Yes in production | Public URL used in invitation links, OAuth callbacks and cookies. |
 | `SESSION_SECRET` | Yes | Signs session cookies. |
+| `SESSION_IDLE_TIMEOUT_MINUTES` / `SESSION_ABSOLUTE_TIMEOUT_DAYS` | No | Rolling session window: the cookie is refreshed while the app is used and expires after the idle window (default 1440 minutes = 24 h), with a hard cap on the total lifetime (default 7 days). Invalid values keep the defaults. |
 | `DB_PASSWORD` | Yes | Password for the bundled PostgreSQL. |
 | `ENCRYPTION_KEY` | Yes | Encrypts stored mail and DAV credentials at rest. |
 | `INBOXORA_VERSION` | Recommended | Pins the image tag. |

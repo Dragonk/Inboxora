@@ -78,6 +78,7 @@ import { startCalendarInvitationOutboxWorker } from './services/calendarInvitati
 import { startOccurrenceScheduler } from './services/calendarOccurrences.js';
 import { start as startSpamRetrainScheduler } from './services/spamScheduler.js';
 import { createBrowserCors } from './middleware/browserCors.js';
+import { createSessionOptions, createSessionSecurityMiddleware, sessionLifetimeFromEnv } from './middleware/sessionSecurity.js';
 import {toAppError, requestTooLargeMessage } from './utils/errors.js';
 import { sendHttpBodyWindowBytes } from './services/sendLimits.js';
 
@@ -135,22 +136,13 @@ function createRedisStore(options: ConstructorParameters<RedisStoreConstructor>[
   return Reflect.construct(RedisStore, [options]);
 }
 
-const sessionMiddleware = session({
+const isProduction = process.env.NODE_ENV === 'production';
+const sessionLifetime = sessionLifetimeFromEnv();
+const sessionMiddleware = session(createSessionOptions({
   store: createRedisStore({ client: redisClient }),
   secret: process.env.SESSION_SECRET,
-  resave: false,
-  saveUninitialized: false,
-  cookie: {
-    // 'auto' sets Secure based on req.secure, which Express derives from the
-    // X-Forwarded-Proto header (trust proxy: 1 above). This makes cookies work
-    // correctly regardless of whether the client connects via HTTPS (port 443),
-    // HTTP behind a TLS-terminating reverse proxy, or plain HTTP on port 80.
-    secure: 'auto',
-    httpOnly: true,
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
-  }
-});
+  lifetime: sessionLifetime,
+}));
 
 app.use(createMcpRouter(APP_VERSION));
 
@@ -216,6 +208,8 @@ app.use((err: Error & { type?: string; limit?: number; length?: number }, req: R
   next(err);
 });
 app.use(sessionMiddleware);
+// Rolling refresh with an idle window and a hard absolute deadline (M10).
+app.use(createSessionSecurityMiddleware({ ...sessionLifetime, production: isProduction }));
 
 // CSRF defense-in-depth for the cookie-authenticated /api surface. A mutating
 // request must carry a custom header that a cross-site <form> cannot set and a
