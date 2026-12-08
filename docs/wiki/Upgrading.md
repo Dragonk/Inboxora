@@ -59,6 +59,12 @@ docker compose logs --tail=100 backend
 Replace all backend replicas together. Allow startup migrations to finish before directing
 users to the new application, then check its health through the configured public URL.
 
+## Upgrading to 4.4.8
+
+From 4.4.7, use the standard upgrade steps and deploy matching backend and frontend
+**4.4.8** images. No database migration and no new configuration. Android 4.4.8 uses
+`versionCode 4040800`. See [Release notes 4.4.8](Release-notes-4.4.8.md).
+
 ## Upgrading to 4.4.7
 
 From 4.4.6, use the standard upgrade steps and deploy matching backend and frontend

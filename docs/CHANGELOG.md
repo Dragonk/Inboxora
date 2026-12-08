@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.7](wiki/Release-notes-4.4.7.md). Older release notes are collected in
+[Release notes 4.4.8](wiki/Release-notes-4.4.8.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -18,39 +18,34 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [4.4.8] - 2026-12-08
+
+### Fixed
+- Auth rate limiting no longer keeps the shared address bucket consumed after a success: ten auth requests from one address (a NAT, an office, a test runner) locked every user behind it out for the window. A success clears the address bucket but never another account's bucket, so brute force on one account stays bounded by that account's own counter.
+- Frontend identity reset: changing the user now clears the previous identity's privacy and folder preferences (remote-image blocking, image whitelist, gravatar choice, favourite, recent, hidden, expanded, collapsed and ordered folders) and their browser cache entries, instead of inheriting them.
+- `main` test suite repair: the TOTP enrollment test requested the setup endpoint with GET after it became POST, and a local `node_modules` symlink that a merge had committed was removed.
+
+### Changed
+- Test coverage for the security modules (plugin mail/search access, redaction, auth limiter, trusted request identity, push lifecycle, logger, provider callback URLs) and for the CSRF/screen-lock guards, which are now extracted middleware.
+
 ## [4.4.7] - 2026-12-08
 
 ### Fixed
 - The bundled Caddy HTTPS profile is back in `docker-compose.yml` and `docker-compose.ghcr.yml` (profile `https`); it had been removed together with the ntfy service even though the `Caddyfile`, `docker-compose.https.yml` and the installation docs still use it.
 
 ### Security
-AD
-AD
-AD
 - Desktop update verification fails closed: a downloaded update with no published SHA-256 digest is rejected on Linux, where there is no code signature to verify, and an unsupported digest format is now an error on every platform instead of skipping the check. The Windows Authenticode publisher match and the macOS TeamIdentifier match remain mandatory, and a published digest is always verified when present.
 - Android deep links (`inboxora://` and `mailto:`) are validated before use (exact scheme, known route host, no credentials/port/query/fragment/extra path, 8 KiB length limit) and are held by the shell until the web app reports an authenticated, unlocked session; they are then released once, and queued links are discarded when the server changes.
-n
 - Android: the app no longer allows cleartext HTTP to every host. `AndroidManifest.xml` dropped `android:usesCleartextTraffic="true"` in favour of `android:networkSecurityConfig="@xml/network_security_config"`, which denies cleartext by default and exempts only `localhost`, `127.0.0.1` and the Android emulator host `10.0.2.2`; HTTPS is unaffected. A self-hosted Inboxora server reached over plain HTTP at another private address (for example `192.168.x.x`) is therefore blocked by the platform and must be served over HTTPS (or tunnelled to localhost). The OIDC/SSO flow in the WebView needs no extra exception because it runs over HTTPS.
-n
 - Gmail Pub/Sub webhook tokens no longer reach logs. The endpoint accepts the shared token from `Authorization: Bearer <token>` (preferred), the existing `x-inboxora-pubsub-token` header, or the legacy `token` query parameter, which stays supported because Google Pub/Sub push cannot set custom headers; a query token is removed from the request URL as soon as it is read and logs one warning that never contains it. The shipped nginx configurations (`contrib/nginx.conf`, `frontend/nginx.conf`) log `/api/provider-webhooks/` by path only, without the query string.
-AD
 - Caddy no longer skips TLS verification of the frontend: the HTTPS hop validates the nginx certificate against a trusted CA (`FRONTEND_TLS_CA_CERT`, by default the frontend certificate itself) and a server name (`FRONTEND_TLS_SERVER_NAME`, default `localhost`, which the auto-generated certificate covers). `FRONTEND_TLS_MODE=insecure` keeps the old `tls_insecure_skip_verify` behavior as an explicit opt-in.
-n
 - Android deep links (`inboxora://` and `mailto:`) are validated before use (exact scheme, known route host, no credentials/port/query/fragment/extra path, 8 KiB length limit) and are held by the shell until the web app reports an authenticated, unlocked session; they are then released once, and queued links are discarded when the server changes.
-n
-n
-n
 - SSRF host validation parses IPv6 numerically and matches it against blocked CIDR prefixes (`::ffff:0:0/96`, `::/96`, `64:ff9b::/96`, ULA, link-local, multicast, Teredo, 6to4 carrying a private IPv4) instead of comparing text prefixes; `resolveForConnection` fails closed when DNS returns no addresses (except for an explicit `allowPrivate`), and web-push endpoints are revalidated on every delivery.
-n
 - Frontend production dependencies patched for the advisories reported by `npm audit --omit=dev --audit-level=high` (3 high, 1 moderate, 2 low): `dompurify` 3.4.17 -> 3.5.1 (template-expression bypasses when sanitized output is reparsed), `i18next` 26.0.8 -> 26.7.2 (`deepExtend` recursing into inherited built-ins could corrupt shared built-in objects), `react-router-dom` 7.18.4 -> 7.18.7 (react-router denial of service during SSR route-manifest expansion and prototype pollution via the vendored turbo-stream deserializer), and `mermaid` 11.17.2 -> 12.2.0 (mermaid 11 pinned `katex ^0.16`, affected by a trust-restriction bypass through existing prototype pollution; mermaid 12.2.0 depends on `katex ^0.18`). `mermaid` is pinned exactly to 12.2.0 because 12.3.0 removed `[ ] ( ) { } |` from flowchart edge IDs, which would stop diagrams such as `A e[1]@--> B` from parsing; the API used by the app (`initialize`/`render`) is unchanged. `npm audit --omit=dev` reports no vulnerabilities after the patch.
 - Backend production dependencies patched for the advisories reported by `npm audit --omit=dev --audit-level=high` (1 critical, 1 high, 10 moderate; `npm audit --omit=dev` reports no vulnerabilities after the patch): `ws` 8.21.0 -> 8.23.1 (memory exhaustion via unbounded automatic pong responses), `cross-spawn` 7.0.6 -> 7.1.2 (command injection on Windows when spawning batch files or arguments with backslashes), `@hono/node-server` 2.1.3 -> 2.1.11 and `hono` 4.13.12 -> 4.13.23 (reverse-proxy path bypass, WebSocket-upgrade crash, and mount/router, CSRF, form-validator and CSS-helper issues), `fast-xml-parser` 5.10.1 -> 5.12.1 (quadratic-time XML validation), `archiver` 7.0.1 -> 8.0.0 with its vulnerable `glob`/`minimatch` chain replaced by `readdir-glob` plus a `minimatch` `^11.0.8` override (glob cancellation/ignore bypass; minimatch globparts-amplification denial of service and escape mismatch; the lockfile marks `minimatch` as a production dependency so `npm ci --omit=dev` keeps it), and `mailparser` 3.9.32 -> 3.15.2 (bundles `nodemailer` 10.6.3, fixing addressparser advisories that could release comment or quoted text as recipients). `archiver` 8 exports archive classes by name instead of a callable default, so the attachment ZIP route loads it with a dynamic import (which also keeps Node 22.0-22.11 working, where `require()` of an ES module is not enabled by default) and constructs `new ZipArchive(...)`; `mailparser` 3.15.2 ships its own types, in which `AttachmentStream.release` is nullable after use, so it is called optionally. Behaviour is unchanged and the existing ZIP and EML attachment tests pass.
-AD
-AD
 - OIDC `allow_insecure` no longer disables TLS certificate verification globally. The discovery document and the signing keys are read without verification only for the provider's own origins, and the token exchange (authorization code, PKCE verifier, client secret) always verifies the certificate. Self-signed providers keep working when their CA is trusted through `OIDC_CA_CERT` or `NODE_EXTRA_CA_CERTS`; without a trusted CA the login is refused at the token exchange instead of sending the client secret over an unverified connection.
 - Docker Compose container hardening in `docker-compose.yml` and `docker-compose.ghcr.yml`: every service sets `no-new-privileges`; the frontend and backend run with a read-only root filesystem and `tmpfs` for the paths they write (`/var/cache/nginx`, `/var/run` and `/tmp` for nginx, `/tmp` for the backend); the backend drops all Linux capabilities. Default `user:` mappings, volumes and the writable data directories of PostgreSQL and Redis are unchanged. Existing containers must be recreated (`docker compose up -d`) to adopt the settings.
-n
 - Session cookies now roll with activity inside a bounded lifetime instead of keeping a fixed 7-day expiry from sign-in: the cookie is re-issued on every authenticated response and expires after an idle window (default 24 hours), and a session is destroyed after an absolute 7 days however active it is. Both windows are configurable with `SESSION_IDLE_TIMEOUT_MINUTES` and `SESSION_ABSOLUTE_TIMEOUT_DAYS`; the absolute deadline is stored on the session and a rolling refresh can never extend past it. In production, a request that arrives through the trusted HTTPS proxy (`req.secure` via `trust proxy`/`X-Forwarded-Proto`) upgrades the cookie to `Secure` and a `Secure` cookie is never downgraded; cleartext HTTP deployments keep working without `Secure`, so local/homelab access is not broken. The cookie name stays `connect.sid` so nobody is signed out; a `__Host-` prefix is deliberately deferred because renaming the cookie would invalidate every existing session at once.
-n
 
 ## [4.4.6] - 2026-11-26
 
