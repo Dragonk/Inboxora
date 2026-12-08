@@ -4,6 +4,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { pool } from './db.js';
 import { backfillRichContactFields } from './contactRichBackfill.js';
+import { splitSqlStatements } from '../utils/sqlStatements.js';
 
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../migrations');
 const ACCEPTED_REPLACED_MIGRATION_CHECKSUMS = new Map([
@@ -72,7 +73,7 @@ export async function runMigrations(options: { upTo?: string } = {}) {
       }
       const noTransaction = /^--\s*no-transaction\b/im.test(migration.sql);
       if (noTransaction) {
-        for (const statement of migration.sql.replace(/^--[^\n]*$/gm, '').split(';').map(s => s.trim()).filter(Boolean)) await client.query(statement);
+        for (const statement of splitSqlStatements(migration.sql)) await client.query(statement);
         await client.query('INSERT INTO schema_migrations (version, sha256) VALUES ($1, $2)', [migration.version, migration.sha256]);
       } else {
         await client.query('BEGIN');
