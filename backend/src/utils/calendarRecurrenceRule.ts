@@ -190,7 +190,12 @@ export function recurrenceViewFromRRule(rrule: string | null | undefined): Recur
   const frequency = (fields.get('FREQ') || '').toLowerCase();
   if (!isRecurrenceFrequency(frequency)) return { frequency: 'daily', interval: 1, byWeekday: [], until: null, count: null, custom: true, raw };
   const interval = Number(fields.get('INTERVAL') || 1);
-  const byWeekday = (fields.get('BYDAY') || '').split(',').map(code => WEEKDAY_CODES.indexOf(code.trim().toUpperCase() as typeof WEEKDAY_CODES[number])).filter(day => day >= 0);
+  const byDayTokens = (fields.get('BYDAY') || '').split(',').map(token => token.trim().toUpperCase()).filter(Boolean);
+  const byWeekday = byDayTokens.map(code => WEEKDAY_CODES.indexOf(code as typeof WEEKDAY_CODES[number])).filter(day => day >= 0);
+  // A positional token (1MO, -1FR) is not ordinary weekday selection: the editor
+  // cannot represent the position, so the rule must be kept as custom instead of
+  // being rewritten without it.
+  if (byDayTokens.some(token => !(WEEKDAY_CODES as readonly string[]).includes(token))) custom = true;
   const until = fields.get('UNTIL') || null;
   const countValue = fields.get('COUNT');
   const count = countValue ? Number(countValue) : null;
