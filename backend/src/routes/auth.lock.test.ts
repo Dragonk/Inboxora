@@ -118,3 +118,29 @@ describe('unlocking', () => {
     expect(reset).toHaveBeenCalledWith('unlock:user-1');
   });
 });
+
+describe('the lock PIN', () => {
+  it('requires a session and a 4 to 6 digit PIN', async () => {
+    session = {};
+    expect((await post('/lock-pin', { pin: '1234' })).status).toBe(401);
+    session = { userId: 'user-1' };
+    expect((await post('/lock-pin', { pin: '12' })).status).toBe(400);
+    expect((await post('/lock-pin', { pin: '1234567' })).status).toBe(400);
+  });
+
+  it('requires the current PIN before replacing one', async () => {
+    query.mockResolvedValue({ rows: [{ lock_pin_hash: bcrypt.hashSync('1234', 4) }] });
+    expect((await post('/lock-pin', { pin: '5678' })).status).toBe(403);
+    expect((await post('/lock-pin', { pin: '5678', currentPin: '0000' })).status).toBe(403);
+    expect((await post('/lock-pin', { pin: '5678', currentPin: '1234' })).status).toBe(200);
+  });
+
+  it('sets a first PIN without a current one, storing only its hash', async () => {
+    query.mockResolvedValue({ rows: [{ lock_pin_hash: null }] });
+    expect((await post('/lock-pin', { pin: '1234' })).status).toBe(200);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE users SET lock_pin_hash'),
+      [expect.stringMatching(/^\$2[aby]\$/), 'user-1'],
+    );
+  });
+});
