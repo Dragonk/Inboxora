@@ -12,7 +12,9 @@ export function shouldBlockRemoteImages(preferences: RemoteImagePreferences = {}
   const domain = senderEmail.includes('@') ? senderEmail.split('@').at(-1) : '';
   const whitelist = preferences?.imageWhitelist || {};
   const addresses = Array.isArray(whitelist.addresses) ? whitelist.addresses.map(String).map(v => v.toLowerCase()) : [];
-  const domains = Array.isArray(whitelist.domains) ? whitelist.domains.map(String).map(v => v.toLowerCase()) : [];
+  // Older clients could store a leading-dot spelling (".example.com"); it means the
+  // same domain, and matching below already covers subdomains, so compare bare.
+  const domains = Array.isArray(whitelist.domains) ? whitelist.domains.map(String).map(v => v.toLowerCase().replace(/^\.+/, '')).filter(Boolean) : [];
   if (senderEmail && addresses.includes(senderEmail)) return false;
   if (domain && domains.some(v => domain === v || domain.endsWith(`.${v}`))) return false;
   return true;

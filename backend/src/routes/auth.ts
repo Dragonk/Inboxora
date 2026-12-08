@@ -1173,11 +1173,15 @@ router.post('/preferences/whitelist-add', async (req, res) => {
     return res.status(400).json({ error: 'type must be "address" or "domain" and value must be a non-empty string' });
   }
   const normalized = value.trim().toLowerCase();
+  // Persist exactly what was validated. A leading dot is only an alternative
+  // spelling for a domain ("wildcard") and carries no meaning for matching:
+  // shouldBlockRemoteImages already matches subdomains of a stored domain, and
+  // a stored ".example.com" would never equal or suffix-match the sender domain.
+  let stored = normalized;
   if (type === 'domain') {
-    // Accept bare domains and leading-dot wildcard forms (e.g. "example.com", ".example.com")
-    const bare = normalized.startsWith('.') ? normalized.slice(1) : normalized;
+    stored = normalized.replace(/^\.+/, '');
     const domainRe = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,}$/i;
-    if (!domainRe.test(bare)) {
+    if (!domainRe.test(stored)) {
       return res.status(400).json({ error: 'Invalid domain format' });
     }
   } else {
@@ -1209,7 +1213,7 @@ router.post('/preferences/whitelist-add', async (req, res) => {
       )
     )
     WHERE id = $1
-  `, [req.session.userId, key, normalized]);
+  `, [req.session.userId, key, stored]);
   res.json({ ok: true });
 });
 
