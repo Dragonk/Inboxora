@@ -51,6 +51,51 @@ notification tries again; the skipped notification itself is not retried.
 `pushNotifications.test.ts` covers the pre-delivery endpoint check. The full backend suite and
 `tsc --noEmit` pass.
 
+## Caddy frontend TLS verification
+
+The bundled Caddy profile no longer disables TLS verification on its hop to the frontend
+container (`tls_insecure_skip_verify` in `Caddyfile` and in the inline Caddyfile of
+`docker-compose.ghcr.yml`). Caddy validates the certificate nginx serves on port 443 against a
+trusted CA and checks the name in that certificate:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FRONTEND_TLS_MODE` | `verify` | `verify` validates the certificate; `insecure` restores the old unverified hop and is an explicit opt-in. |
+| `FRONTEND_TLS_CA_CERT` | `/etc/caddy/certs/cert.pem` | CA certificate used for validation, inside the Caddy container. The default is the frontend certificate itself, which is self-signed unless you supply your own. |
+| `FRONTEND_TLS_SERVER_NAME` | `localhost` | DNS name expected in the frontend certificate. The certificate that the frontend generates on first start covers `localhost`. |
+
+The Caddy service mounts `./certs` read-only, so the same `cert.pem`/`key.pem` that nginx uses
+(and, optionally, a `ca.crt`) are available to Caddy. If you replace the generated certificate
+with a CA-signed one, put the CA in `./certs` and set `FRONTEND_TLS_CA_CERT=/etc/caddy/certs/ca.crt`
+plus `FRONTEND_TLS_SERVER_NAME` to the DNS name in that certificate. If the CA or certificate is
+missing or does not match, Caddy refuses to start or logs the proxy TLS error instead of silently
+accepting the connection.
+
+The `caddy` service is also back in both compose files (profile `https`). It had been removed
+together with the ntfy service although `docker-compose.https.yml`, the `Caddyfile` and the
+installation docs still referenced it.
+
+### Known safe limitations
+
+- Caddy reads the CA certificate and the frontend certificate once at startup. Restart the Caddy
+  container after regenerating the frontend certificate.
+- `FRONTEND_TLS_MODE=insecure` disables verification for the internal hop by design; it is the
+  only way to get the previous behavior and should be temporary.
+- The Caddy profile still requires `DOMAIN`, `ACME_EMAIL` and `APP_URL`, and ports 80/443 on the
+  host. With `docker-compose.ghcr.yml` the frontend also publishes 80/443 by default, so change
+  `APP_PORT`/`APP_HTTP_PORT` or use an overlay before enabling the profile.
+
+### Validation
+
+- `caddy validate` (caddy:2-alpine, v2.11.9) accepts the repository `Caddyfile` in both
+  `FRONTEND_TLS_MODE=verify` and `insecure`, and rejects an unknown mode.
+- The inline Caddyfile rendered from `docker-compose.ghcr.yml` validates the same way.
+- `docker compose config` accepts `docker-compose.yml`, `docker-compose.ghcr.yml` and the
+  `docker-compose.https.yml` overlay.
+- An end-to-end check with nginx serving the generated self-signed certificate confirmed that
+  Caddy completes the verified hop (the certificate trusted as its own CA, server name
+  `localhost`) and rejects it when the CA is not trusted.
+
 ## Security
 
 - `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed

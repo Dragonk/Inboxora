@@ -133,6 +133,43 @@ services:
       start_period: 10s
     networks:
       - inboxora
+
+  # ── Caddy (automatic HTTPS via Let's Encrypt — optional) ────────────────────
+  # Only for deployments where Inboxora itself owns ports 80/443:
+  #   docker compose --profile https up -d
+  # Requires DOMAIN, ACME_EMAIL and APP_URL in .env. When the frontend also
+  # publishes 80/443, move its APP_PORT/APP_HTTP_PORT or use an overlay.
+  # Caddy verifies the frontend certificate (see FRONTEND_TLS_* below).
+  caddy:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    container_name: inboxora-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      FRONTEND_TLS_MODE: ${FRONTEND_TLS_MODE:-verify}
+      FRONTEND_TLS_CA_CERT: ${FRONTEND_TLS_CA_CERT:-/etc/caddy/certs/cert.pem}
+      FRONTEND_TLS_SERVER_NAME: ${FRONTEND_TLS_SERVER_NAME:-localhost}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      # The frontend certificate (and optionally its CA) for the verified hop.
+      - ./certs:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    networks:
+      - inboxora
+
 volumes:
   postgres_data:
   redis_data:
@@ -150,10 +187,23 @@ configs:
           email ${ACME_EMAIL:-}
       }
 
+      # TLS settings for the Caddy -> frontend (nginx) hop. The frontend serves
+      # HTTPS on port 443 with the certificate from ./certs (self-signed when
+      # none is supplied). Select one with FRONTEND_TLS_MODE:
+      #   verify   (default) - validate the frontend certificate against a trusted CA
+      #   insecure           - legacy unverified hop, explicit opt-in only
+      (frontend_tls_verify) {
+          tls_trusted_ca_certs {$$FRONTEND_TLS_CA_CERT:/etc/caddy/certs/cert.pem}
+          tls_server_name {$$FRONTEND_TLS_SERVER_NAME:localhost}
+      }
+      (frontend_tls_insecure) {
+          tls_insecure_skip_verify
+      }
+
       ${DOMAIN:-localhost} {
           reverse_proxy frontend:443 {
               transport http {
-                  tls_insecure_skip_verify
+                  import frontend_tls_{$$FRONTEND_TLS_MODE:verify}
               }
           }
       }

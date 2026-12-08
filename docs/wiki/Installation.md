@@ -101,6 +101,7 @@ migrations as a release, and rolling back to an older image is not supported.
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | No | Enables Web Push. Generate once with `npx web-push generate-vapid-keys`. |
 | `FCM_SERVICE_ACCOUNT_JSON` | No | Optional FCM transport for Android builds with their own Firebase project. Not required. |
 | `DOMAIN` / `ACME_EMAIL` | No | Only for the bundled Caddy profile that terminates TLS itself. |
+| `FRONTEND_TLS_MODE` / `FRONTEND_TLS_CA_CERT` / `FRONTEND_TLS_SERVER_NAME` | No | Caddy's verification of the frontend certificate. Defaults (`verify`, the frontend certificate, `localhost`) match the auto-generated certificate; see [Optional HTTPS with Caddy](#optional-https-with-caddy). |
 | `IMAP_MAX_PERSISTENT_PER_HOST` | No | Caps always-on IMAP connections per host when one mail server limits them. |
 | `MAIL_MAX_MESSAGE_BYTES` | No | The **fallback** ceiling on one composed message, in bytes, used for a transport that declares none of its own (SMTP). Default 25 MiB. It does not raise a provider's own limit and does not cap a provider that declares a larger one. |
 | `MAIL_MAX_ATTACHMENT_BYTES` | No | The **hard** ceiling, in bytes, on one attachment and on all attachments of one message, applied to every transport. Defaults to the largest file a supported provider carries (Microsoft Graph's 150 MB upload-session file), so leaving it unset does not cap Graph. Set it lower when a reverse proxy in front of Inboxora has a smaller body limit. |
@@ -126,6 +127,18 @@ docker compose -f docker-compose.yml -f docker-compose.https.yml --profile https
 ```
 
 It requires `DOMAIN`, `ACME_EMAIL` and `APP_URL`, and ports 80/443 open to the internet.
+
+Caddy reaches the frontend over HTTPS and verifies its certificate instead of skipping
+verification. The certificate in `./certs` (generated self-signed on first start) is trusted by
+default:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FRONTEND_TLS_MODE` | `verify` | `verify` validates the frontend certificate; `insecure` restores the old unverified hop as an explicit opt-in. |
+| `FRONTEND_TLS_CA_CERT` | `/etc/caddy/certs/cert.pem` | CA certificate inside the Caddy container. With a CA-signed frontend certificate, put the CA in `./certs` and use `/etc/caddy/certs/ca.crt`. |
+| `FRONTEND_TLS_SERVER_NAME` | `localhost` | DNS name expected in the frontend certificate. Set it to the name in your certificate when you supply your own. |
+
+Restart the Caddy container after replacing or regenerating the frontend certificate.
 
 ## Behind an existing reverse proxy
 
