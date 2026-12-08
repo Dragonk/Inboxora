@@ -1,8 +1,11 @@
 name: Publish Apps
 
-# Release artifacts are built from a validated existing tag. Keep publication
-# manual so incomplete native/signing jobs cannot announce a stable release.
+# Release artifacts are built from a validated existing tag. A published
+# release is exactly that validated source, so it triggers the build
+# automatically; the manual dispatch stays for re-runs and unsigned builds.
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -132,8 +135,8 @@ jobs:
         run: npm run electron:dist
         env:
           # windows_signing=false produces a correct but unsigned installer.
-          CSC_LINK: ${{ inputs.windows_signing && secrets.MAILFLOW_WINDOWS_CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ inputs.windows_signing && secrets.MAILFLOW_WINDOWS_CSC_KEY_PASSWORD || '' }}
+          CSC_LINK: ${{ inputs.windows_signing != false && secrets.MAILFLOW_WINDOWS_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ inputs.windows_signing != false && secrets.MAILFLOW_WINDOWS_CSC_KEY_PASSWORD || '' }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ inputs.windows_signing && 'true' || 'false' }}
 
       - name: Build signed macOS Electron package
