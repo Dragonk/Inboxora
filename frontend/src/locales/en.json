@@ -2261,6 +2261,8 @@
     "workDaysDescription": "Days shown as working days in the week and work-week views.",
     "workHoursStartDescription": "First hour of the working-day highlight.",
     "workHoursEndDescription": "Last hour of the working-day highlight.",
+    "workHoursInvalid": "Working hours must end after they start.",
+    "workHoursSaveFailed": "Working hours could not be saved. The previous range was restored.",
     "defaultInviteAccount": "Default sender for calendar invitations",
     "defaultInviteAccountNone": "No default — choose per event",
     "defaultInviteAccountDescription": "The account or alias preselected when you invite attendees to an event.",

@@ -535,7 +535,7 @@ function scheduleCalendarWorkHoursSave(prefs: Record<string, unknown>, next: { s
         return {
           calendarWorkHoursStart: state.calendarWorkHoursPersisted.start,
           calendarWorkHoursEnd: state.calendarWorkHoursPersisted.end,
-          calendarWorkHoursError: 'Working hours could not be saved. The previous range was restored.',
+          calendarWorkHoursError: 'calendar.workHoursSaveFailed',
         };
       }));
   }, 1000);
@@ -1187,7 +1187,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const legacyRange = !isValidCalendarWorkRange(current.calendarWorkHoursStart, current.calendarWorkHoursEnd);
     const next = { start, end: legacyRange ? DEFAULT_CALENDAR_PREFERENCES.calendarWorkHoursEnd : current.calendarWorkHoursEnd };
     if (!isValidCalendarWorkRange(next.start, next.end)) {
-      set({ calendarWorkHoursError: 'Working hours must end after they start.' });
+      set({ calendarWorkHoursError: 'calendar.workHoursInvalid' });
       return;
     }
     set({ calendarWorkHoursStart: next.start, calendarWorkHoursEnd: next.end, calendarWorkHoursError: '' });
@@ -1200,7 +1200,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const legacyRange = !isValidCalendarWorkRange(current.calendarWorkHoursStart, current.calendarWorkHoursEnd);
     const next = { start: legacyRange ? DEFAULT_CALENDAR_PREFERENCES.calendarWorkHoursStart : current.calendarWorkHoursStart, end };
     if (!isValidCalendarWorkRange(next.start, next.end)) {
-      set({ calendarWorkHoursError: 'Working hours must end after they start.' });
+      set({ calendarWorkHoursError: 'calendar.workHoursInvalid' });
       return;
     }
     set({ calendarWorkHoursStart: next.start, calendarWorkHoursEnd: next.end, calendarWorkHoursError: '' });

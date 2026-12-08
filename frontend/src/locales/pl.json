@@ -2259,6 +2259,8 @@
     "workDaysDescription": "Dni pokazywane jako dni robocze w widoku tygodnia i tygodnia roboczego.",
     "workHoursStartDescription": "Pierwsza godzina podświetlenia dnia roboczego.",
     "workHoursEndDescription": "Ostatnia godzina podświetlenia dnia roboczego.",
+    "workHoursInvalid": "Godziny pracy muszą kończyć się po ich rozpoczęciu.",
+    "workHoursSaveFailed": "Nie udało się zapisać godzin pracy. Przywrócono poprzedni zakres.",
     "defaultInviteAccount": "Domyślna skrzynka nadawcy zaproszeń",
     "defaultInviteAccountNone": "Brak domyślnej — wybieraj przy wydarzeniu",
     "defaultInviteAccountDescription": "Konto lub alias wybierany domyślnie przy zapraszaniu uczestników wydarzenia.",

@@ -2259,6 +2259,8 @@
     "workDaysDescription": "在周视图和工作周视图中显示为工作日的日期。",
     "workHoursStartDescription": "工作时间高亮显示的起始小时。",
     "workHoursEndDescription": "工作时间高亮显示的结束小时。",
+    "workHoursInvalid": "工作时间必须在开始时间之后结束。",
+    "workHoursSaveFailed": "无法保存工作时间，已恢复之前的范围。",
     "defaultInviteAccount": "日历邀请的默认发件账户",
     "defaultInviteAccountNone": "无默认 — 每个事件单独选择",
     "defaultInviteAccountDescription": "邀请活动参与者时默认选择的账户或别名。",
