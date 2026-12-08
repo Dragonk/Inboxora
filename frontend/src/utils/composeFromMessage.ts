@@ -39,6 +39,8 @@ export interface ReplyOpenOptions {
   openCompose: (draft: Record<string, unknown>) => unknown;
   getMessageBody: (id: string, remoteImages?: boolean, copyId?: string | null) => Promise<MessageBody | null>;
   replyAll?: boolean;
+  /** True when the session that started the flow is gone (logout or another identity). */
+  isStale?: () => boolean;
 }
 
 function messageIds(value: unknown): string[] {
@@ -121,7 +123,7 @@ function parseAddressField(raw: unknown): string {
   } catch { return ''; }
 }
 
-export async function openReplyFromMessage(message: ReplyMessageLike, { accounts, openCompose, getMessageBody, replyAll = false }: ReplyOpenOptions) {
+export async function openReplyFromMessage(message: ReplyMessageLike, { accounts, openCompose, getMessageBody, replyAll = false, isStale }: ReplyOpenOptions) {
   const replyToArr = addressList(message.reply_to);
   const replyTarget = (replyToArr.length && replyToArr[0].email)
     ? replyToArr[0]
@@ -176,6 +178,8 @@ export async function openReplyFromMessage(message: ReplyMessageLike, { accounts
     ? `<div style="border-left:3px solid var(--border,#ccc);padding-left:12px;margin-top:12px;color:var(--text-secondary,#666)"><p style="margin:0 0 6px;font-size:12px">On ${replyDate}, ${replyFromStr} wrote:</p>${replyBody.html}</div>`
     : null;
 
+  // The body fetch above can outlive the session: never open a composer in the next one.
+  if (isStale?.()) return;
   openCompose({
     to: sender,
     cc: replyAll ? allRecipients : [],
@@ -205,7 +209,7 @@ export async function openReplyFromMessage(message: ReplyMessageLike, { accounts
   });
 }
 
-export async function openForwardFromMessage(message: ReplyMessageLike, { openCompose, getMessageBody }: Pick<ReplyOpenOptions, 'openCompose' | 'getMessageBody'>) {
+export async function openForwardFromMessage(message: ReplyMessageLike, { openCompose, getMessageBody, isStale }: Pick<ReplyOpenOptions, 'openCompose' | 'getMessageBody' | 'isStale'>) {
   const fwdBody = await getMessageBody(String(message.id), false, message.selectedCopyId || message.id).catch(() => null);
   const fwdDate = message.date ? new Date(message.date).toLocaleString() : '';
   const fwdSafeName = (message.from_name || '').replace(/[\r\n]+/g, ' ');
@@ -221,6 +225,7 @@ export async function openForwardFromMessage(message: ReplyMessageLike, { openCo
     ? `<div style="border-left:3px solid var(--border,#ccc);padding-left:12px;margin-top:12px;color:var(--text-secondary,#666)"><p style="margin:0 0 6px;font-size:12px">---------- Forwarded message ----------<br>From: ${fwdFromStr}<br>Date: ${fwdDate}<br>Subject: ${safeSubject}${toStr ? `<br>To: ${toStr}` : ''}${ccStr ? `<br>Cc: ${ccStr}` : ''}</p>${fwdBody.html}</div>`
     : null;
 
+  if (isStale?.()) return;
   openCompose({
     subject: message.subject?.startsWith('Fwd:') ? message.subject : `Fwd: ${message.subject}`,
     body: '',
