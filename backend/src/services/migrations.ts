@@ -4,6 +4,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { pool } from './db.js';
 import { backfillRichContactFields } from './contactRichBackfill.js';
+import { splitSqlStatements } from '../utils/sqlStatements.js';
 
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../migrations');
 const ACCEPTED_REPLACED_MIGRATION_CHECKSUMS = new Map([
@@ -47,9 +48,14 @@ export async function runMigrations(options: { upTo?: string } = {}) {
   const upToVersion = options.upTo ? Number(options.upTo.slice(0, 4)) : null;
   if (options.upTo && !Number.isFinite(upToVersion)) throw new Error(`runMigrations: '${options.upTo}' is not a migration version`);
   const client = await pool.connect();
+  // A client that cannot be cleaned up must not go back to the pool.
+  let discardClient = false;
   try {
-    await client.query('SELECT pg_advisory_lock(7418291834)');
+    // Lift the timeout before waiting on the lock: a rolling deploy can wait
+    // longer than the pool's 30s default, and a cancelled lock wait must not
+    // look like a migration failure. The timeout is restored in `finally`.
     await client.query('SET statement_timeout = 0');
+    await client.query('SELECT pg_advisory_lock(7418291834)');
     await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT NOW())`);
     await client.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS sha256 TEXT');
 
@@ -67,7 +73,7 @@ export async function runMigrations(options: { upTo?: string } = {}) {
       }
       const noTransaction = /^--\s*no-transaction\b/im.test(migration.sql);
       if (noTransaction) {
-        for (const statement of migration.sql.replace(/^--[^\n]*$/gm, '').split(';').map(s => s.trim()).filter(Boolean)) await client.query(statement);
+        for (const statement of splitSqlStatements(migration.sql)) await client.query(statement);
         await client.query('INSERT INTO schema_migrations (version, sha256) VALUES ($1, $2)', [migration.version, migration.sha256]);
       } else {
         await client.query('BEGIN');
@@ -76,7 +82,7 @@ export async function runMigrations(options: { upTo?: string } = {}) {
           await client.query('INSERT INTO schema_migrations (version, sha256) VALUES ($1, $2)', [migration.version, migration.sha256]);
           await client.query('COMMIT');
         } catch (error) {
-          await client.query('ROLLBACK').catch(() => {});
+          await client.query('ROLLBACK').catch(() => { discardClient = true; });
           throw error;
         }
       }
@@ -84,7 +90,10 @@ export async function runMigrations(options: { upTo?: string } = {}) {
     const richContactBackfillCount = await backfillRichContactFields(client);
     if (richContactBackfillCount > 0) console.log(`Backfilled rich fields for ${richContactBackfillCount} contact(s)`);
   } finally {
+    // Never leave the pool shared with statement_timeout = 0: a reset that
+    // cannot run (dirty connection) means the client is discarded instead.
+    await client.query('RESET statement_timeout').catch(() => { discardClient = true; });
     await client.query('SELECT pg_advisory_unlock(7418291834)').catch(() => {});
-    client.release();
+    client.release(discardClient);
   }
 }

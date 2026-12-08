@@ -64,6 +64,8 @@ describe('POST /api/mail/draft — local row persistence', () => {
     query.mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID }] });
     query.mockResolvedValueOnce({ rows: [ACCOUNT_ROW] });
     query.mockResolvedValueOnce({ rows: [{ path: 'Drafts' }] });
+    // 4) stored-BCC lookup for a reopened draft; default to none.
+    query.mockResolvedValue({ rows: [] });
     imapManager.appendToFolder.mockResolvedValue({ uid: 5, folder: 'Drafts' });
     imapManager.upsertDraftMessageRecord.mockResolvedValue(undefined);
   });
@@ -123,6 +125,22 @@ describe('POST /api/mail/draft — local row persistence', () => {
     expect(imapManager.upsertDraftMessageRecord).toHaveBeenCalledWith(expect.anything(), 'Drafts', 5, expect.objectContaining({
       inReplyTo: '<parent@example.test>', references: '<root@example.test> <parent@example.test>',
       draftComposition: { version: 3, priority: 'normal', authoredBody: 'author text', bodyIsHtml: false, signatureHtml: null, signatureText: null, quotedBody: 'old quote', quotedBodyHtml: null, replyToMessageId: '11111111-1111-4111-8111-111111111111', replyParentMessageId: null, replyParentAccountId: null, replyKind: 'reply_all' },
+    }));
+  });
+
+  it('keeps stored BCC when a reopened draft is saved without the field', async () => {
+    query.mockResolvedValueOnce({ rows: [{ draft_bcc_addresses: [{ name: '', email: 'hidden@example.test' }] }] });
+    const res = await fetch(`${base}/api/mail/draft`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        accountId: ACCOUNT_ID,
+        existingDraft: { accountId: ACCOUNT_ID, uid: 5, folder: 'Drafts', uidValidity: 42 },
+        subject: 'x', body: 'y',
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(imapManager.upsertDraftMessageRecord).toHaveBeenCalledWith(expect.anything(), 'Drafts', 5, expect.objectContaining({
+      bcc: [{ name: '', email: 'hidden@example.test' }],
     }));
   });
 

@@ -68,4 +68,24 @@ describe('sendSystemEmail honors allow-private-hosts policy (#358)', () => {
       .rejects.toThrow(/private or reserved/i);
     expect(createSmtpTransport).not.toHaveBeenCalled();
   });
+
+  it('follows the insecure TLS policy for the system relay', async () => {
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: false });
+
+    await sendSystemEmail({ to: 'user@example.com', subject: 'Hi', text: 'body' });
+
+    expect(createSmtpTransport).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      tls: expect.objectContaining({ rejectUnauthorized: false }),
+    }));
+  });
+
+  it('verifies the relay certificate unless the policy allows otherwise', async () => {
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: false, allowNonstandardPorts: false });
+
+    await sendSystemEmail({ to: 'user@example.com', subject: 'Hi', text: 'body' });
+
+    expect(createSmtpTransport).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      tls: expect.objectContaining({ rejectUnauthorized: true }),
+    }));
+  });
 });

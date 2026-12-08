@@ -14,7 +14,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { PoolClient } from 'pg';
 import { pool } from './db.js';
 import {
-  beginOperation, completeOperation, findOperationByKey, renewOperationLease, scheduleOperationRetry,
+  beginOperation, completeOperation, findOperationByKey, recordOperationProgress, renewOperationLease, scheduleOperationRetry,
 } from './providerOperations.js';
 import {
   acquireSyncLease, commitSyncCheckpoint, ensureSyncState, failSyncRun, finishSyncRun, readSyncState, releaseSyncLease, renewSyncLease, syncLeaseHeld, withFencedSyncLease,
@@ -118,6 +118,29 @@ describeOrSkip('provider operation journal (PostgreSQL)', () => {
 
     const stored = await autocommit(client => findOperationByKey(client, { userId: USER_ID, idempotencyKey: 'key-1' }));
     expect(stored?.attempts).toBe(1);
+  });
+
+  it('keeps the journaled progress when a completion carries no upstream reference', async () => {
+    const started = await inTransaction(client => beginOperation(client, {
+      userId: USER_ID, resourceType: 'calendar_event', operation: 'create',
+      idempotencyKey: 'key-ref', payloadHash: 'hash-ref', owner: 'worker-a',
+    }));
+    if (started.outcome !== 'started') throw new Error('expected a started operation');
+    await inTransaction(client => recordOperationProgress(client, {
+      operationId: started.operationId, claimToken: started.claimToken, generation: started.generation,
+      stage: 'uploaded', detail: { chunk: 2 },
+    }));
+
+    await inTransaction(client => completeOperation(client, {
+      operationId: started.operationId, claimToken: started.claimToken, generation: started.generation,
+      status: 'committed', result: { ok: true },
+    }));
+
+    const stored = await autocommit(client => client.query<{ upstream_ref: { progress?: Array<{ stage: string; detail: unknown }> } }>(
+      'SELECT upstream_ref FROM provider_operations WHERE id = $1', [started.operationId],
+    ));
+    // Completing without a new reference must not erase what the adapter journaled.
+    expect(stored.rows[0]?.upstream_ref.progress).toEqual([expect.objectContaining({ stage: 'uploaded', detail: { chunk: 2 } })]);
   });
 
   it('treats the same key with a different payload as a conflict, not a replay', async () => {

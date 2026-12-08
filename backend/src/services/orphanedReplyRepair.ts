@@ -163,15 +163,16 @@ export async function repairOrphanedRepliesWithClient(
 export async function repairOrphanedReplies(options: OrphanedReplyRepairOptions): Promise<OrphanedReplyRepairCounters> {
   const client = await pool.connect();
   const dryRun = options.dryRun !== false;
+  let discardClient = false;
   try {
     await client.query('BEGIN');
     const counters = await repairOrphanedRepliesWithClient(client, { ...options, dryRun });
     await client.query(dryRun ? 'ROLLBACK' : 'COMMIT');
     return counters;
   } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
+    await client.query('ROLLBACK').catch(() => { discardClient = true; });
     throw error;
   } finally {
-    client.release();
+    client.release(discardClient);
   }
 }

@@ -62,7 +62,11 @@ describe('calendar desktop helpers', () => {
       assert.equal(eventsForDay([event], new Date(2026, 8, 9)).length, 0);
       assert.equal(eventsForDay([event], new Date(2026, 8, 10)).length, 1);
     } finally {
-      globalThis.process.env.TZ = originalTimeZone;
+      // Restore the ambient zone exactly: assigning `undefined` would store the
+      // string "undefined" (effectively UTC) and shift the calendar day of Date
+      // values other suites create at module load.
+      if (originalTimeZone === undefined) delete globalThis.process.env.TZ;
+      else globalThis.process.env.TZ = originalTimeZone;
     }
   });
   it('includes local multi-day events in each overlapped day', () => {

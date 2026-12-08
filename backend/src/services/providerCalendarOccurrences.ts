@@ -114,40 +114,73 @@ const OCCURRENCE_WINDOW_MS = 24 * 60 * 60 * 1000;
  */
 const OCCURRENCE_WIDE_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 
-/** Parse a Graph stamp with no offset as UTC instead of letting `new Date` assume the server's zone (CAL-04). */
-function graphInstant(value: string | null | undefined): Date | null {
+/**
+ * Parse a stamp in a named IANA zone instead of letting `new Date` assume the
+ * server's zone. An explicit offset is kept as written; a wall-clock stamp is
+ * read in `timeZone` (the series' own zone), falling back to UTC when it is
+ * unknown. This is what makes occurrence matching independent of where the
+ * server runs.
+ */
+export function zonedInstant(value: string | null | undefined, timeZone?: string | null): Date | null {
   if (typeof value !== 'string' || !value) return null;
-  const normalised = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`;
-  const parsed = new Date(normalised);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  const wall = Date.parse(`${value}Z`);
+  if (Number.isNaN(wall)) return null;
+  if (!timeZone) return new Date(wall);
+  const offsetAt = (instant: number): number => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(instant));
+    const field = (type: string) => Number(parts.find(part => part.type === type)?.value);
+    return Date.UTC(field('year'), field('month') - 1, field('day'), field('hour') % 24, field('minute'), field('second')) - instant;
+  };
+  try {
+    // Apply the offset once, then re-read it at the result: a DST boundary can
+    // move the guess into the other offset, and one correction settles it.
+    const instant = wall - offsetAt(wall - offsetAt(wall));
+    return new Date(instant);
+  } catch {
+    // An unknown zone is not a reason to reinterpret the stamp in server time.
+    return new Date(wall);
+  }
 }
 
 /** The instance whose `originalStartTime` is the occurrence the user acted on. */
 function googleInstanceMatches(
-  instance: { originalStartTime?: { date?: string | null; dateTime?: string | null } | null },
+  instance: { originalStartTime?: { date?: string | null; dateTime?: string | null } | null; start?: { timeZone?: string | null } | null },
   target: ProviderOccurrenceTarget,
-  wanted: Date,
 ): boolean {
   if (instance.originalStartTime?.date) {
     // A date-only comparison is only meaningful for an all-day occurrence; applying it to a timed one matched
     // any instance on the same day regardless of its time (CAL-04).
     return target.allDay && instance.originalStartTime.date === target.occurrenceStart.slice(0, 10);
   }
-  return sameInstant(instance.originalStartTime?.dateTime ?? null, wanted);
+  // The local RECURRENCE-ID is a wall clock in the series zone while the
+  // instance stamp carries an offset: resolve both to one instant first.
+  const zone = instance.start?.timeZone ?? null;
+  const wanted = zonedInstant(target.occurrenceStart, zone);
+  const original = zonedInstant(instance.originalStartTime?.dateTime ?? null, zone);
+  return !!wanted && !!original && wanted.getTime() === original.getTime();
 }
 
 /** The Graph instance whose `originalStart` is the occurrence the user acted on. */
 function graphInstanceMatches(
-  instance: { originalStart?: string | null; start?: { dateTime?: string | null } | null },
+  instance: { originalStart?: string | null; start?: { dateTime?: string | null; timeZone?: string | null } | null },
   target: ProviderOccurrenceTarget,
-  wanted: Date,
 ): boolean {
-  const original = graphInstant(instance.originalStart ?? null);
+  const zone = instance.start?.timeZone ?? null;
+  const wanted = zonedInstant(target.occurrenceStart, zone);
+  if (!wanted) return false;
+  const original = zonedInstant(instance.originalStart ?? null, zone);
   if (original && original.getTime() === wanted.getTime()) return true;
   if (!instance.originalStart && !target.allDay) {
-    // No `originalStart` means Graph returned the instance's own start; it carries no offset, so it is read as
-    // UTC rather than in the server's local zone.
-    return graphInstant(instance.start?.dateTime ?? null)?.getTime() === wanted.getTime();
+    // No `originalStart` means Graph returned the instance's own start; it carries no offset, so it is read in
+    // the series zone rather than in the server's local zone.
+    return zonedInstant(instance.start?.dateTime ?? null, zone)?.getTime() === wanted.getTime();
   }
   // Date-only, and only for an all-day occurrence (CAL-04).
   return target.allDay && typeof instance.originalStart === 'string'
@@ -164,11 +197,6 @@ export function occurrenceInstant(occurrenceStart: string): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function sameInstant(candidate: string | null | undefined, wanted: Date): boolean {
-  if (typeof candidate !== 'string' || !candidate) return false;
-  const parsed = new Date(candidate);
-  return !Number.isNaN(parsed.getTime()) && parsed.getTime() === wanted.getTime();
-}
 
 /**
  * Whether two provider stamps name the same moment.
@@ -423,8 +451,8 @@ export async function resolveProviderOccurrenceId(input: {
     // The narrow window first; the wider one only when it found nothing, so an exception moved far from its
     // original occurrence is still found (CAL-04).
     const narrow = await list(OCCURRENCE_WINDOW_MS);
-    const match = narrow.find(instance => googleInstanceMatches(instance, input.target, wanted))
-      ?? (await list(OCCURRENCE_WIDE_WINDOW_MS)).find(instance => googleInstanceMatches(instance, input.target, wanted));
+    const match = narrow.find(instance => googleInstanceMatches(instance, input.target))
+      ?? (await list(OCCURRENCE_WIDE_WINDOW_MS)).find(instance => googleInstanceMatches(instance, input.target));
     if (!match) return null;
     return { id: match.id, cancelled: match.status === 'cancelled' };
   }
@@ -435,8 +463,8 @@ export async function resolveProviderOccurrenceId(input: {
     endDateTime: new Date(wanted.getTime() + windowMs).toISOString(),
   });
   const narrow = await list(OCCURRENCE_WINDOW_MS);
-  const match = narrow.find(instance => graphInstanceMatches(instance, input.target, wanted))
-    ?? (await list(OCCURRENCE_WIDE_WINDOW_MS)).find(instance => graphInstanceMatches(instance, input.target, wanted));
+  const match = narrow.find(instance => graphInstanceMatches(instance, input.target))
+    ?? (await list(OCCURRENCE_WIDE_WINDOW_MS)).find(instance => graphInstanceMatches(instance, input.target));
   if (!match) return null;
   return { id: match.id, cancelled: match.isCancelled === true || match['@removed'] !== undefined };
 }

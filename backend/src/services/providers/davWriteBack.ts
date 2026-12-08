@@ -239,27 +239,70 @@ export interface DavWriteAttempt {
   etag: string | null;
 }
 
+/**
+ * The href a DAV write may address, or null when it must not be addressed.
+ *
+ * A source supplies hrefs in its multistatus responses, and a write replays the DAV
+ * credentials: an href on another origin (or carrying its own userinfo, query or
+ * fragment) would hand them to whoever the server names. Resolution is therefore
+ * anchored on the configured collection, exactly as the read client does it.
+ */
+export function davWriteHref(href: string, collectionUrl: string): string | null {
+  if (!href.trim() || href.includes('\\')) return null;
+  try {
+    const base = new URL(collectionUrl);
+    const url = new URL(href.trim(), base);
+    if (url.origin !== base.origin || !['https:', 'http:'].includes(url.protocol)
+      || url.username || url.password || url.hash || url.search) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/** Redirects a write may follow: method-preserving only, and each hop is origin-checked. */
+const DAV_WRITE_REDIRECTS: ReadonlySet<number> = new Set([301, 302, 307, 308]);
+const DAV_WRITE_MAX_REDIRECTS = 5;
+
 /** Send the mutation to the source and classify whatever came back — or failed to. */
 export async function sendDavWrite(request: DavWriteHttpRequest): Promise<DavWriteAttempt> {
   const headers: Record<string, string> = { ...request.headers };
   if (request.contentType) headers['Content-Type'] = request.contentType;
+  let target = davWriteHref(request.href, request.source.collectionUrl);
+  if (!target) {
+    // Refuse before any byte - and any Authorization header - is sent.
+    return { disposition: { kind: 'permanent', code: 'VALIDATION_ERROR' }, etag: null };
+  }
   let response: Response;
   try {
-    response = await davAuthenticatedFetch(request.href, {
-      method: request.method,
-      headers,
-      body: request.method === 'PUT' ? request.body : undefined,
-      redirect: 'follow',
-      signal: request.signal ?? AbortSignal.timeout(DAV_WRITE_TIMEOUT_MS),
-    }, { username: request.source.username, password: request.source.password }, { allowPrivate: request.source.allowPrivate });
+    for (let hop = 0; ; hop += 1) {
+      response = await davAuthenticatedFetch(target, {
+        method: request.method,
+        headers,
+        body: request.method === 'PUT' ? request.body : undefined,
+        redirect: 'manual',
+        signal: request.signal ?? AbortSignal.timeout(DAV_WRITE_TIMEOUT_MS),
+      }, { username: request.source.username, password: request.source.password }, { allowPrivate: request.source.allowPrivate });
+      // A DELETE redirect is not followed (the read client refuses those too), and a
+      // redirect that would change the method is not a redirect of this write.
+      if (!DAV_WRITE_REDIRECTS.has(response.status) || request.method === 'DELETE' || hop >= DAV_WRITE_MAX_REDIRECTS) break;
+      const location = response.headers.get('location');
+      await response.arrayBuffer().catch(() => undefined);
+      const next = location ? davWriteHref(location, request.source.collectionUrl) : null;
+      if (!next) return { disposition: { kind: 'permanent', code: 'VALIDATION_ERROR' }, etag: null };
+      target = next;
+    }
   } catch (error) {
     return { disposition: classifyDavTransportError(error), etag: null };
   }
   const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
   // Drain the body so the connection can be reused; the payload is not the contract.
   await response.arrayBuffer().catch(() => undefined);
+  const disposition = DAV_WRITE_REDIRECTS.has(response.status)
+    ? { kind: 'permanent' as const, code: 'VALIDATION_ERROR' }
+    : classifyDavWriteResponse({ method: request.method, status: response.status, retryAfterSeconds });
   return {
-    disposition: classifyDavWriteResponse({ method: request.method, status: response.status, retryAfterSeconds }),
+    disposition,
     status: response.status,
     etag: unquotedEntityTag(response.headers.get('etag')),
   };
