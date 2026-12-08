@@ -70,7 +70,8 @@ test('V3 contact editing persists rich fields through the live API', async ({ au
 
 test('V3 calendar creates, reloads and deletes an event against the live API', async ({ authenticatedPage: page }, testInfo) => {
   const headers = { 'X-Requested-With': 'MailFlow' };
-  const name = `V3 event ${testInfo.project.name}`;
+  // Unique per run: a same-name event left by an earlier attempt must not be the one clicked.
+  const name = `V3 event ${testInfo.project.name} ${Date.now()}`;
   const calendarResponse = await page.request.post('/api/calendar/calendars', { headers, data: { name, color: '#35548a' } });
   expect(calendarResponse.ok()).toBe(true);
   const { calendar } = await calendarResponse.json();
