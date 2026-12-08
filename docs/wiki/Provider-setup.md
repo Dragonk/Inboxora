@@ -320,9 +320,12 @@ appearance in Inboxora, and it needs a public HTTPS endpoint:
    `gmail-api-push@system.gserviceaccount.com` the **Publisher** role on it, and create a **push**
    subscription whose endpoint is
    `https://<APP_URL>/api/provider-webhooks/gmail?token=<GOOGLE_PUBSUB_VERIFICATION_TOKEN>`. Set
-   `GOOGLE_PUBSUB_TOPIC` and `GOOGLE_PUBSUB_VERIFICATION_TOKEN` (at least 16 characters). Inboxora calls
-   `users.watch` for the mailbox, stores the watch expiry, and renews it daily — Google requires at least one
-   renewal every seven days.
+   `GOOGLE_PUBSUB_TOPIC` and `GOOGLE_PUBSUB_VERIFICATION_TOKEN` (at least 16 characters). Pub/Sub push
+   cannot set custom headers, so the token has to travel in the URL; keep it out of access logs (the
+   shipped nginx configs log this path without a query string) and prefer
+   `Authorization: Bearer <token>` for senders that can set headers. Inboxora calls `users.watch` for the
+   mailbox, stores the watch expiry, and renews it daily — Google requires at least one renewal every seven
+   days.
 4. **Google Calendar** needs no extra configuration beyond `APP_URL`: Inboxora opens one push channel per
    calendar collection that is enabled and has been pulled, stores its expiry, renews it before it lapses and
    stops the previous channel when it replaces one.

@@ -22,6 +22,15 @@ required; there is no application version bump.
 
 ## Security
 
+- Gmail Pub/Sub webhook token: the endpoint accepted the shared token only from
+  `x-inboxora-pubsub-token` or a `token` query parameter, and the query string is
+  part of the request line every reverse proxy writes to its access log. The
+  token is now also accepted as `Authorization: Bearer <token>` (preferred where
+  the sender can set headers), a query token is stripped from the request URL as
+  soon as it is read and logs a single warning that does not contain it, and the
+  shipped nginx configurations log `/api/provider-webhooks/` by path only. The
+  query form remains supported because Google Pub/Sub push cannot set custom
+  headers; existing subscriptions keep working unchanged.
 - `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed
   (nested `<form>` and orphaned end tags).
 - `i18next` 26.0.8 -> 26.7.2: `deepExtend` recursed into inherited built-ins, allowing shared
