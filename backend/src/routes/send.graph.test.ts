@@ -75,6 +75,7 @@ beforeEach(() => {
     if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
     // The post-send recipient auto-learn is fire-and-forget; give it the rows it reads back so a passing
     // case logs no incidental error.
+    if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
     if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
     return { rows: [] };
@@ -111,7 +112,9 @@ describe('sending from a native Microsoft Graph account', () => {
         };
       }
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });
@@ -132,7 +135,9 @@ describe('sending from a native Microsoft Graph account', () => {
       if (sql.includes('SELECT preferences FROM users')) return { rows: [{ preferences: {} }] };
       if (sql.includes('FROM messages m JOIN email_accounts')) return { rows: [{ id: 'parent-copy', message_id: '<parent@contoso.test>', canonical_message_id: null, in_reply_to: null, thread_references: null, provider_message_id: 'AAMkAD-forward-parent', account_id: 'a1' }] };
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });
@@ -155,7 +160,9 @@ describe('sending from a native Microsoft Graph account', () => {
         canonical_message_id: 'canonical-copy-id', provider_message_id: 'AAMkAD-legacy-bound-parent', status: 'bound',
       }] };
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });
@@ -180,7 +187,9 @@ describe('sending from a native Microsoft Graph account', () => {
         }] };
       }
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });
@@ -241,7 +250,9 @@ describe('sending from a native Microsoft Graph account', () => {
         thread_references: '<root@contoso.test>', provider_message_id: 'AAMkAD-parent-with-headers', account_id: 'a1',
       }] };
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });
@@ -270,7 +281,9 @@ describe('sending from a native Microsoft Graph account', () => {
         }],
       };
       if (sql.includes('INSERT INTO send_idempotency')) return { rows: [{ status: 'pending' }] };
-      if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };
       return { rows: [] };
     });

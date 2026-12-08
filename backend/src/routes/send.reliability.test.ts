@@ -33,6 +33,8 @@ const resolveSentFolder = vi.mocked(__mock_resolveSentFolder);
 
 const account = { id: 'a1', email_address: 'me@example.com', name: 'Me', oauth_provider: 'google' };
 const sendMail = vi.fn();
+// The dispatch fence requires the park to prove it still owns the intent.
+let intentParkRowCount = 1;
 let server: Server, base: string;
 beforeAll(async () => {
   const app = express();
@@ -42,14 +44,21 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${listeningPort(server)}`;
 });
 afterAll(async () => { await new Promise(resolve => server.close(resolve)); });
+// The shape every ordinary send sees; individual tests override single answers.
+const defaultQuery = async (sql: string) => {
+  if (sql.includes('FROM messages m JOIN email_accounts')) {
+    return { rows: [{ id: 'parent-row', message_id: '<parent@example.com>', canonical_message_id: null, in_reply_to: null, thread_references: null, provider_message_id: null, account_id: 'a1' }] };
+  }
+  // No durable send intent exists for a fresh key.
+  if (sql.includes('SELECT status, request_fingerprint, result')) return { rows: [] };
+  if (sql.includes("UPDATE send_idempotency SET status = 'uncertain'")) return { rows: [], rowCount: intentParkRowCount };
+  return { rows: sql.includes('FROM email_accounts') ? [account] : [{ preferences: {}, id: 'book1' }] };
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
-  query.mockImplementation(async sql => {
-    if (sql.includes('FROM messages m JOIN email_accounts')) {
-      return { rows: [{ id: 'parent-row', message_id: '<parent@example.com>', canonical_message_id: null, in_reply_to: null, thread_references: null, provider_message_id: null, account_id: 'a1' }] };
-    }
-    return { rows: sql.includes('FROM email_accounts') ? [account] : [{ preferences: {}, id: 'book1' }] };
-  });
+  intentParkRowCount = 1;
+  query.mockImplementation(defaultQuery);
   redisClient.get.mockResolvedValue(null);
   redisClient.set.mockResolvedValue('OK');
   redisClient.del.mockResolvedValue(1);
@@ -64,8 +73,9 @@ const post = (body: Record<string, unknown> = defaultBody, idempotencyKey = 'sen
   body: JSON.stringify(body),
 });
 
-function mockExistingIntent(status: 'pending' | 'uncertain' | 'completed', result: unknown = null, fingerprint = 'same') {
+function mockExistingIntent(status: 'pending' | 'uncertain' | 'completed', result: unknown = null, fingerprint = 'same', stale = false) {
   let incomingFingerprint = '';
+  let intentReads = 0;
   query.mockImplementation(async (sql, params: unknown[] = []) => {
     // Resolving the answered message: the composer sends its row id and the server reads the RFC Message-ID.
     if (sql.includes('FROM messages m JOIN email_accounts')) {
@@ -83,8 +93,16 @@ function mockExistingIntent(status: 'pending' | 'uncertain' | 'completed', resul
       return { rows: [] }; // conflict: this is a duplicate key
     }
     if (sql.includes('SELECT status, request_fingerprint, result')) {
-      return { rows: [{ status, request_fingerprint: fingerprint === 'same' ? incomingFingerprint : fingerprint, result }] };
+      // The early replay cannot know the request fingerprint before the claim
+      // records it, so the first read of each request finds nothing and the
+      // claim read answers with the stored intent.
+      intentReads += 1;
+      if (intentReads % 2 === 1) return { rows: [] };
+      return { rows: [{ status, request_fingerprint: fingerprint === 'same' ? incomingFingerprint : fingerprint, result, stale }] };
     }
+    if (sql.includes('UPDATE send_idempotency SET intent_token')) return { rows: [], rowCount: 1 };
+    if (sql.includes("UPDATE send_idempotency SET status = 'uncertain'")) return { rows: [], rowCount: intentParkRowCount };
+    if (sql.includes("UPDATE send_idempotency SET status = 'completed'")) return { rows: [], rowCount: 1 };
     throw new Error(`Unexpected SQL: ${sql}`);
   });
 }
@@ -280,6 +298,8 @@ describe('send failure semantics', () => {
         in_reply_to: '<b@example.test>', thread_references: '<a@example.test> <b@example.test> <a@example.test>',
         provider_message_id: null, account_id: 'a1',
       }] };
+      if (sql.includes('FROM send_idempotency')) return { rows: [] };
+      if (sql.includes("SET status = 'uncertain'")) return { rows: [], rowCount: 1 };
       return { rows: sql.includes('FROM email_accounts') ? [account] : [{ preferences: {}, id: 'book1' }] };
     });
     const response = await post({ ...defaultBody, replyToMessageId: '11111111-1111-4111-8111-111111111111', sendKind: 'reply' }, 'multihop');
@@ -302,6 +322,36 @@ describe('send failure semantics', () => {
     expect(await response.json()).toEqual(expectedBody);
     expect(sendMail).not.toHaveBeenCalled();
     expect(redisClient.set).not.toHaveBeenCalled();
+  });
+
+  it('takes over a stale pending intent instead of blocking the key forever', async () => {
+    // A worker died between claiming the key and parking the send: nothing was
+    // dispatched, so a retry may take the expired intent over.
+    let incoming = '';
+    query.mockImplementation(async (sql, params: unknown[] = []) => {
+      if (sql.includes('INSERT INTO send_idempotency')) { incoming = String(params[2]); return { rows: [] }; }
+      if (sql.includes('SELECT status, request_fingerprint, result')) {
+        return incoming ? { rows: [{ status: 'pending', request_fingerprint: incoming, result: null, stale: true }] } : { rows: [] };
+      }
+      if (sql.includes('UPDATE send_idempotency SET intent_token')) return { rows: [], rowCount: 1 };
+      return defaultQuery(sql);
+    });
+
+    const response = await post();
+
+    expect(response.status).toBe(200);
+    expect(sendMail).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE send_idempotency SET intent_token'), expect.any(Array));
+  });
+
+  it('does not dispatch when the parked intent no longer belongs to this request', async () => {
+    intentParkRowCount = 0;
+
+    const response = await post();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'This message is already being sent.' });
+    expect(sendMail).not.toHaveBeenCalled();
   });
 
   it('rejects a changed body from a warm fingerprinted Redis result', async () => {
@@ -329,6 +379,7 @@ describe('send failure semantics', () => {
     // MAIL-05: the fingerprint did not cover `replyToMessageId`, so two logically different replies with the
     // same text shared it and the second replayed the first delivery instead of sending (or conflicting).
     const fingerprints: string[] = [];
+    let intentReads = 0;
     query.mockImplementation(async (sql, params: unknown[] = []) => {
       if (sql.includes('FROM email_accounts')) return { rows: [account] };
       if (sql.includes('SELECT preferences FROM users')) return { rows: [{ preferences: {} }] };
@@ -340,8 +391,12 @@ describe('send failure semantics', () => {
         return { rows: [] }; // the key is already known
       }
       if (sql.includes('SELECT status, request_fingerprint, result')) {
+        // Alternate: the early replay runs before the claim records this
+        // request's fingerprint, the claim read answers with the first intent.
+        intentReads += 1;
+        if (intentReads % 2 === 1) return { rows: [] };
         // The stored intent always belongs to the *first* request, so the second must not match it.
-        return { rows: [{ status: 'completed', request_fingerprint: fingerprints[0], result: { ok: true } }] };
+        return { rows: [{ status: 'completed', request_fingerprint: fingerprints[0], result: { ok: true }, stale: false }] };
       }
       if (sql.includes('INSERT INTO address_books')) return { rows: [{ id: 'book1' }] };
       if (sql.includes('INSERT INTO contacts')) return { rows: [{ address_book_id: 'book1' }] };

@@ -7,6 +7,23 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Android deep-link and intent gating
+
+An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
+untrusted input. The Android shell now accepts only the published routes (`compose`, `calendar`,
+`contacts`, `sync`) in the exact `inboxora://<route>` shape, rejects credentials, ports, queries,
+fragments and extra path segments, and drops links longer than 8 KiB. Queued intents are handed to
+the WebView only after the web app reports a signed-in, unlocked session; the queue is released once
+and cleared when the configured server changes. The web layer re-checks the session before running
+an action, so an intent that outlives a logout or lock does not act in a later session.
+
+### Validation
+
+`InboxoraDeepLinkTest` covers the accepted routes, rejected schemes/authorities, oversized URLs and
+the mailto limit; the frontend session gate is covered by `nativeActionSecurity.test.ts`. Frontend
+typecheck and ESLint pass. The Android sources were syntax-checked only: this checkout has no
+Capacitor/AndroidX artifacts, so the Gradle Android build was not run.
+
 ## Frontend dependency security patch
 
 The frontend production dependencies are patched for the advisories that made the
@@ -50,6 +67,51 @@ notification tries again; the skipped notification itself is not retried.
 `::ffff:a9fe:a9fe`, `::`, NAT64), the fail-closed empty DNS answer and the `allowPrivate` exception;
 `pushNotifications.test.ts` covers the pre-delivery endpoint check. The full backend suite and
 `tsc --noEmit` pass.
+
+## Caddy frontend TLS verification
+
+The bundled Caddy profile no longer disables TLS verification on its hop to the frontend
+container (`tls_insecure_skip_verify` in `Caddyfile` and in the inline Caddyfile of
+`docker-compose.ghcr.yml`). Caddy validates the certificate nginx serves on port 443 against a
+trusted CA and checks the name in that certificate:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FRONTEND_TLS_MODE` | `verify` | `verify` validates the certificate; `insecure` restores the old unverified hop and is an explicit opt-in. |
+| `FRONTEND_TLS_CA_CERT` | `/etc/caddy/certs/cert.pem` | CA certificate used for validation, inside the Caddy container. The default is the frontend certificate itself, which is self-signed unless you supply your own. |
+| `FRONTEND_TLS_SERVER_NAME` | `localhost` | DNS name expected in the frontend certificate. The certificate that the frontend generates on first start covers `localhost`. |
+
+The Caddy service mounts `./certs` read-only, so the same `cert.pem`/`key.pem` that nginx uses
+(and, optionally, a `ca.crt`) are available to Caddy. If you replace the generated certificate
+with a CA-signed one, put the CA in `./certs` and set `FRONTEND_TLS_CA_CERT=/etc/caddy/certs/ca.crt`
+plus `FRONTEND_TLS_SERVER_NAME` to the DNS name in that certificate. If the CA or certificate is
+missing or does not match, Caddy refuses to start or logs the proxy TLS error instead of silently
+accepting the connection.
+
+The `caddy` service is also back in both compose files (profile `https`). It had been removed
+together with the ntfy service although `docker-compose.https.yml`, the `Caddyfile` and the
+installation docs still referenced it.
+
+### Known safe limitations
+
+- Caddy reads the CA certificate and the frontend certificate once at startup. Restart the Caddy
+  container after regenerating the frontend certificate.
+- `FRONTEND_TLS_MODE=insecure` disables verification for the internal hop by design; it is the
+  only way to get the previous behavior and should be temporary.
+- The Caddy profile still requires `DOMAIN`, `ACME_EMAIL` and `APP_URL`, and ports 80/443 on the
+  host. With `docker-compose.ghcr.yml` the frontend also publishes 80/443 by default, so change
+  `APP_PORT`/`APP_HTTP_PORT` or use an overlay before enabling the profile.
+
+### Validation
+
+- `caddy validate` (caddy:2-alpine, v2.11.9) accepts the repository `Caddyfile` in both
+  `FRONTEND_TLS_MODE=verify` and `insecure`, and rejects an unknown mode.
+- The inline Caddyfile rendered from `docker-compose.ghcr.yml` validates the same way.
+- `docker compose config` accepts `docker-compose.yml`, `docker-compose.ghcr.yml` and the
+  `docker-compose.https.yml` overlay.
+- An end-to-end check with nginx serving the generated self-signed certificate confirmed that
+  Caddy completes the verified hop (the certificate trusted as its own CA, server name
+  `localhost`) and rejects it when the CA is not trusted.
 
 ## Security
 
@@ -97,6 +159,25 @@ notification tries again; the skipped notification itself is not retried.
   quoted local part could turn display text into a recipient. The package now ships its own types,
   in which `AttachmentStream.release` is nullable after use, so Inboxora calls it optionally.
 
+## Container hardening (Docker Compose)
+
+`docker-compose.yml` and `docker-compose.ghcr.yml` now apply conservative container hardening.
+No environment variable, port, volume or default `user:` mapping changed, so existing installations
+keep working; recreate the containers (`docker compose up -d`) to adopt the settings.
+
+- `security_opt: no-new-privileges` on the frontend, backend, PostgreSQL and Redis services
+  (ClamAV already had it).
+- Frontend (nginx) and backend: read-only root filesystem with writable `tmpfs` mounts for the
+  paths they actually write - `/var/cache/nginx`, `/var/run` and `/tmp` for nginx, `/tmp` for the
+  backend (PDF trust-list cache and preview trust-list refresh). The frontend certificate
+  directory stays a bind-mounted volume, so the self-signed certificate is still generated.
+- Backend: `cap_drop: ALL`. It runs as the unprivileged `node` user and binds port 3000, so it
+  needs no Linux capabilities.
+- Deliberately unchanged: PostgreSQL and Redis keep their existing `user:` configuration (the
+  `${PUID:-0}:${PGID:-0}` mapping in `docker-compose.yml`, none in the GHCR file), volumes and
+  writable data directories; they are stateful and a read-only root filesystem or dropped
+  capabilities would break their entrypoints. The frontend keeps its capabilities because
+  nginx binds ports 80/443 and starts workers as the `nginx` user.
 ## Session cookie lifetime and rolling refresh
 
 The session cookie no longer keeps one fixed 7-day expiry from sign-in. It is now
@@ -147,8 +228,11 @@ Backend `tsc --noEmit` and ESLint pass.
 - `minimatch` is forced to `^11.0.8` for `readdir-glob` through an npm override even though
   `readdir-glob` declares `^10.2.2`; the archiver directory-walk path was exercised separately and
   works with minimatch 11.
-- No database migration, configuration change or application version change is part of this
-  patch.
+- No database migration or application version change is part of this patch; the Compose
+  hardening is a container configuration change only.
+- An operator who extends the frontend or backend images with writes outside the paths covered by
+  the new `tmpfs` mounts (`/tmp`, plus nginx's `/var/cache/nginx` and `/var/run`) must add a matching
+  `tmpfs` mount or volume.
 
 ## Validation
 
@@ -161,3 +245,8 @@ Backend `tsc --noEmit` and ESLint pass.
   passed; the attachment ZIP test (`mail.graphBody.test.ts`) passes with archiver 8.
 - In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
   installed the production tree and `import('archiver')` resolved.
+- `docker compose config` succeeds for `docker-compose.yml`, `docker-compose.ghcr.yml` and the
+  ClamAV/HTTPS overlays. A local `nginx:alpine` container with the hardened settings (read-only root
+  filesystem, `no-new-privileges`, `tmpfs` on `/var/cache/nginx`, `/var/run`, `/tmp`) starts and serves
+  with worker processes as `nginx`, and a Node process with `cap_drop: ALL` writes to the `/tmp`
+  `tmpfs`. The full stack was not started as part of the change.

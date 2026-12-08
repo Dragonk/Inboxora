@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBoundedActionIdTracker, isTrustedNativeMessage } from './nativeActionSecurity.ts';
+import { createBoundedActionIdTracker, isNativeActionSessionActive, isTrustedNativeMessage } from './nativeActionSecurity.ts';
 
 test('accepts native window messages only from the same window and origin', () => {
   const expectedWindow: { location: { origin: string } } = { location: { origin: 'https://mail.example.com' } };
@@ -17,6 +17,13 @@ test('accepts native window messages only from the same window and origin', () =
     source: {},
     origin: 'https://mail.example.com',
   }, expectedWindow), false);
+});
+
+test('native actions require a signed-in, unlocked session', () => {
+  assert.equal(isNativeActionSessionActive({ user: { id: 'owner' }, isLocked: false }), true);
+  assert.equal(isNativeActionSessionActive({ user: { id: 'owner' }, isLocked: true }), false);
+  assert.equal(isNativeActionSessionActive({ user: null, isLocked: false }), false);
+  assert.equal(isNativeActionSessionActive({ user: null, isLocked: true }), false);
 });
 
 test('bounded action ID tracker evicts the oldest IDs', () => {

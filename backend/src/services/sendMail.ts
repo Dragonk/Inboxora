@@ -314,6 +314,9 @@ function bodyToHtml(body: unknown, isHtml: boolean): string {
 
 const IDEMPOTENCY_LEASE_SECONDS = 300;
 const IDEMPOTENCY_RENEW_MS = 60_000;
+// A durable pending intent is only held from the claim to the park right before
+// dispatch, so a row this old belongs to a worker that died in between.
+const SEND_INTENT_LEASE_SECONDS = 600;
 const INFLIGHT_PREFIX = '__inflight__:';
 
 // Redis is only a fast path for replaying completed responses and coordinating the
@@ -324,6 +327,8 @@ type SendIntentRow = {
   status: 'pending' | 'uncertain' | 'completed';
   request_fingerprint: string;
   result: unknown;
+  /** A pending row past its lease: its owner died before parking the send. */
+  stale: boolean;
 };
 
 type SendIntentClaim =
@@ -331,6 +336,17 @@ type SendIntentClaim =
   | { state: 'inflight' | 'uncertain' }
   | { state: 'completed'; result: unknown }
   | { state: 'mismatch' };
+
+/** Read a durable intent without claiming it, so a retry can replay before preparing anything. */
+async function readSendIntent(userId: string, idempotencyKey: string): Promise<SendIntentRow | null> {
+  const existing = await query<SendIntentRow>(
+    `SELECT status, request_fingerprint, result,
+            updated_at <= NOW() - make_interval(secs => $3) AS stale
+     FROM send_idempotency WHERE user_id = $1 AND idempotency_key = $2`,
+    [userId, idempotencyKey, SEND_INTENT_LEASE_SECONDS],
+  );
+  return existing.rows[0] ?? null;
+}
 
 /** Atomically claim a durable send key or observe its immutable prior outcome. */
 async function claimSendIntent(userId: string, idempotencyKey: string, fingerprint: string, compatibleFingerprints: readonly string[], token: string): Promise<SendIntentClaim> {
@@ -343,18 +359,24 @@ async function claimSendIntent(userId: string, idempotencyKey: string, fingerpri
   );
   if (inserted.rows.length) return { state: 'claimed' };
 
-  const existing = await query<SendIntentRow>(
-    `SELECT status, request_fingerprint, result
-     FROM send_idempotency WHERE user_id = $1 AND idempotency_key = $2`,
-    [userId, idempotencyKey],
-  );
-  const row = existing.rows[0];
+  const row = await readSendIntent(userId, idempotencyKey);
   // A pre-send failure may have released the row between the INSERT conflict and
   // SELECT. Fail closed; the client can safely make a fresh request.
   if (!row) return { state: 'inflight' };
   if (!compatibleFingerprints.includes(row.request_fingerprint)) return { state: 'mismatch' };
   if (row.status === 'completed') return { state: 'completed', result: row.result };
-  return { state: row.status === 'uncertain' ? 'uncertain' : 'inflight' };
+  if (row.status === 'uncertain') return { state: 'uncertain' };
+  if (!row.stale) return { state: 'inflight' };
+  // The owner died between claiming and parking. Nothing was dispatched (the park
+  // precedes the transport), so take the key over instead of blocking it forever.
+  // The old owner's park is fenced by intent_token, so it cannot dispatch either.
+  const takeover = await query(
+    `UPDATE send_idempotency SET intent_token = $3::uuid, updated_at = NOW()
+      WHERE user_id = $1 AND idempotency_key = $2 AND status = 'pending'
+        AND updated_at <= NOW() - make_interval(secs => $4)`,
+    [userId, idempotencyKey, token, SEND_INTENT_LEASE_SECONDS],
+  );
+  return (takeover.rowCount ?? 0) > 0 ? { state: 'claimed' } : { state: 'inflight' };
 }
 
 /** Park only the owned pending intent before a possibly irreversible submission. */
@@ -544,6 +566,102 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
   // an additional HTML MIME representation, but must never reinterpret that input.
   const inputBodyIsHtml = resolveIncomingBodyIsHtml(bodyIsHtml);
   const outputBodyIsHtml = resolveOutgoingBodyIsHtml(bodyIsHtml, plaintextEmail);
+  // The answered message is part of what makes this request *this* request. Two replies with identical text to
+  // two different messages are different sends, and without it in the fingerprint they collide and the second
+  // replays the first delivery (MAIL-05).
+  const normalizedReplyToMessageId = typeof replyToMessageId === 'string' && replyToMessageId ? replyToMessageId : null;
+  // A moved draft can retain these RFC/account fallbacks while its physical row
+  // changes. They and the requested provider action are delivery semantics, not
+  // incidental client metadata, so idempotency must distinguish them.
+  const normalizedReplyParentMessageId = typeof replyParentMessageId === 'string' && replyParentMessageId ? replyParentMessageId : null;
+  const normalizedReplyParentAccountId = typeof replyParentAccountId === 'string' && replyParentAccountId ? replyParentAccountId : null;
+  const normalizedSendKind = sendKind === 'reply' || sendKind === 'reply_all' || sendKind === 'forward' ? sendKind : null;
+  const sendFingerprint = createHash('sha256').update(JSON.stringify({
+    accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
+    subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
+    replyToMessageId: normalizedReplyToMessageId,
+    replyParentMessageId: normalizedReplyParentMessageId,
+    replyParentAccountId: normalizedReplyParentAccountId,
+    sendKind: normalizedSendKind,
+    attachments, forwardedAttachments, editedSignature,
+    editedSignatureIsHtml: editedSignature === undefined ? null : editedSignatureIsHtml !== false,
+    priority: emailPriority,
+  })).digest('hex');
+  // V1 used the raw API field (defaulting to false). Keep this recognisable
+  // during upgrades so a lost response cannot turn into a new delivery.
+  const legacyFingerprint = createHash('sha256').update(JSON.stringify({
+    accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
+    subject: normalizedSubject, body, bodyIsHtml: bodyIsHtml ?? false, quotedBody, quotedBodyHtml, inReplyTo, references,
+    attachments, forwardedAttachments, editedSignature, priority: emailPriority,
+  })).digest('hex');
+  // Only requests without the newer signature-format contract may match V1.
+  // Otherwise a changed signature interpretation must conflict, not replay.
+  // The earlier fingerprints did not cover the answered message at all, so a reply must not match them — that is
+  // exactly the collision this field removes. They stay compatible for a send with no reply context, where they
+  // are still unambiguous, so an in-flight send from before the upgrade is not turned into a second delivery.
+  const compatibleFingerprints = [sendFingerprint];
+  // d7f514c3 used the two body-format flags but had no signature-format field.
+  // It is unambiguous only when no signature override was supplied.
+  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignature === undefined) {
+    const priorTwoFormatFingerprint = createHash('sha256').update(JSON.stringify({
+      accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
+      subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
+      attachments, forwardedAttachments, editedSignature, priority: emailPriority,
+    })).digest('hex');
+    compatibleFingerprints.push(priorTwoFormatFingerprint);
+  }
+  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignatureIsHtml === undefined) compatibleFingerprints.push(legacyFingerprint);
+  // 2b3d927e also used its profile-derived output flag as bodyIsHtml when the
+  // field was omitted. Recognise that precise historical form, never broadly.
+  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && bodyIsHtml === undefined && editedSignatureIsHtml === undefined) {
+    const historicalFingerprint = createHash('sha256').update(JSON.stringify({
+      accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
+      subject: normalizedSubject, body, bodyIsHtml: outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
+      attachments, forwardedAttachments, editedSignature, priority: emailPriority,
+    })).digest('hex');
+    compatibleFingerprints.push(historicalFingerprint);
+  }
+  if (idemKeyRedis) {
+    let cached: string | null;
+    try { cached = await redisClient.get(idemKeyRedis); }
+    catch { return sendResponse(503, { error: 'Sending is temporarily unavailable. Please try again shortly.' }); }
+    if (cached?.startsWith(INFLIGHT_PREFIX)) return sendResponse(409, { error: 'This message is already being sent.' });
+    if (cached) {
+      const replay = parseCachedSendResult(cached);
+      if (replay) {
+        if (!compatibleFingerprints.includes(replay.fingerprint)) {
+          return sendResponse(409, { error: 'This idempotency key belongs to a different message.' });
+        }
+        return sendResponse(200, replay.result);
+      }
+      // Legacy cache entries have no canonical request identity. Ignore them and
+      // obtain the authoritative result (or mismatch) from the durable intent.
+    }
+  }
+  // Replay the durable receipt before any preparation that can fail on its own
+  // (fetching forwarded attachments, resolving the sender): a retry of a send
+  // that already happened must answer with its receipt even when the source
+  // message or alias is gone. The claim below stays the authoritative gate.
+  if (idempotencyKey) {
+    let early: SendIntentRow | null;
+    try { early = await readSendIntent(userId, idempotencyKey); }
+    catch { return sendResponse(503, { error: 'Sending is temporarily unavailable. Please try again shortly.' }); }
+    if (early) {
+      if (!compatibleFingerprints.includes(early.request_fingerprint)) {
+        return sendResponse(409, { error: 'This idempotency key belongs to a different message.' });
+      }
+      if (early.status === 'completed') return sendResponse(200, early.result);
+      if (early.status === 'uncertain') {
+        return sendResponse(409, {
+          code: 'SEND_OUTCOME_UNKNOWN',
+          error: 'The result of this send is still being confirmed. It will not be sent again automatically.',
+        });
+      }
+      // A stale pending row is taken over by the claim below; a fresh one is
+      // still owned by a live worker.
+      if (!early.stale) return sendResponse(409, { error: 'This message is already being sent.' });
+    }
+  }
   let account = result.rows[0];
   // The limits this send is measured against belong to its **transport**, not to the installation alone: a
   // Graph account carries a file above 25 MB through an upload session, while an SMTP account is bounded by
@@ -688,78 +806,6 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
   let reservationToken: string | null = null;
   let intentToken: string | null = null;
   let intentClaimed = false;
-  // The answered message is part of what makes this request *this* request. Two replies with identical text to
-  // two different messages are different sends, and without it in the fingerprint they collide and the second
-  // replays the first delivery (MAIL-05).
-  const normalizedReplyToMessageId = typeof replyToMessageId === 'string' && replyToMessageId ? replyToMessageId : null;
-  // A moved draft can retain these RFC/account fallbacks while its physical row
-  // changes. They and the requested provider action are delivery semantics, not
-  // incidental client metadata, so idempotency must distinguish them.
-  const normalizedReplyParentMessageId = typeof replyParentMessageId === 'string' && replyParentMessageId ? replyParentMessageId : null;
-  const normalizedReplyParentAccountId = typeof replyParentAccountId === 'string' && replyParentAccountId ? replyParentAccountId : null;
-  const normalizedSendKind = sendKind === 'reply' || sendKind === 'reply_all' || sendKind === 'forward' ? sendKind : null;
-  const sendFingerprint = createHash('sha256').update(JSON.stringify({
-    accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
-    subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
-    replyToMessageId: normalizedReplyToMessageId,
-    replyParentMessageId: normalizedReplyParentMessageId,
-    replyParentAccountId: normalizedReplyParentAccountId,
-    sendKind: normalizedSendKind,
-    attachments, forwardedAttachments, editedSignature,
-    editedSignatureIsHtml: editedSignature === undefined ? null : editedSignatureIsHtml !== false,
-    priority: emailPriority,
-  })).digest('hex');
-  // V1 used the raw API field (defaulting to false). Keep this recognisable
-  // during upgrades so a lost response cannot turn into a new delivery.
-  const legacyFingerprint = createHash('sha256').update(JSON.stringify({
-    accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
-    subject: normalizedSubject, body, bodyIsHtml: bodyIsHtml ?? false, quotedBody, quotedBodyHtml, inReplyTo, references,
-    attachments, forwardedAttachments, editedSignature, priority: emailPriority,
-  })).digest('hex');
-  // Only requests without the newer signature-format contract may match V1.
-  // Otherwise a changed signature interpretation must conflict, not replay.
-  // The earlier fingerprints did not cover the answered message at all, so a reply must not match them — that is
-  // exactly the collision this field removes. They stay compatible for a send with no reply context, where they
-  // are still unambiguous, so an in-flight send from before the upgrade is not turned into a second delivery.
-  const compatibleFingerprints = [sendFingerprint];
-  // d7f514c3 used the two body-format flags but had no signature-format field.
-  // It is unambiguous only when no signature override was supplied.
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignature === undefined) {
-    const priorTwoFormatFingerprint = createHash('sha256').update(JSON.stringify({
-      accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
-      subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
-      attachments, forwardedAttachments, editedSignature, priority: emailPriority,
-    })).digest('hex');
-    compatibleFingerprints.push(priorTwoFormatFingerprint);
-  }
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignatureIsHtml === undefined) compatibleFingerprints.push(legacyFingerprint);
-  // 2b3d927e also used its profile-derived output flag as bodyIsHtml when the
-  // field was omitted. Recognise that precise historical form, never broadly.
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && bodyIsHtml === undefined && editedSignatureIsHtml === undefined) {
-    const historicalFingerprint = createHash('sha256').update(JSON.stringify({
-      accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
-      subject: normalizedSubject, body, bodyIsHtml: outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
-      attachments, forwardedAttachments, editedSignature, priority: emailPriority,
-    })).digest('hex');
-    compatibleFingerprints.push(historicalFingerprint);
-  }
-  if (idemKeyRedis) {
-    let cached: string | null;
-    try { cached = await redisClient.get(idemKeyRedis); }
-    catch { return sendResponse(503, { error: 'Sending is temporarily unavailable. Please try again shortly.' }); }
-    if (cached?.startsWith(INFLIGHT_PREFIX)) return sendResponse(409, { error: 'This message is already being sent.' });
-    if (cached) {
-      const replay = parseCachedSendResult(cached);
-      if (replay) {
-        if (!compatibleFingerprints.includes(replay.fingerprint)) {
-          return sendResponse(409, { error: 'This idempotency key belongs to a different message.' });
-        }
-        return sendResponse(200, replay.result);
-      }
-      // Legacy cache entries have no canonical request identity. Ignore them and
-      // obtain the authoritative result (or mismatch) from the durable intent.
-    }
-  }
   let reservationRenewal: ReturnType<typeof setInterval> | null = null;
   /** Stop the renewal timer on every return path without recycling uncertain identities. */
   const stopReservationRenewal = () => {
@@ -1117,7 +1163,16 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
     // Persist the uncertain state before invoking the transport: a process crash or lost
     // final acknowledgement cannot then turn into an automatic re-dispatch.
     if (idempotencyKey && intentToken) {
-      await markSendIntentUncertain(userId, idempotencyKey, intentToken!);
+      const parked = await markSendIntentUncertain(userId, idempotencyKey, intentToken!);
+      if ((parked.rowCount ?? 0) === 0) {
+        // The key was taken over while this request was stale, or it completed: this
+        // worker no longer owns the send, so it must not dispatch under it.
+        stopReservationRenewal();
+        if (idemKeyRedis && reservationAcquired && reservationToken) {
+          await releaseIdempotencyLease(idemKeyRedis, reservationToken).catch(() => {});
+        }
+        return sendResponse(409, { error: 'This message is already being sent.' });
+      }
     }
     dispatchStarted = true;
     // The transport answers with an outcome it can tell apart. Only `accepted` means the message is on its
