@@ -8,7 +8,7 @@ import { GOOGLE_GRANT_AUDIENCE, GOOGLE_ISSUER, storeOAuthGrant, upsertProviderCo
 import type { FetchLike } from './providerAuthService.js';
 import { acquireRefreshLease } from './providerTokenService.js';
 import {
-  deferMailFlagReadback, drainMailFlagIntents, drainMailFlagReadbacks, enqueueMailFlagIntent, processMailFlagIntent,
+  deferMailFlagReadback, drainMailFlagIntents, drainMailFlagReadbacks, enqueueMailFlagIntent, enqueueMailFlagIntentIfAbsent, processMailFlagIntent,
 } from './mailFlagState.js';
 import type { MailFlagPorts } from './mailFlagState.js';
 import type { ProviderAdapterOutcome } from './providerMutationService.js';
@@ -415,6 +415,23 @@ suite('durable mail flags (real PostgreSQL, synthetic provider)', () => {
   it('rejects an intent from another tenant before persisting it', async () => {
     expect(await enqueueMailFlagIntent({ userId: randomUUID(), accountId, messageId, flag: '\\Seen', value: true })).toBeNull();
     expect(await intent()).toBeUndefined();
+  });
+
+  it('inserts a recovery intent only when the journal has none', async () => {
+    const inserted = await enqueueMailFlagIntentIfAbsent({ userId, accountId, messageId, flag: '\\Seen', value: false });
+    expect(inserted).toMatchObject({ message_id: messageId, flag: '\\Seen', value: false });
+    expect(await intent()).toMatchObject({ value: false, status: 'pending', generation: '1' });
+  });
+
+  it('never replaces a newer user intent during recovery', async () => {
+    // The user marked the message read after the wakeup looked for an intent:
+    // recovery must leave that generation untouched instead of writing unread.
+    const userRead = await enqueueMailFlagIntent({ userId, accountId, messageId, flag: '\\Seen', value: true });
+    expect(userRead).not.toBeNull();
+
+    expect(await enqueueMailFlagIntentIfAbsent({ userId, accountId, messageId, flag: '\\Seen', value: false })).toBeNull();
+
+    expect(await intent()).toMatchObject({ value: true, status: 'pending', generation: userRead?.generation });
   });
 
   it('reconciles unread counts for every affected Gmail label', async () => {

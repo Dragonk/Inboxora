@@ -236,7 +236,7 @@ async function rehomeMessagesFromDeletedLabel(
 }
 
 /** Match the list's physical copies and label memberships, not absent labels.list counters. */
-async function refreshGmailFolderCounts(client: PoolClient, accountId: string): Promise<void> {
+export async function refreshGmailFolderCounts(client: PoolClient, accountId: string): Promise<void> {
   await client.query(`WITH visible AS MATERIALIZED (
     SELECT m.id,m.folder,m.is_archived,m.is_read FROM messages m
     WHERE m.account_id=$1 AND m.is_deleted=false AND (${visiblePhysicalMessageSql}) AND (${populatedMessageSql})
