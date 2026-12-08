@@ -109,7 +109,10 @@ if (process.platform === 'linux' && typeof app.setDesktopName === 'function') {
   app.setDesktopName('Inboxora.desktop');
 }
 
-if (process.platform === 'linux' && process.env.APPIMAGE) {
+// Keep Chromium's renderer sandbox in a distributed AppImage. Some hosts without
+// unprivileged user namespaces cannot start a sandboxed AppImage at all, so that
+// exceptional case is an explicit opt-in rather than the default.
+if (process.platform === 'linux' && process.env.APPIMAGE && process.env.INBOXORA_NO_SANDBOX === '1') {
   app.commandLine.appendSwitch('no-sandbox');
 }
 
