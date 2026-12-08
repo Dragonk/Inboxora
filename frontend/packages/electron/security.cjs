@@ -157,6 +157,22 @@ function hasMatchingMacTeam(installedOutput, downloadedOutput) {
   return Boolean(installedTeam) && installedTeam === macTeamIdentifier(downloadedOutput);
 }
 
+const ALLOWED_PERMISSIONS = new Set(['notifications', 'clipboard-sanitized-write', 'fullscreen']);
+
+/**
+ * Whether the application document may receive one renderer permission.
+ *
+ * Electron grants permissions by default; a mail client needs very few, and
+ * the OIDC identity-provider document shares the window, so the allowlist is
+ * short and origin-checked.
+ */
+function permissionAllowed({ permission, requestingUrl, host, localPageUrls = [] } = {}) {
+  if (!ALLOWED_PERMISSIONS.has(String(permission))) return false;
+  let frameOrigin = '';
+  try { frameOrigin = new URL(String(requestingUrl || '')).origin; } catch { return false; }
+  return classifyDocumentTrust({ host, frameOrigin, frameUrl: String(requestingUrl), localPageUrls }) !== 'untrusted';
+}
+
 module.exports = {
   classifyDocumentTrust,
   createNavigationPolicy,
@@ -165,4 +181,5 @@ module.exports = {
   isAllowedCleartextHostname,
   isSameOrigin,
   normalizeHost,
+  permissionAllowed,
 };

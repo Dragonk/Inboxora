@@ -16,7 +16,10 @@ export async function sendSystemEmail({ to, subject, text, html = undefined }: {
   // private IP can send verification/2FA codes and invites (#358); off by default.
   const policy = await getConnectionPolicy();
   const resolved = await resolveForConnection(cfg.host, { allowPrivate: policy.allowPrivateHosts });
-  const tls: Record<string, unknown> = { rejectUnauthorized: true };
+  // Same TLS policy as the personal-account path: an admin who explicitly allowed
+  // insecure TLS may use a relay with a self-signed certificate, otherwise the
+  // certificate is verified.
+  const tls: Record<string, unknown> = { rejectUnauthorized: !policy.allowInsecureTls };
   if (resolved.servername) tls.servername = resolved.servername;
   const transport = createSmtpTransport(resolved, {
     port: cfg.port || 587,

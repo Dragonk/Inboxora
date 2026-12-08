@@ -54,6 +54,8 @@ describe('projecting a Gmail label onto the local folder model', () => {
       expect(gmailLabelIsFolder({ id, name: id, type: 'system' })).toBe(false);
     }
     expect(gmailLabelIsFolder({ id: 'Label_1', name: 'Work', type: 'user' })).toBe(true);
+    // Gmail may omit the type; the contract says that is a user label.
+    expect(gmailLabelIsFolder({ id: 'Label_2', name: 'Legacy' })).toBe(true);
     // A system label this build does not know is refused rather than guessed at.
     expect(gmailLabelIsFolder({ id: 'SOMETHING_NEW', name: 'Something', type: 'system' })).toBe(false);
   });

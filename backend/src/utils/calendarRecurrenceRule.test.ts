@@ -74,6 +74,14 @@ describe('recurrenceViewFromRRule', () => {
     expect(view?.raw).toBe('FREQ=MONTHLY;BYDAY=2MO;BYSETPOS=1');
   });
 
+  it('marks a positional BYDAY as custom instead of dropping the position', () => {
+    const first = recurrenceViewFromRRule('FREQ=MONTHLY;BYDAY=1MO');
+    expect(first).toMatchObject({ custom: true, raw: 'FREQ=MONTHLY;BYDAY=1MO' });
+    expect(recurrenceViewFromRRule('FREQ=MONTHLY;BYDAY=-1FR')?.custom).toBe(true);
+    // A plain list is still an ordinary selection the editor owns.
+    expect(recurrenceViewFromRRule('FREQ=WEEKLY;BYDAY=MO,WE')?.custom).toBe(false);
+  });
+
   it('returns null for no rule', () => {
     expect(recurrenceViewFromRRule(null)).toBeNull();
     expect(recurrenceViewFromRRule('')).toBeNull();

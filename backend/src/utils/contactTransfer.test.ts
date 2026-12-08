@@ -34,6 +34,13 @@ describe('contact transfer', () => {
     expect(contactsToVCard([contact])).toContain('EMAIL;TYPE=WORK:jan@example.test');
   });
 
+  it('escapes a carriage return in vCard text instead of emitting a raw CR', () => {
+    const exported = contactsToVCard([{ ...contact, notes: 'line1\r\nline2\rline3' }]);
+    // RFC 6350 line breaks are escaped: a raw CR would break the vCard structure.
+    expect(exported).toContain('NOTE:line1\\nline2\\nline3');
+    expect(exported).not.toContain('\rline2');
+  });
+
   it('imports Google CSV rows into Inboxora contact fields', () => {
     const contacts = parseGoogleCsv('Name,Given Name,Family Name,E-mail 1 - Type,E-mail 1 - Value,Phone 1 - Type,Phone 1 - Value\nJan Kowalski,Jan,Kowalski,Work,jan@example.test,Mobile,+48123456789');
     expect(contacts).toEqual([expect.objectContaining({

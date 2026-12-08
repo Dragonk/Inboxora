@@ -266,7 +266,7 @@ export async function recordOperationProgress(client: PoolClient, input: {
 export async function completeOperation(client: PoolClient, input: CompleteOperationInput): Promise<boolean> {
   const result = await client.query(
     `UPDATE provider_operations
-        SET status = $4, result = $5::jsonb, upstream_ref = $6::jsonb, error_code = $7,
+        SET status = $4, result = $5::jsonb, upstream_ref = COALESCE($6::jsonb, upstream_ref), error_code = $7,
             claim_token = NULL, lease_expires_at = NULL, updated_at = NOW()
       WHERE id = $1 AND claim_token = $2 AND generation = $3
       RETURNING id`,

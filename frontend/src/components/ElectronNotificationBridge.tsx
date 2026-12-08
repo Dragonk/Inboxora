@@ -6,7 +6,7 @@ import { queueStarStateMutation, isLatestStarStateMutation } from '../utils/star
 import { mailMutationStatus, mailMutationFailure, mutationNotice } from '../utils/mailMutationOutcome.ts';
 import { requestMailRefresh } from '../utils/mailRefresh.ts';
 import { installCapacitorNativeBridge } from '../utils/capacitorNativeBridge.ts';
-import { createBoundedActionIdTracker, isTrustedNativeMessage } from '../utils/nativeActionSecurity.ts';
+import { createBoundedActionIdTracker, isNativeActionSessionActive, isTrustedNativeMessage } from '../utils/nativeActionSecurity.ts';
 import type { StoreMessageRow, StoreState } from '../store/index.ts';
 import { toAppError } from '../utils/errors.ts';
 
@@ -251,6 +251,17 @@ export default function ElectronNotificationBridge() {
     window.inboxoraNative?.updates?.check?.(false)?.catch?.(() => {});
   }, [nativeBridgeReady]);
 
+  // The bridge only mounts for a signed-in, unlocked session. Tell the Android
+  // shell so it releases intents that arrived on the login or lock screen, and
+  // withdraw the permission before the session goes away.
+  useEffect(() => {
+    if (!nativeBridgeReady) return undefined;
+    window.inboxoraNative?.session?.setReady?.(true)?.catch?.(() => {});
+    return () => {
+      window.inboxoraNative?.session?.setReady?.(false)?.catch?.(() => {});
+    };
+  }, [nativeBridgeReady]);
+
   useEffect(() => {
     if (!nativeBridgeReady) return undefined;
     const getPayloadMessage = (payload: NativeActionPayload) => {
@@ -334,6 +345,10 @@ export default function ElectronNotificationBridge() {
       const { action, id } = payload;
       if (id && !processedActionIdsRef.current.remember(id)) return;
 
+      // An intent may outlive a logout or lock: never act on it in a session it
+      // was not meant for. The native shell also holds intents until unlocked.
+      if (!isNativeActionSessionActive(useStore.getState())) return;
+
       const now = Date.now();
       const last = lastActionRef.current;
 
@@ -343,7 +358,6 @@ export default function ElectronNotificationBridge() {
       try {
         if (action === 'open-calendar' || action === 'open-contacts') {
           const state = useStore.getState();
-          if (!state.user || state.isLocked) return;
           state.setShowAdmin(false);
           if (action === 'open-calendar') state.setShowCalendar(true);
           else state.setShowContacts(true);

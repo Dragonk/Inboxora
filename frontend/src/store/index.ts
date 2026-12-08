@@ -189,7 +189,13 @@ export interface StoreState extends AttachmentState {
   setCustomSoundDataUrl: (dataUrl: string) => void;
   composing: boolean;
   composeData: ComposeDraft | null;
+  /** Identity of the active compose instance; a change remounts the composer. */
+  composeSessionId: number;
+  /** A later compose request waiting for the active draft to be resolved. */
+  pendingComposeData: ComposeDraft | null;
   openCompose: (data?: ComposeDraft | null) => void;
+  activatePendingCompose: () => void;
+  cancelPendingCompose: () => void;
   closeCompose: () => void;
   messageWindows: Array<{ winId?: string; messageId?: string; z?: number; id?: string; [key: string]: unknown }>;
   _winSeq: number;
@@ -499,7 +505,36 @@ let _prefFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let _pendingPrefs: Record<string, unknown> = {};
 let _calendarWorkHoursFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let _calendarWorkHoursSaveChain: Promise<unknown> = Promise.resolve();
+
+// Monotonic revision of local preference changes, tracked per preference key. A
+// hydration GET that started earlier can resolve with the pre-change value, so
+// loadPreferences drops only the keys the user changed in the meantime.
+let _preferenceLocalRevision = 0;
+const _preferenceLocalRevisions = new Map<string, number>();
+function noteLocalPreferenceChange(prefs: Record<string, unknown>): void {
+  _preferenceLocalRevision += 1;
+  for (const key of Object.keys(prefs)) _preferenceLocalRevisions.set(key, _preferenceLocalRevision);
+}
+function hasNewerLocalPreference(key: string, sinceRevision: number): boolean {
+  return (_preferenceLocalRevisions.get(key) ?? 0) > sinceRevision;
+}
+function withoutNewerLocalPreferences<T extends Record<string, unknown>>(prefs: T, sinceRevision: number): T {
+  if (!prefs || typeof prefs !== 'object') return prefs;
+  const filtered: Record<string, unknown> = { ...prefs };
+  for (const key of Object.keys(filtered)) {
+    if (hasNewerLocalPreference(key, sinceRevision)) delete filtered[key];
+  }
+  return filtered as T;
+}
+// Persist a user-initiated preference change and remember it, so an in-flight
+// hydration response cannot apply the older server value over it.
+function savePreferenceChange(prefs: Record<string, unknown>): Promise<unknown> {
+  noteLocalPreferenceChange(prefs);
+  return api.savePreferences(prefs);
+}
+
 function schedulePrefSave(prefs: Record<string, unknown>): void {
+  noteLocalPreferenceChange(prefs);
   Object.assign(_pendingPrefs, prefs);
   if (_prefFlushTimer) clearTimeout(_prefFlushTimer);
   _prefFlushTimer = setTimeout(() => {
@@ -516,6 +551,8 @@ function isValidCalendarWorkRange(start: string, end: string): boolean {
   return calendarWorkTimeMinutes(start) < calendarWorkTimeMinutes(end);
 }
 function scheduleCalendarWorkHoursSave(prefs: Record<string, unknown>, next: { start: string; end: string }): void {
+  // Both state fields change together, even when only the start is written (legacy range).
+  noteLocalPreferenceChange({ calendarWorkHoursStart: next.start, calendarWorkHoursEnd: next.end });
   if (_calendarWorkHoursFlushTimer) clearTimeout(_calendarWorkHoursFlushTimer);
   _calendarWorkHoursFlushTimer = setTimeout(() => {
     const userId = useStore.getState().user?.id;
@@ -529,7 +566,7 @@ function scheduleCalendarWorkHoursSave(prefs: Record<string, unknown>, next: { s
         return {
           calendarWorkHoursStart: state.calendarWorkHoursPersisted.start,
           calendarWorkHoursEnd: state.calendarWorkHoursPersisted.end,
-          calendarWorkHoursError: 'Working hours could not be saved. The previous range was restored.',
+          calendarWorkHoursError: 'calendar.workHoursSaveFailed',
         };
       }));
   }, 1000);
@@ -611,7 +648,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         messages: [], messagesOffset: 0, messagesTotal: 0, hasMoreMessages: true,
         selectedMessageId: null, lastViewedMessageId: null,
         unreadCounts: { total: 0, byAccount: {} },
-        composing: false, composeData: null, messageWindows: [], _winSeq: 0,
+        composing: false, composeData: null, pendingComposeData: null, messageWindows: [], _winSeq: 0,
         searchQuery: '', searchResults: [], isSearching: false, loadingMessages: false,
         notifications: [], expandedThreadId: null, threadMessages: {}, loadingThread: null,
         backfillProgress: {}, categoryCounts: {}, activeGtdTab: null, gtdSections: null,
@@ -628,6 +665,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   enabledPlugins: [],
   setPluginActivated: async (id: string, activated: boolean) =>{
     await api.plugins.setActivated(id, activated);
+    noteLocalPreferenceChange({ enabledPlugins: true });
     set((state: StoreStateRead) => {
       const next = new Set(state.enabledPlugins);
       if (activated) next.add(id); else next.delete(id);
@@ -989,8 +1027,44 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
   composing: false,
   composeData: null,
-  openCompose: (data = null) => set({ composing: true, composeData: data }),
-  closeCompose: () => set({ composing: false, composeData: null }),
+  composeSessionId: 0,
+  pendingComposeData: null,
+  // Never replace the data of a mounted composer: its local editor state is keyed to the
+  // composeData it opened with, so a replacement would freeze every action and strand the
+  // draft. A pristine composer can hand over immediately; a dirty one keeps its editor and
+  // asks the user to save or discard before the queued intent is activated.
+  openCompose: (data = null) => {
+    const state = get();
+    if (!state.composing) {
+      set({ composing: true, composeData: data, pendingComposeData: null, composeSessionId: state.composeSessionId + 1 });
+    } else if (state.composeData !== data) {
+      set({ pendingComposeData: data });
+    }
+  },
+  activatePendingCompose: () => {
+    const state = get();
+    if (!state.pendingComposeData) return;
+    set({
+      composing: true,
+      composeData: state.pendingComposeData,
+      pendingComposeData: null,
+      composeSessionId: state.composeSessionId + 1,
+    });
+  },
+  cancelPendingCompose: () => set({ pendingComposeData: null }),
+  closeCompose: () => {
+    const state = get();
+    if (state.pendingComposeData) {
+      set({
+        composing: true,
+        composeData: state.pendingComposeData,
+        pendingComposeData: null,
+        composeSessionId: state.composeSessionId + 1,
+      });
+    } else {
+      set({ composing: false, composeData: null });
+    }
+  },
 
   // Detached message windows (#219): floating, draggable/resizable in-app windows
   // that each show one message via a MessagePane instance. Desktop-only; mounted by
@@ -1145,7 +1219,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const legacyRange = !isValidCalendarWorkRange(current.calendarWorkHoursStart, current.calendarWorkHoursEnd);
     const next = { start, end: legacyRange ? DEFAULT_CALENDAR_PREFERENCES.calendarWorkHoursEnd : current.calendarWorkHoursEnd };
     if (!isValidCalendarWorkRange(next.start, next.end)) {
-      set({ calendarWorkHoursError: 'Working hours must end after they start.' });
+      set({ calendarWorkHoursError: 'calendar.workHoursInvalid' });
       return;
     }
     set({ calendarWorkHoursStart: next.start, calendarWorkHoursEnd: next.end, calendarWorkHoursError: '' });
@@ -1158,7 +1232,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const legacyRange = !isValidCalendarWorkRange(current.calendarWorkHoursStart, current.calendarWorkHoursEnd);
     const next = { start: legacyRange ? DEFAULT_CALENDAR_PREFERENCES.calendarWorkHoursStart : current.calendarWorkHoursStart, end };
     if (!isValidCalendarWorkRange(next.start, next.end)) {
-      set({ calendarWorkHoursError: 'Working hours must end after they start.' });
+      set({ calendarWorkHoursError: 'calendar.workHoursInvalid' });
       return;
     }
     set({ calendarWorkHoursStart: next.start, calendarWorkHoursEnd: next.end, calendarWorkHoursError: '' });
@@ -1207,7 +1281,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   setAttachmentWarningMiB: async value => {
     if (normalizeAttachmentWarning(value) !== value) throw new Error('Invalid attachment warning size');
     const epoch = get().authEpoch; const operation = ++attachmentWarningOperation;
-    await api.savePreferences({ attachmentWarningMiB: value });
+    await savePreferenceChange({ attachmentWarningMiB: value });
     if (get().authEpoch === epoch && attachmentWarningOperation === operation) set({ attachmentWarningMiB: value });
   },
   plaintextEmail: localStorage.getItem('mailflow_plaintext_email') === 'true',
@@ -1499,7 +1573,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const value = slug || null;
     set({ gtdPetSlug: value });
     // '' is the explicit "clear" sentinel the prefs allow-list understands.
-    api.savePreferences({ gtdPetSlug: value || '' }).catch(() => {});
+    savePreferenceChange({ gtdPetSlug: value || '' }).catch(() => {});
   },
 
   // Layout
@@ -1536,14 +1610,14 @@ export const useStore = create<StoreState>()((set, get) => ({
     set((state: StoreStateRead) => ({ senderFaviconsSaving: true, senderFaviconsEpoch: state.senderFaviconsEpoch + 1 }));
     if (!enabled) {
       set({ senderFavicons: false });
-      try { await api.savePreferences({ senderFavicons: false }); }
+      try { await savePreferenceChange({ senderFavicons: false }); }
       finally {
         if (get().user?.id === userId) set({ senderFaviconsSaving: false });
       }
       return;
     }
     try {
-      await api.savePreferences({ senderFavicons: true });
+      await savePreferenceChange({ senderFavicons: true });
       if (get().user?.id === userId) {
         set({ senderFaviconsLoaded: true, senderFavicons: true });
       }
@@ -1553,12 +1627,12 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
   setBlockRemoteImages: (val: boolean) =>{
     set({ blockRemoteImages: val });
-    return api.savePreferences({ blockRemoteImages: val });
+    return savePreferenceChange({ blockRemoteImages: val });
   },
   setImageWhitelist: (whitelist: { addresses: string[]; domains: string[] }) =>{
     const prev = get().imageWhitelist;
     set({ imageWhitelist: whitelist });
-    return api.savePreferences({ imageWhitelist: whitelist }).catch(err => {
+    return savePreferenceChange({ imageWhitelist: whitelist }).catch(err => {
       set({ imageWhitelist: prev });
       throw err;
     });
@@ -1584,7 +1658,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   shortcuts: {},
   setShortcuts: (overrides: Record<string, string | null | undefined>) =>{
     set({ shortcuts: overrides });
-    return api.savePreferences({ shortcuts: overrides }).catch(() => {});
+    return savePreferenceChange({ shortcuts: overrides }).catch(() => {});
   },
 
   // User-defined AI actions (#202), synced across devices. Each: { id, label, prompt }.
@@ -1592,14 +1666,14 @@ export const useStore = create<StoreState>()((set, get) => ({
   aiActions: null,
   setAiActions: (actions: Array<{ id: string; label: string; prompt?: string; [key: string]: unknown }>) =>{
     set({ aiActions: actions });
-    return api.savePreferences({ aiActions: actions }).catch(() => {});
+    return savePreferenceChange({ aiActions: actions }).catch(() => {});
   },
 
   // Hidden folders — { [accountId]: [path, ...] }
   hiddenFolders: {},
   setHiddenFolders: (hf: Record<string, string[]>) =>{
     set({ hiddenFolders: hf });
-    return api.savePreferences({ hiddenFolders: hf }).catch(() => {});
+    return savePreferenceChange({ hiddenFolders: hf }).catch(() => {});
   },
 
   // Custom per-account folder display order — { [accountId]: [path, ...] }
@@ -1697,7 +1771,7 @@ export const useStore = create<StoreState>()((set, get) => ({
     const operation = ++_undoSendPreferenceOperation;
     set({ undoSendSecondsSaving: true });
     try {
-      await api.savePreferences({ undoSendSeconds: seconds });
+      await savePreferenceChange({ undoSendSeconds: seconds });
       if (get().authEpoch === epoch && operation === _undoSendPreferenceOperation) {
         set({ undoSendSeconds: seconds, undoSendPreferencesStatus: 'ready' });
       }
@@ -1721,9 +1795,12 @@ export const useStore = create<StoreState>()((set, get) => ({
     const agendaOperation = _calendarAgendaOperation;
     const senderOperation = _calendarSenderOperation;
     const faviconEpoch = get().senderFaviconsEpoch;
+    const preferenceRevision = _preferenceLocalRevision;
     try {
-      const prefs = await api.getPreferences();
+      const response = await api.getPreferences();
       if (get().authEpoch !== epoch || loadOperation !== _preferencesLoadOperation) return;
+      // A key changed locally after this GET started is newer than the response.
+      const prefs = withoutNewerLocalPreferences(response, preferenceRevision);
       if (undoOperation === _undoSendPreferenceOperation && !get().undoSendSecondsSaving) {
         const seconds = prefs.undoSendSeconds ?? 0;
         const valid = typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 0 && seconds <= 60;
@@ -1732,7 +1809,9 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (warningOperation === attachmentWarningOperation) set({ attachmentWarningMiB: normalizeAttachmentWarning(prefs.attachmentWarningMiB) });
       // Per-user plugin activation. Absent = nothing activated (new users start with GTD off);
       // existing GTD users were grandfathered into ['gtd'] by migration 0042.
-      set({ enabledPlugins: Array.isArray(prefs.enabledPlugins) ? prefs.enabledPlugins : [] });
+      if (!hasNewerLocalPreference('enabledPlugins', preferenceRevision)) {
+        set({ enabledPlugins: Array.isArray(prefs.enabledPlugins) ? prefs.enabledPlugins : [] });
+      }
       // Theme: the server is authoritative. New-style preferences carry the separate
       // light/dark defaults plus the mode; a legacy single `theme` becomes an explicit
       // mode for its own tone, so an upgrade never silently changes someone's look.
@@ -1832,14 +1911,16 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (prefs.shortcuts) set({ shortcuts: prefs.shortcuts });
       if (Array.isArray(prefs.aiActions)) {
         set({ aiActions: prefs.aiActions });
-      } else {
+      } else if (!hasNewerLocalPreference('aiActions', preferenceRevision)) {
         // First run — seed editable example actions and persist them once so the
         // seed doesn't reappear after the user deletes them.
         set({ aiActions: DEFAULT_AI_ACTIONS });
         api.savePreferences({ aiActions: DEFAULT_AI_ACTIONS }).catch(() => {});
       }
       if (prefs.hiddenFolders) set({ hiddenFolders: prefs.hiddenFolders });
-      set({ folderOrder: cacheFolderOrderFromPreferences(prefs) });
+      if (!hasNewerLocalPreference('folderOrder', preferenceRevision)) {
+        set({ folderOrder: cacheFolderOrderFromPreferences(prefs) });
+      }
       if (prefs.expandedAccounts && typeof prefs.expandedAccounts === 'object' && !Array.isArray(prefs.expandedAccounts)) {
         localStorage.setItem('mailflow_expanded_accounts', JSON.stringify(prefs.expandedAccounts));
         set({ expandedAccounts: prefs.expandedAccounts });
@@ -1902,7 +1983,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (typeof prefs.threadedView === 'boolean') {
         localStorage.setItem('mailflow_threaded_view', String(prefs.threadedView));
         set({ threadedView: prefs.threadedView });
-      } else if (typeof prefs.conversation_list_view_enabled === 'boolean') {
+      } else if (!hasNewerLocalPreference('threadedView', preferenceRevision) && typeof prefs.conversation_list_view_enabled === 'boolean') {
         // Compatibility with the short-lived CE-only preference. Native threadedView
         // remains the canonical source of truth whenever it exists.
         localStorage.setItem('mailflow_threaded_view', String(prefs.conversation_list_view_enabled));

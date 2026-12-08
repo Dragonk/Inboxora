@@ -55,7 +55,7 @@ describe('calendar working-hour preferences', () => {
     }, {
       start: '09:00',
       end: '17:00',
-      error: 'Working hours must end after they start.',
+      error: 'calendar.workHoursInvalid',
     });
     await waitForSave();
     assert.deepEqual(saves, []);
@@ -90,7 +90,7 @@ describe('calendar working-hour preferences', () => {
     }, {
       start: '09:00',
       end: '17:00',
-      error: 'Working hours could not be saved. The previous range was restored.',
+      error: 'calendar.workHoursSaveFailed',
     });
   });
 
