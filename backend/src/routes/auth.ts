@@ -26,7 +26,7 @@ import { query, pool } from '../services/db.js';
 import { imapManager } from '../index.js';
 import { decrypt, encrypt } from '../services/encryption.js';
 import { pushConfigured } from '../services/pushNotifications.js';
-import { validateHost, resolveForConnection } from '../services/hostValidation.js';
+import { resolveForConnection } from '../services/hostValidation.js';
 import { createSmtpTransport } from '../services/smtpTransport.js';
 import { getConnectionPolicy } from '../services/connectionPolicy.js';
 import { authLimiterConfig } from '../services/authLimiter.js';
@@ -1291,8 +1291,13 @@ router.post('/push/subscribe', async (req, res) => {
   if (endpointUrl.protocol !== 'https:') {
     return res.status(400).json({ error: 'Push endpoint must use HTTPS.' });
   }
-  const hostErr = await validateHost(endpointUrl.hostname);
-  if (hostErr) return res.status(400).json({ error: 'Push endpoint host is not allowed.' });
+  // Resolve now (fail closed on DNS errors) so an unresolvable or private endpoint
+  // cannot be stored; it is revalidated again right before every delivery.
+  try {
+    await resolveForConnection(endpointUrl.hostname);
+  } catch {
+    return res.status(400).json({ error: 'Push endpoint host is not allowed.' });
+  }
   try {
     await query(
       `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
