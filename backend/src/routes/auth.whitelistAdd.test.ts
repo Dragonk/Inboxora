@@ -32,6 +32,7 @@ vi.mock('../services/rateLimiter.js', () => ({ consume: vi.fn(), reset: vi.fn() 
 import express from 'express';
 import authRoutes from './auth.js';
 import { query as __mock_query } from '../services/db.js';
+import { shouldBlockRemoteImages } from '../services/emailSanitizer.js';
 
 const query = vi.mocked(__mock_query);
 
@@ -108,6 +109,23 @@ describe('POST /api/auth/preferences/whitelist-add', () => {
     expect(sql).toContain('jsonb_set');
     expect(sql).toContain('WHERE id = $1');
     expect(params).toEqual(['user-1', 'domains', 'example.com']);
+  });
+
+  it('stores a leading-dot domain in the same bare form it validated', async () => {
+    const response = await whitelistAdd({ type: 'domain', value: '  .Example.COM ' }, 'user-1');
+
+    expect(response.status).toBe(200);
+    const [, params] = query.mock.calls[0];
+    expect(params).toEqual(['user-1', 'domains', 'example.com']);
+  });
+
+  it('matches both stored domain spellings against the sender domain', () => {
+    const preferences = (domain: string) => ({ blockRemoteImages: true, imageWhitelist: { domains: [domain] } });
+
+    for (const stored of ['example.com', '.example.com']) {
+      expect(shouldBlockRemoteImages(preferences(stored), { from_email: 'newsletter@mail.example.com' })).toBe(false);
+      expect(shouldBlockRemoteImages(preferences(stored), { from_email: 'newsletter@notexample.com' })).toBe(true);
+    }
   });
 
   it('normalizes an address into the addresses list', async () => {
