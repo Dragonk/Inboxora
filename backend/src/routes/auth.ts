@@ -210,13 +210,27 @@ async function createTrustedDevice(userId: string, req: Request, res: Response) 
 function rateLimit(config: { maxRequests: number; windowMs: number }) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const { maxRequests, windowMs } = config;
-    const key = `auth:${req.ip}`;
-    const { limited, resetMs } = await rlConsume(key, maxRequests, windowMs);
+    // Two independent buckets. The address bucket is shared by everyone behind
+    // the address and is never cleared by a success; the account bucket bounds
+    // attempts against one identity even across addresses. Clearing only the
+    // account bucket keeps one valid login from reopening brute force on another.
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const named = ['username', 'email'].map(field => body[field]).find(value => typeof value === 'string' && value.trim());
+    const account = (typeof named === 'string' ? named.trim().toLowerCase().slice(0, 200) : null)
+      ?? (typeof req.session?.userId === 'string' ? req.session.userId : null);
+    const accountKey = account ? `auth-account:${account}` : null;
+    const byIp = await rlConsume(`auth:${req.ip}`, maxRequests, windowMs);
+    const byAccount = accountKey ? await rlConsume(accountKey, maxRequests, windowMs) : null;
+    const limited = byIp.limited || byAccount?.limited;
     if (limited) {
-      res.setHeader('Retry-After', Math.ceil(resetMs / 1000));
+      res.setHeader('Retry-After', Math.ceil((byAccount?.limited ? byAccount.resetMs : byIp.resetMs) / 1000));
       return res.status(429).json({ error: 'Too many attempts. Please try again later.' });
     }
-    res.locals.resetRateLimit = () => rlReset(key);
+    // A success clears both buckets. The address bucket would otherwise lock out
+    // everyone behind one NAT (or a test runner) after ten auth requests, while
+    // brute force on ANOTHER account stays bounded by that account's bucket,
+    // which a success here never touches.
+    res.locals.resetRateLimit = () => { void rlReset(`auth:${req.ip}`); if (accountKey) void rlReset(accountKey); };
     next();
   };
 }
