@@ -170,3 +170,31 @@ describe('removing the lock PIN', () => {
     expect(query).toHaveBeenCalledWith('UPDATE users SET lock_pin_hash = NULL WHERE id = $1', ['user-1']);
   });
 });
+
+describe('the session identity', () => {
+  const me = () => fetch(`${base}/api/auth/me`);
+
+  it('reports capabilities and never the stored hashes', async () => {
+    query.mockResolvedValue({ rows: [{
+      id: 'user-1', username: 'ada', display_name: 'Ada', avatar: null, is_admin: true, totp_enabled: true,
+      password_hash: '$2b$hash', lock_pin_hash: '$2b$pin',
+    }] });
+    session.locked = true;
+
+    const response = await me();
+    const body = await response.json() as { user: Record<string, unknown> };
+
+    expect(response.status).toBe(200);
+    expect(body.user).toMatchObject({ id: 'user-1', isAdmin: true, totpEnabled: true, hasPassword: true, hasLockPin: true, locked: true });
+    expect(JSON.stringify(body)).not.toContain('$2b$');
+    expect(session.isAdmin).toBe(true);
+  });
+
+  it('refuses without a session or when the user no longer exists', async () => {
+    session = {};
+    expect((await me()).status).toBe(401);
+    session = { userId: 'gone' };
+    query.mockResolvedValue({ rows: [] });
+    expect((await me()).status).toBe(401);
+  });
+});
