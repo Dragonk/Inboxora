@@ -60,14 +60,14 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # `github.ref_name` is "1/merge" on a pull_request — not a branch — so it can
           # never be fetched. `github.ref` is always a real ref ("refs/pull/N/merge",
           # "refs/heads/dev"); a dispatch may override the branch explicitly.
           ref: ${{ inputs.branch || github.ref }}
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -125,7 +125,7 @@ jobs:
 
       - name: Upload the generated screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docs-screenshots-${{ github.run_id }}
           if-no-files-found: error
