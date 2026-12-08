@@ -1986,7 +1986,7 @@ function CalendarAppearanceSettingsTab() {
             <input data-testid="calendar-work-hours-end" type="time" value={calendarWorkHoursEnd} onChange={event => setCalendarWorkHoursEnd(event.target.value)} aria-describedby={calendarWorkHoursError ? 'calendar-work-hours-error' : undefined} style={inputStyle} />
             <span className="settings-choice-description">{t('calendar.workHoursEndDescription')}</span>
           </label>
-          {calendarWorkHoursError && <div id="calendar-work-hours-error" role="alert" style={{ gridColumn: '1 / -1', fontSize: 12, color: 'var(--red)' }}>{calendarWorkHoursError}</div>}
+          {calendarWorkHoursError && <div id="calendar-work-hours-error" role="alert" style={{ gridColumn: '1 / -1', fontSize: 12, color: 'var(--red)' }}>{t(calendarWorkHoursError)}</div>}
           <SettingsChoices label={t('calendar.dayAgenda')} description={t('calendar.showAgendaDescription')}
             testId="calendar-agenda-setting" value={calendarShowAgenda ? 'show' : 'hide'}
             onChange={value => setCalendarShowAgenda(value === 'show')}

@@ -2274,6 +2274,8 @@
     "workDaysDescription": "Jours affichés comme jours travaillés dans les vues semaine et semaine de travail.",
     "workHoursStartDescription": "Première heure de la mise en évidence de la journée de travail.",
     "workHoursEndDescription": "Dernière heure de la mise en évidence de la journée de travail.",
+    "workHoursInvalid": "Les heures de travail doivent se terminer après leur début.",
+    "workHoursSaveFailed": "Les heures de travail n'ont pas pu être enregistrées. La plage précédente a été restaurée.",
     "defaultInviteAccount": "Expéditeur par défaut des invitations",
     "defaultInviteAccountNone": "Aucun par défaut — choisir par événement",
     "defaultInviteAccountDescription": "Le compte ou l’alias présélectionné pour inviter des participants à un événement.",

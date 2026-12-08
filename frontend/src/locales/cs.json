@@ -2258,6 +2258,8 @@
     "workDaysDescription": "Dny zobrazené jako pracovní v zobrazení týdne a pracovního týdne.",
     "workHoursStartDescription": "První hodina zvýraznění pracovního dne.",
     "workHoursEndDescription": "Poslední hodina zvýraznění pracovního dne.",
+    "workHoursInvalid": "Pracovní doba musí končit po svém začátku.",
+    "workHoursSaveFailed": "Pracovní dobu se nepodařilo uložit. Předchozí rozsah byl obnoven.",
     "defaultInviteAccount": "Výchozí odesílatel pozvánek",
     "defaultInviteAccountNone": "Žádný výchozí — volit u každé události",
     "defaultInviteAccountDescription": "Účet nebo alias předvolený při zvaní účastníků události.",

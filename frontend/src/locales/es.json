@@ -2274,6 +2274,8 @@
     "workDaysDescription": "Días que se muestran como laborables en las vistas de semana y semana laboral.",
     "workHoursStartDescription": "Primera hora del resaltado de la jornada laboral.",
     "workHoursEndDescription": "Última hora del resaltado de la jornada laboral.",
+    "workHoursInvalid": "El horario laboral debe terminar después de empezar.",
+    "workHoursSaveFailed": "No se pudo guardar el horario laboral. Se restauró el rango anterior.",
     "defaultInviteAccount": "Remitente predeterminado de las invitaciones",
     "defaultInviteAccountNone": "Sin predeterminado — elegir por evento",
     "defaultInviteAccountDescription": "La cuenta o el alias preseleccionado al invitar a participantes a un evento.",

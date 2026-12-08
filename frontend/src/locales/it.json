@@ -2274,6 +2274,8 @@
     "workDaysDescription": "Giorni mostrati come lavorativi nelle viste settimana e settimana lavorativa.",
     "workHoursStartDescription": "Prima ora dell'evidenziazione della giornata lavorativa.",
     "workHoursEndDescription": "Ultima ora dell'evidenziazione della giornata lavorativa.",
+    "workHoursInvalid": "L'orario di lavoro deve terminare dopo l'inizio.",
+    "workHoursSaveFailed": "Impossibile salvare l'orario di lavoro. È stato ripristinato l'intervallo precedente.",
     "defaultInviteAccount": "Mittente predefinito degli inviti",
     "defaultInviteAccountNone": "Nessun predefinito — scegli per evento",
     "defaultInviteAccountDescription": "L’account o l’alias preselezionato quando inviti partecipanti a un evento.",

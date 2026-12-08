@@ -2274,6 +2274,8 @@
     "workDaysDescription": "Tage, die in Wochen- und Arbeitswochenansicht als Arbeitstage gelten.",
     "workHoursStartDescription": "Erste Stunde der Hervorhebung des Arbeitstags.",
     "workHoursEndDescription": "Letzte Stunde der Hervorhebung des Arbeitstags.",
+    "workHoursInvalid": "Die Arbeitszeit muss nach ihrem Beginn enden.",
+    "workHoursSaveFailed": "Die Arbeitszeit konnte nicht gespeichert werden. Der vorherige Bereich wurde wiederhergestellt.",
     "defaultInviteAccount": "Standardabsender für Kalendereinladungen",
     "defaultInviteAccountNone": "Kein Standard — pro Termin wählen",
     "defaultInviteAccountDescription": "Das beim Einladen von Teilnehmern vorausgewählte Konto oder Alias.",
