@@ -57,6 +57,16 @@ describe('migration integrity', () => {
     expect(sql).not.toContain('UPDATE email_accounts');
   });
 
+  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
+    // An interrupted CONCURRENTLY build leaves an INVALID index, which
+    // IF NOT EXISTS keeps and which breaks ON CONFLICT with 42P10.
+    expect(sql).toMatch(/DROP INDEX IF EXISTS idx_conversation_ingest_failures_unresolved_lookup/);
+    expect(sql).toMatch(/CREATE UNIQUE INDEX idx_conversation_ingest_failures_unresolved_lookup/);
+    expect(sql).not.toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS/);
+    expect(sql).toMatch(/resolved_at IS NULL AND message_row_id IS NOT NULL/);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');

@@ -16,7 +16,7 @@ interface MigrationRow {
 interface MigrationClient {
   queries: QueryCall[];
   query: (sql: string, params?: unknown[]) => Promise<{ rows: MigrationRow[] }>;
-  release: () => void;
+  release: (discard?: boolean) => void;
 }
 
 const { connect, backfillRichContactFields } = vi.hoisted(() => ({
@@ -104,5 +104,34 @@ describe('migration upgrade safety', () => {
     await expect(runMigrations()).rejects.toThrow('Migration checksum mismatch: 0072_calendar_source_url_secrets');
 
     expect(client.release).toHaveBeenCalledOnce();
+  });
+
+  it('lifts the statement timeout before the lock wait and restores it before release', async () => {
+    const client = makeClient();
+
+    await expect(runMigrations()).resolves.toBeUndefined();
+
+    const timeoutIndex = client.queries.findIndex(({ sql }) => sql === 'SET statement_timeout = 0');
+    const lockIndex = client.queries.findIndex(({ sql }) => sql.includes('pg_advisory_lock'));
+    const resetIndex = client.queries.findIndex(({ sql }) => sql === 'RESET statement_timeout');
+    expect(timeoutIndex).toBeGreaterThan(-1);
+    // A rolling deploy can wait on the lock longer than the pool's 30s default.
+    expect(timeoutIndex).toBeLessThan(lockIndex);
+    expect(resetIndex).toBeGreaterThan(lockIndex);
+    expect(client.release).toHaveBeenCalledOnce();
+  });
+
+  it('discards the client when the statement timeout cannot be restored', async () => {
+    const client = makeClient();
+    const original = client.query;
+    client.query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql === 'RESET statement_timeout') throw new Error('connection lost');
+      return original(sql, params);
+    });
+
+    await expect(runMigrations()).resolves.toBeUndefined();
+
+    // Never return a client with statement_timeout = 0 to the shared pool.
+    expect(client.release).toHaveBeenCalledWith(true);
   });
 });
