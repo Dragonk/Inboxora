@@ -51,6 +51,37 @@ notification tries again; the skipped notification itself is not retried.
 `pushNotifications.test.ts` covers the pre-delivery endpoint check. The full backend suite and
 `tsc --noEmit` pass.
 
+## Desktop update verification
+
+A downloaded desktop update is now rejected when it cannot be verified, instead of being
+accepted silently.
+
+- **Linux (AppImage, deb, rpm):** the only check Inboxora can perform is the SHA-256 digest
+  published with the release asset. A release without a published digest is now refused with a
+  clear error; previously the digest check was skipped and the file was opened. An unsupported
+  digest format is an error on every platform, never a reason to skip the check.
+- **Windows and macOS:** the Authenticode publisher match (Windows) and the Apple TeamIdentifier
+  match (macOS) remain mandatory, so a missing digest does not by itself block the update there.
+  When a digest is published it is now always verified, in addition to the signature.
+- The update is verified again immediately before it is launched, so a file replaced between the
+  download and the install is still caught.
+
+### Known safe limitations
+
+- The digest comes from the same GitHub release metadata as the download URL. It protects against
+  a corrupted, truncated or swapped artifact, but not against a compromised release account; the
+  Windows/macOS code signatures are the check that covers that. Linux packages have no signature
+  that Inboxora can verify, so a compromised release account is not detectable there.
+- On Android the APK digest pre-check remains optional: the system package installer enforces that
+  an update is signed by the same key as the installed app.
+
+### Validation
+
+`frontend/packages/electron/update-security.test.cjs` covers a missing digest on Linux, a matching
+and a mismatching digest, an unsupported digest, a mandatory signature on Windows/macOS with or
+without a digest, and a digest mismatch rejecting before the signature check. `node --test
+frontend/packages/electron/*.test.cjs` passes (48 tests).
+
 ## Security
 
 - `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed
