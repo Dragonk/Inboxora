@@ -5,29 +5,27 @@
 <p align="center">Self-hosted unified inbox for email, contacts and calendars.</p>
 
 <p align="center">
-  <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=dev" alt="CI"></a>
+  <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.6-informational" alt="Version 4.4.6">
+  <img src="https://img.shields.io/badge/version-4.4.7-informational" alt="Version 4.4.7">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.6.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.6)
+**Current release: 4.4.7.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.7)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.6
+## What's new in 4.4.7
 
-- **Security-only container and dependency patch release (no functional changes).**
-  Rebuilds the Docker images with `apk upgrade --no-cache` (`CVE-2026-111497` in
-  `brotli-libs` and `CVE-2026-125350` in `libxslt` on `nginx:alpine`, plus `node:22-alpine`
-  runtime updates) and upgrades `certifi` to `2026.11.20` in the backend preview Python
-  environment (`GHSA-6q48-6c7w-9gw2`).
-
-See the release notes for [4.4.6](docs/wiki/Release-notes-4.4.6.md) and
-[4.4.5](docs/wiki/Release-notes-4.4.5.md) for the full changes and upgrade notes.
+- **Security and reliability patch release** closing the 2026-12-06 code audit: SSRF IPv6
+  bypass, recovery-email takeover, Electron IPC trust, Gmail snooze wakeup, composer freeze,
+  DAV write-back origin, send idempotency, calendar recurrence/time zones, session hardening,
+  migration-runner robustness, dependency advisories and the test/CI gaps behind them.
+See the release notes for [4.4.7](docs/wiki/Release-notes-4.4.7.md) for the full
+changes and upgrade notes.
 
 ## Highlights
 
@@ -97,8 +95,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.6/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.6/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.7/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.7/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d

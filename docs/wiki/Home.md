@@ -3,42 +3,19 @@
 **Inboxora** is a self-hosted unified inbox for email, contacts and calendars, with
 IMAP/SMTP, native Google/Microsoft APIs, CalDAV and CardDAV.
 
-Latest release: **[Inboxora 4.4.6](Release-notes-4.4.6.md)**.
-[Downloads](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.6) ·
-[Upgrading](Upgrading.md#upgrading-to-446) · [Archive](Archive.md)
+Latest release: **[Inboxora 4.4.7](Release-notes-4.4.7.md)**.
+[Downloads](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.7) ·
+[Upgrading](Upgrading.md#upgrading-to-447) · [Archive](Archive.md)
 
-4.4.6 is a security-only patch release with no functional changes to the Inboxora
-application itself: it updates `nginx:alpine` and `node:22-alpine` system packages via
-`apk upgrade --no-cache` (`CVE-2026-111497` in `brotli-libs`, `CVE-2026-125350` in
-`libxslt`) and upgrades `certifi` to `2026.11.20` in the backend preview environment
-(`GHSA-6q48-6c7w-9gw2`). It follows [4.4.5](Release-notes-4.4.5.md), which completed the
-draft and message lifecycle repairs.
-
-![Inboxora mail list](https://raw.githubusercontent.com/Dragonk/Inboxora/main/media/screenshots/mail-inbox-desktop.png)
-
-## Start here
-
-| Task | Guide |
-| --- | --- |
-| Install the server, Docker images or native apps | [Installation](Installation.md) |
-| Create an account and learn the workspace | [Getting started](Getting-started.md) |
-| Read, compose, schedule and organize mail | [Email and threading](Email-and-threading.md) |
-| Manage accounts, defaults, appearance and retention | [Configuration](Configuration.md) |
-| Configure Google/Microsoft applications and consent | [Provider setup](Provider-setup.md) |
-| Connect external AI applications with MCP | [External AI applications (MCP)](MCP.md) |
-| Use events, invitations, recurrence and calendars | [Calendar](Calendar.md) |
-| Manage books or connect other DAV clients | [Contacts and DAV](Contacts-and-DAV.md) |
-| Connect CalDAV or ICS subscriptions | [External calendars](External-calendars.md) |
-| Configure Web Push and native notifications | [Notifications](Notifications.md) |
-| Navigate on a phone or tablet | [Mobile navigation](Mobile-navigation.md) |
-| Upgrade while preserving data and credentials | [Upgrading](Upgrading.md) |
-| Move a MailFlow 3.3.0 deployment | [Migrating from MailFlow](Migrating-from-MailFlow.md) |
-| Diagnose an error or inspect maintenance progress | [Troubleshooting](Troubleshooting.md) |
-| Secure or contribute to the application | [Security](Security.md) / [Development](Development.md) |
+4.4.7 is the security and reliability patch release that closes the 2026-12-06 code audit:
+five High findings (SSRF IPv6 bypass, Gmail snooze wakeup, composer freeze, Electron IPC trust,
+recovery-email takeover) and dozens of Medium/Low ones across mail, calendar/DAV, the database
+layer, sessions, the frontend and the native shells. See the
+[release notes](Release-notes-4.4.7.md) for impact, known safe limitations and upgrade steps.
 
 ## Release documentation
 
-[Release notes 4.4.6](Release-notes-4.4.6.md) contains the current maintenance changes,
+[Release notes 4.4.7](Release-notes-4.4.7.md) contains the current maintenance changes,
 limitations and upgrade instructions. **[Archive](Archive.md)** contains every older release-note
 page, including 4.4.4, 4.4.3 and 4.4.2. The Archive sidebar group is collapsed; existing page URLs and release
 bookmarks remain valid. [Development changes](Release-notes-Unreleased.md) is reserved for
