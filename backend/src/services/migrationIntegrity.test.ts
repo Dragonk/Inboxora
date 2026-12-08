@@ -481,4 +481,22 @@ describe('migration integrity', () => {
     expect(sql).toContain("UPDATE integration_collections\n   SET dav_mode = 'read_write'");
     expect(sql).toContain("WHERE dav_mode = 'off'");
   });
+
+  it('archives duplicate recovery emails before enforcing determinism in 0174', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0173_calendar_notify_mode.sql') + 1]).toBe('0174_recovery_email_verification.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0174_recovery_email_verification.sql'), 'utf8');
+    // Existing duplicates are preserved for operators, not silently deleted.
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS recovery_email_conflicts');
+    expect(sql).toContain('INSERT INTO recovery_email_conflicts');
+    expect(sql).toContain('ROW_NUMBER() OVER (PARTITION BY recovery_email');
+    expect(sql).toContain('SET recovery_email = NULL');
+    // The reset lookup relies on at most one owner per address.
+    expect(sql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS users_recovery_email_unique_idx');
+    expect(sql).toContain('WHERE recovery_email IS NOT NULL');
+    // Pending changes store only a token hash and require opening the mailed link.
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS recovery_email_change_tokens');
+    expect(sql).toContain('token_hash VARCHAR(64) NOT NULL UNIQUE');
+    expect(sql).not.toMatch(/DELETE\s+FROM\s+users/i);
+  });
 });
