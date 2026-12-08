@@ -118,3 +118,46 @@ describe('the 2FA challenge', () => {
     expect((await challenge({ code: authenticator.generate(secret) })).status).toBe(401);
   });
 });
+
+describe('forced 2FA enrollment', () => {
+  const enable = (body: Record<string, unknown>) => fetch(`${base}/api/auth/2fa/enrollment/enable`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  beforeEach(() => {
+    session.pendingMFAEnrollment = true;
+    session.pendingTOTPSecret = 'JBSWY3DPEHPK3PXP';
+    session.pendingTOTPSetupExpiry = Date.now() + 60_000;
+  });
+
+  it('requires a code and a pending enrollment', async () => {
+    expect((await enable({})).status).toBe(400);
+    delete session.pendingMFAEnrollment;
+    expect((await enable({ code: '123456' })).status).toBe(400);
+  });
+
+  it('refuses an expired authentication or setup window', async () => {
+    session.pendingTOTPExpiry = Date.now() - 1;
+    expect((await enable({ code: '123456' })).status).toBe(400);
+    session.pendingTOTPExpiry = Date.now() + 60_000;
+    session.pendingTOTPSetupExpiry = Date.now() - 1;
+    expect((await enable({ code: '123456' })).status).toBe(400);
+  });
+
+  it('refuses an invalid code without writing the secret', async () => {
+    expect((await enable({ code: '000000' })).status).toBe(400);
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining('UPDATE users SET totp_secret'), expect.anything());
+  });
+
+  it('stores the secret and signs the user in', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 'user-1', username: 'ada', is_admin: false }] });
+
+    const response = await enable({ code: authenticator.generate('JBSWY3DPEHPK3PXP') });
+
+    expect(response.status).toBe(200);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE users SET totp_secret'), ['JBSWY3DPEHPK3PXP', 'user-1']);
+    expect(session.userId).toBe('user-1');
+  });
+});
