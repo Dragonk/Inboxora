@@ -20,6 +20,20 @@ The backend production dependencies are patched for the advisories that made the
 vulnerabilities after the patch. The only code changes are the call sites the dependency upgrades
 required; there is no application version bump.
 
+## OIDC provider TLS scoping
+
+`allow_insecure` on an SSO provider no longer turns off TLS certificate verification for
+every OIDC request. Certificate and hostname checks are skipped only for the provider's
+discovery document and signing keys, and only on the origins of those configured
+endpoints. The authorization-code exchange always verifies the certificate, so the client
+secret and the PKCE verifier are never sent to a peer that was not authenticated.
+
+A provider with a self-signed certificate therefore keeps working when its CA is trusted,
+through `OIDC_CA_CERT` (the PEM itself or a path to a PEM file) or the Node-wide
+`NODE_EXTRA_CA_CERTS`. Without a trusted CA, login stops at the token exchange with
+"Token exchange failed" instead of silently accepting any certificate. A plain-HTTP token
+endpoint is refused as well.
+
 ## Security
 
 - `dompurify` 3.4.17 -> 3.5.1: template-expression bypasses when sanitized output is reparsed
@@ -66,6 +80,13 @@ required; there is no application version bump.
   works with minimatch 11.
 - No database migration, configuration change or application version change is part of this
   patch.
+- OIDC discovery and signing keys are still read without certificate verification when
+  `allow_insecure` is on and no CA is trusted. A man-in-the-middle can block or confuse the
+  login, but cannot obtain the client secret: the token endpoint is contacted with a verified
+  certificate.
+- When the OIDC discovery document was not verified, the token endpoint must stay on the
+  issuer's own origin (the configured, pinned host). A provider that serves tokens from a
+  different origin needs its CA trusted so the document itself is verified.
 
 ## Validation
 
@@ -78,3 +99,8 @@ required; there is no application version bump.
   passed; the attachment ZIP test (`mail.graphBody.test.ts`) passes with archiver 8.
 - In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
   installed the production tree and `import('archiver')` resolved.
+- OIDC TLS scoping: backend typecheck and ESLint are clean; the OIDC route suites pass (33
+  tests, including origin scoping, foreign-origin refusal, token-endpoint verification and
+  `OIDC_CA_CERT` trust). The full backend suite reports 4374 passed / 819 skipped and only the
+  known local `mail.graphBody` failure caused by the old `archiver` install in this checkout
+  (it passes in CI). The frontend i18n suite passes (2699 tests).

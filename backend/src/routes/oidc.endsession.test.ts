@@ -134,7 +134,7 @@ describe('the insecure fetch bounds the provider response', () => {
 
   it('returns a normal discovery document unchanged', async () => {
     const url = await serve(1_000);
-    const response = await makeInsecureFetch()(url);
+    const response = await makeInsecureFetch([new URL(url).origin])(url);
     expect(response.status).toBe(200);
     expect((await response.json() as { padding: string }).padding).toHaveLength(1_000);
   });
@@ -143,6 +143,6 @@ describe('the insecure fetch bounds the provider response', () => {
     // The cap is what stops a compromised or misconfigured provider from making the process hold an
     // arbitrary reply. Without this case the branch was true only by construction.
     const url = await serve(2_000_000);
-    await expect(makeInsecureFetch()(url)).rejects.toThrow(/too large/i);
+    await expect(makeInsecureFetch([new URL(url).origin])(url)).rejects.toThrow(/too large/i);
   });
 });

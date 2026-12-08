@@ -913,7 +913,7 @@
       "errorRequired": "Le nom, l'identifiant, l'URL de l'émetteur et l'ID client sont requis.",
       "errorSecretRequired": "Le secret client est requis.",
       "allowInsecure": "Autoriser les connexions locales / auto-signées",
-      "allowInsecureDesc": "Contourne la validation de l'hôte et les vérifications du certificat TLS. À utiliser uniquement pour les fournisseurs en réseau local (ex. pocketid.internal). Déconseillé pour les déploiements accessibles depuis Internet.",
+      "allowInsecureDesc": "Contourne la validation de l'hôte et les vérifications TLS uniquement pour les points de découverte et de clés de signature du fournisseur. L'échange de jetons vérifie toujours TLS : un fournisseur auto-signé doit donc avoir son CA dans OIDC_CA_CERT ou NODE_EXTRA_CA_CERTS. À utiliser uniquement pour les fournisseurs en réseau local (ex. pocketid.internal). Déconseillé pour les déploiements accessibles depuis Internet.",
       "rpLogout": "Déconnexion SSO (RP-initiated)",
       "rpLogoutDesc": "À la déconnexion, met aussi fin à la session chez ce fournisseur en redirigeant vers son end-session endpoint, et pas seulement le cookie Inboxora. Nécessite que le fournisseur expose un end_session_endpoint et que l’URL de connexion Inboxora (…/login) soit enregistrée comme post-logout redirect URI.",
       "adminGroupClaim": "Claim de groupe administrateur",

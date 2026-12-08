@@ -894,7 +894,7 @@
       "requireEmailVerified": "Require verified email",
       "requireEmailVerifiedDesc": "Disable for self-hosted providers (PocketID, Kanidm, etc.) that do not issue email_verified: true in their tokens.",
       "allowInsecure": "Allow local / self-signed connections",
-      "allowInsecureDesc": "Bypasses host validation and TLS certificate checks. Use only for LAN-only providers (e.g. pocketid.internal). Not recommended for internet-facing deployments.",
+      "allowInsecureDesc": "Skips host validation and TLS certificate checks for the provider's discovery and signing-key endpoints only. The token exchange always verifies TLS, so a self-signed provider also needs its CA in OIDC_CA_CERT or NODE_EXTRA_CA_CERTS. Use only for LAN-only providers (e.g. pocketid.internal). Not recommended for internet-facing deployments.",
       "rpLogout": "SSO logout (RP-initiated)",
       "rpLogoutDesc": "On sign-out, also end the session at this provider by redirecting to its end-session endpoint, not just clearing Inboxora’s cookie. Requires the provider to advertise an end_session_endpoint and to have your Inboxora login URL (…/login) registered as a post-logout redirect URI.",
       "adminGroupClaim": "Admin group claim",

@@ -897,7 +897,7 @@
       "errorRequired": "名称、标识符、颁发者 URL 和客户端 ID 为必填项。",
       "errorSecretRequired": "客户端密钥为必填项。",
       "allowInsecure": "允许本地/自签名连接",
-      "allowInsecureDesc": "绕过主机验证和 TLS 证书检查。仅用于局域网专用提供商（例如 pocketid.internal）。不建议用于面向互联网的部署。",
+      "allowInsecureDesc": "仅对提供商的 discovery 和签名密钥端点跳过主机验证与 TLS 证书检查。令牌交换始终验证 TLS，因此自签名提供商还需在 OIDC_CA_CERT 或 NODE_EXTRA_CA_CERTS 中配置其 CA。仅用于局域网专用提供商（例如 pocketid.internal）。不建议用于面向互联网的部署。",
       "rpLogout": "SSO 注销（RP-initiated）",
       "rpLogoutDesc": "注销时，除了清除 Inboxora 的 cookie，还会重定向到该提供商的 end-session endpoint 以结束其会话。要求提供商公布 end_session_endpoint，并将 Inboxora 的登录 URL（…/login）注册为 post-logout redirect URI。",
       "adminGroupClaim": "管理员组声明",

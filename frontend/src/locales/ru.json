@@ -897,7 +897,7 @@
       "errorRequired": "Требуются название, slug, URL издателя и Client ID.",
       "errorSecretRequired": "Требуется Client secret.",
       "allowInsecure": "Разрешить локальные / самоподписанные соединения",
-      "allowInsecureDesc": "Обходит проверку хоста и TLS-сертификата. Используйте только для LAN-провайдеров (например, pocketid.internal). Не рекомендуется для интернет-развёртываний.",
+      "allowInsecureDesc": "Пропускает проверку хоста и TLS-сертификата только для discovery и endpoint'ов ключей подписи провайдера. Обмен токена всегда проверяет TLS, поэтому провайдеру с самоподписанным сертификатом нужен его CA в OIDC_CA_CERT или NODE_EXTRA_CA_CERTS. Используйте только для LAN-провайдеров (например, pocketid.internal). Не рекомендуется для интернет-развёртываний.",
       "rpLogout": "Выход из SSO (RP-initiated)",
       "rpLogoutDesc": "При выходе также завершает сеанс у этого провайдера, перенаправляя на его end-session endpoint, а не только удаляет cookie Inboxora. Требует, чтобы провайдер предоставлял end_session_endpoint и чтобы URL входа Inboxora (…/login) был зарегистрирован как post-logout redirect URI.",
       "adminGroupClaim": "Клейм группы администратора",

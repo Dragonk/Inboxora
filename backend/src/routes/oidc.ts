@@ -1,6 +1,8 @@
 import { randomBytes, createHash } from 'crypto';
+import { readFileSync } from 'fs';
 import { request as httpsRequest } from 'https';
 import { request as httpRequest } from 'http';
+import { rootCertificates } from 'tls';
 import { Router } from 'express';
 import type { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import type { PoolClient } from 'pg';
@@ -86,14 +88,60 @@ function toNodeHeaders(headers: RequestInit['headers']): Record<string, string |
   return out;
 }
 
-// Fetch that skips TLS certificate verification — only used when allow_insecure is set.
-/** Exported so its response cap can be tested directly rather than assumed. */
-export function makeInsecureFetch(signal?: AbortSignal): typeof fetch {
-  return function insecureFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
+/** Extra CA certificates for OIDC TLS. `OIDC_CA_CERT` is either a PEM string or a path to one;
+ *  the Node-wide `NODE_EXTRA_CA_CERTS` file is appended too because an explicit `ca` option
+ *  replaces Node's default trust store. Returns undefined when neither is configured, leaving
+ *  Node's defaults (including NODE_EXTRA_CA_CERTS) in charge. */
+function oidcCaCertificates(): string[] | undefined {
+  const extra: string[] = [];
+  const configured = process.env.OIDC_CA_CERT;
+  if (configured?.trim()) {
+    try {
+      extra.push(configured.includes('-----BEGIN') ? configured.replace(/\\n/g, '\n') : readFileSync(configured.trim(), 'utf8'));
+    } catch (caught) {
+      console.error('OIDC_CA_CERT could not be read:', toAppError(caught).message);
+    }
+  }
+  const nodeExtra = process.env.NODE_EXTRA_CA_CERTS?.trim();
+  if (nodeExtra) {
+    try {
+      extra.push(readFileSync(nodeExtra, 'utf8'));
+    } catch {
+      // Node refuses to start with an unreadable NODE_EXTRA_CA_CERTS, so a running server cannot
+      // reach this; keep the default trust store rather than failing the request.
+    }
+  }
+  if (!extra.length) return undefined;
+  return [...rootCertificates, ...extra];
+}
+
+interface NodeFetchOptions {
+  /** Origins this fetch may contact. A URL outside them is refused before a socket is opened. */
+  allowedOrigins: Iterable<string>;
+  signal?: AbortSignal;
+  /** Verify the peer certificate. Only allow_insecure turns this off, and never for the token endpoint. */
+  verifyCertificate?: boolean;
+}
+
+// Shared implementation of the OIDC HTTP client. Every request is bound to an explicit set of
+// origins, so neither a tampered discovery document nor jose can make it contact an arbitrary URL.
+function makeNodeFetch({ allowedOrigins, signal, verifyCertificate = true }: NodeFetchOptions): typeof fetch {
+  const allowed = new Set(Array.from(allowedOrigins, origin => new URL(origin).origin));
+  return function oidcFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     return new Promise<Response>((resolve, reject) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        reject(new Error(`OIDC fetch refused invalid URL: ${url}`));
+        return;
+      }
+      if (!allowed.has(parsed.origin)) {
+        reject(new Error(`OIDC fetch refused for origin ${parsed.origin}: not a configured OIDC endpoint`));
+        return;
+      }
       const effectiveSignal = init.signal ?? signal;
-      const parsed = new URL(url);
       const isHttps = parsed.protocol === 'https:';
       const port = parsed.port ? parseInt(parsed.port) : (isHttps ? 443 : 80);
       const reqFn = isHttps ? httpsRequest : httpRequest;
@@ -103,8 +151,16 @@ export function makeInsecureFetch(signal?: AbortSignal): typeof fetch {
       // the cap is refused rather than buffered: a compromised or misconfigured provider must not be
       // able to exhaust the process, and nothing here needs a larger reply.
       let received = 0;
+      const ca = isHttps && verifyCertificate ? oidcCaCertificates() : undefined;
       const req = reqFn(
-        { hostname: parsed.hostname, port, path: parsed.pathname + parsed.search, method: init.method ?? 'GET', headers: toNodeHeaders(init.headers), rejectUnauthorized: false },
+        {
+          hostname: parsed.hostname,
+          port,
+          path: parsed.pathname + parsed.search,
+          method: init.method ?? 'GET',
+          headers: toNodeHeaders(init.headers),
+          ...(isHttps ? { rejectUnauthorized: verifyCertificate, ...(ca ? { ca } : {}) } : {}),
+        },
         res => {
           res.on('data', (c: Buffer) => {
             received += c.length;
@@ -130,6 +186,44 @@ export function makeInsecureFetch(signal?: AbortSignal): typeof fetch {
   };
 }
 
+/** Fetch that skips TLS certificate verification, but only for the given origins. Used for
+ *  allow_insecure discovery and JWKS reads; never for the token exchange.
+ *  Exported so its response cap and origin scope can be tested directly rather than assumed. */
+export function makeInsecureFetch(allowedOrigins: Iterable<string>, signal?: AbortSignal): typeof fetch {
+  return makeNodeFetch({ allowedOrigins, signal, verifyCertificate: false });
+}
+
+/** Fetch that always verifies the peer certificate (trusting OIDC_CA_CERT/NODE_EXTRA_CA_CERTS
+ *  when configured), bound to the given origins. Used for the token exchange, which carries the
+ *  client secret, and for discovery/JWKS once the provider is reachable over verified TLS. */
+export function makeVerifiedFetch(allowedOrigins: Iterable<string>, signal?: AbortSignal): typeof fetch {
+  return makeNodeFetch({ allowedOrigins, signal });
+}
+
+/** Strict fetch for one URL: the process-wide fetch unless OIDC_CA_CERT is configured, in which
+ *  case Node's request is used so that per-provider CA is honoured. Never skips verification. */
+function verifiedFetchFor(url: string, signal: AbortSignal): typeof fetch {
+  return oidcCaCertificates() ? makeVerifiedFetch([new URL(url).origin], signal) : fetch;
+}
+
+/** Whether the token endpoint may receive the authorization code, PKCE verifier and client
+ *  secret. TLS is never skipped for it: the endpoint must be HTTPS. When the discovery document
+ *  itself was fetched without certificate verification its endpoint URLs are untrusted, so the
+ *  exchange is only allowed when the endpoint stays on the issuer origin pinned by configuration
+ *  (a trusted CA makes the whole document verifiable again). */
+export function canExchangeTokenAt(tokenEndpoint: string, issuerUrl: string, discoveryTlsVerified: boolean): boolean {
+  let token: URL;
+  let issuer: URL;
+  try {
+    token = new URL(tokenEndpoint);
+    issuer = new URL(issuerUrl);
+  } catch {
+    return false;
+  }
+  if (token.protocol !== 'https:') return false;
+  return discoveryTlsVerified || token.origin === issuer.origin;
+}
+
 export async function getDiscovery(issuerUrl: string, allowInsecure: boolean | null | undefined = false) {
   const parsed = new URL(issuerUrl);
   if (!allowInsecure && parsed.protocol !== 'https:') throw new Error('OIDC issuer URL must use HTTPS');
@@ -144,13 +238,29 @@ export async function getDiscovery(issuerUrl: string, allowInsecure: boolean | n
   const cacheKey = `${issuerUrl}:${allowInsecure}`;
   const cached = discoveryCache.get(cacheKey);
   if (cached && Date.now() - cached.cachedAt < DISCOVERY_TTL_MS) {
-    return { doc: cached.doc, jwks: cached.jwks };
+    return { doc: cached.doc, jwks: cached.jwks, tlsVerified: cached.tlsVerified };
   }
   const wellKnown = issuerUrl.replace(/\/$/, '') + '/.well-known/openid-configuration';
   const signal = AbortSignal.timeout(10000);
-  const fetchFn = allowInsecure ? makeInsecureFetch(signal) : fetch;
-  const fetchOpts = allowInsecure ? {} : { signal };
-  const res = await fetchFn(wellKnown, fetchOpts);
+  // tlsVerified records whether the discovery document was fetched over HTTPS with certificate
+  // verification. The token exchange refuses to carry the client secret when it was not.
+  let res: Response;
+  let tlsVerified: boolean;
+  if (!allowInsecure) {
+    res = await verifiedFetchFor(wellKnown, signal)(wellKnown, { signal });
+    tlsVerified = true;
+  } else {
+    // Try a verified connection first: a CA trusted through OIDC_CA_CERT or NODE_EXTRA_CA_CERTS
+    // keeps the whole flow verifiable. Only if that fails fall back to skipping certificate
+    // verification, and then only for the issuer's own origin.
+    try {
+      res = await verifiedFetchFor(wellKnown, signal)(wellKnown, { signal });
+      tlsVerified = parsed.protocol === 'https:';
+    } catch {
+      res = await makeInsecureFetch([parsed.origin], signal)(wellKnown);
+      tlsVerified = false;
+    }
+  }
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       throw new Error(`OIDC discovery blocked (${res.status}): the server cannot reach ${wellKnown} — ensure the well-known endpoint is publicly accessible from the Inboxora server`);
@@ -180,10 +290,16 @@ export async function getDiscovery(issuerUrl: string, allowInsecure: boolean | n
   }
   const jwksUri = doc.jwks_uri;
   if (!jwksUri) throw new Error('OIDC discovery missing required field: jwks_uri');
-  const jwksOptions = allowInsecure ? { [customFetch]: makeInsecureFetch() } : {};
+  // Only a provider whose discovery document was not verifiable needs the relaxed JWKS read, and
+  // even then it is scoped to the jwks_uri origin from that document.
+  const jwksOptions = !tlsVerified
+    ? { [customFetch]: makeInsecureFetch([jwksUri]) }
+    : oidcCaCertificates()
+      ? { [customFetch]: makeVerifiedFetch([jwksUri]) }
+      : {};
   const jwks = createRemoteJWKSet(new URL(jwksUri), jwksOptions);
-  discoveryCache.set(cacheKey, { doc, jwks, cachedAt: Date.now() });
-  return { doc, jwks };
+  discoveryCache.set(cacheKey, { doc, jwks, tlsVerified, cachedAt: Date.now() });
+  return { doc, jwks, tlsVerified };
 }
 
 function generatePKCE() {
@@ -453,7 +569,7 @@ oidcBrowserRouter.get('/:slug/callback', async (req, res) => {
       return oidcError(res, pending.action, 'SSO provider not found or disabled');
     }
     const provider = provResult.rows[0];
-    const { doc, jwks } = await getDiscovery(provider.issuer_url, provider.allow_insecure);
+    const { doc, jwks, tlsVerified } = await getDiscovery(provider.issuer_url, provider.allow_insecure);
     const redirectUri = getRedirectUri(provider);
     const clientSecret = isEncrypted(provider.client_secret)
       ? decrypt(provider.client_secret)
@@ -474,13 +590,34 @@ oidcBrowserRouter.get('/:slug/callback', async (req, res) => {
     if (clientSecret !== null && clientSecret !== undefined) {
       tokenParams.set('client_secret', clientSecret);
     }
-    const tokenFetch = provider.allow_insecure ? makeInsecureFetch() : fetch;
-    const tokenRes = await tokenFetch(doc.token_endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: tokenParams.toString(),
-      signal: AbortSignal.timeout(10000),
-    });
+    // The client secret (and the PKCE verifier) must never cross a connection whose certificate
+    // was skipped: allow_insecure covers only discovery and the JWKS read. A self-signed provider
+    // therefore needs its CA in OIDC_CA_CERT or NODE_EXTRA_CA_CERTS for the exchange to work.
+    const tokenEndpoint = doc.token_endpoint;
+    if (!tokenEndpoint || !canExchangeTokenAt(tokenEndpoint, provider.issuer_url, tlsVerified)) {
+      console.error(
+        'OIDC token exchange refused: the token endpoint is not trusted. allow_insecure never skips TLS ' +
+        'for the token exchange; trust the provider certificate with OIDC_CA_CERT or NODE_EXTRA_CA_CERTS.'
+      );
+      return oidcError(res, pending.action, 'Token exchange failed');
+    }
+    const tokenFetch = makeVerifiedFetch([new URL(tokenEndpoint).origin], AbortSignal.timeout(10000));
+    let tokenRes: Response;
+    try {
+      tokenRes = await tokenFetch(tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: tokenParams.toString(),
+      });
+    } catch (caught) {
+      const err = toAppError(caught);
+      console.error(
+        `OIDC token exchange could not connect to ${new URL(tokenEndpoint).origin}: ${err.message}. ` +
+        'allow_insecure does not skip TLS verification here; trust the provider certificate with ' +
+        'OIDC_CA_CERT or NODE_EXTRA_CA_CERTS.'
+      );
+      return oidcError(res, pending.action, 'Token exchange failed');
+    }
     if (!tokenRes.ok) {
       const body = await tokenRes.text();
       console.error('OIDC token exchange failed:', tokenRes.status, body);

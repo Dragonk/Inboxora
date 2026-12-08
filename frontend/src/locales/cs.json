@@ -802,7 +802,7 @@
       "requireEmailVerified": "Vyžadovat ověřený e-mail",
       "requireEmailVerifiedDesc": "Vypněte u vlastních poskytovatelů (PocketID, Kanidm apod.), kteří ve svých tokenech neposkytují email_verified: true.",
       "allowInsecure": "Povolit místní připojení / certifikáty podepsané svým držitelem",
-      "allowInsecureDesc": "Vynechá kontrolu serveru a certifikátu TLS. Používejte pouze pro poskytovatele dostupné jen v LAN (např. pocketid.internal). Nedoporučuje se pro instalace dostupné z internetu.",
+      "allowInsecureDesc": "Přeskočí ověření hostitele a TLS certifikátu pouze pro discovery a endpointy podpisových klíčů poskytovatele. Výměna tokenu vždy ověřuje TLS, takže poskytovatel s vlastním certifikátem potřebuje svou CA v OIDC_CA_CERT nebo NODE_EXTRA_CA_CERTS. Používejte pouze pro poskytovatele dostupné jen v LAN (např. pocketid.internal). Nedoporučuje se pro instalace dostupné z internetu.",
       "rpLogout": "Odhlášení SSO (iniciované klientem)",
       "rpLogoutDesc": "Při odhlášení také ukončit relaci u tohoto poskytovatele přesměrováním na jeho koncový bod pro ukončení relace, nikoli pouze vymazat cookie Inboxora. Poskytovatel musí zveřejňovat end_session_endpoint a mít přihlašovací URL Inboxora (…/login) zaregistrovanou jako URI přesměrování po odhlášení.",
       "adminGroupClaim": "Atribut skupiny správců",
