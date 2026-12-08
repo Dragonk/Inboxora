@@ -77,6 +77,7 @@ vi.mock('./providers/microsoft/graphCalendar.js', async importOriginal => ({
 import { GoogleApiError } from './providers/google/googleApiClient.js';
 import {
   occurrenceInstant,
+  zonedInstant,
   resolveProviderOccurrenceId,
   continueRruleAfterSplit,
   occurrencesBeforeRule,
@@ -206,6 +207,16 @@ describe('truncating a rule before an occurrence', () => {
     expect(occurrenceInstant('2026-09-15')?.toISOString()).toBe('2026-09-15T00:00:00.000Z');
     expect(occurrenceInstant('nonsense')).toBeNull();
   });
+
+  it('reads a wall-clock stamp in the series zone, not the server zone', () => {
+    // Europe/Warsaw is +01:00 in January and +02:00 after the March switch;
+    // the result must not depend on where the server runs.
+    expect(zonedInstant('2026-01-15T09:00:00', 'Europe/Warsaw')?.toISOString()).toBe('2026-01-15T08:00:00.000Z');
+    expect(zonedInstant('2026-09-15T09:00:00', 'Europe/Warsaw')?.toISOString()).toBe('2026-09-15T07:00:00.000Z');
+    // An explicit offset is authoritative over the named zone.
+    expect(zonedInstant('2026-09-15T09:00:00Z', 'Europe/Warsaw')?.toISOString()).toBe('2026-09-15T09:00:00.000Z');
+    expect(zonedInstant(null)).toBeNull();
+  });
 });
 
 describe('changing one occurrence', () => {
@@ -226,6 +237,24 @@ describe('changing one occurrence', () => {
     // The series itself is untouched by a single-occurrence edit.
     expect(mocks.google.get).not.toHaveBeenCalled();
     expect(mocks.graph.get).not.toHaveBeenCalled();
+  });
+
+  it('matches a wall-clock RECURRENCE-ID in the series zone, not the server zone', async () => {
+    // The local RECURRENCE-ID has no zone; the instance declares the series zone
+    // and its own stamp carries the offset. Both must resolve to one instant.
+    mocks.google.instances.mockResolvedValue([{
+      id: `${GOOGLE_MASTER}_20260915T070000Z`,
+      start: { timeZone: 'Europe/Warsaw' },
+      originalStartTime: { dateTime: '2026-09-15T09:00:00+02:00' },
+    }]);
+    mocks.google.patch.mockResolvedValue({ id: `${GOOGLE_MASTER}_20260915T070000Z` });
+
+    const outcome = await writeProviderCalendarOccurrence({
+      target: { ...googleTarget, occurrenceStart: '2026-09-15T09:00:00' },
+      scope: 'single', operation: 'update', values, sendUpdates: 'all',
+    });
+
+    expect(outcome).toMatchObject({ status: 'confirmed', providerOccurrenceId: `${GOOGLE_MASTER}_20260915T070000Z` });
   });
 
   it('cancels the instance rather than the series', async () => {

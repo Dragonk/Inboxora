@@ -839,7 +839,10 @@
       "mfaSsoLockedNotice": "MFA enforcement is not applicable when password login is disabled. Users authenticate via SSO, which manages its own MFA requirements.",
       "recoveryEmailTitle": "Recovery email",
       "recoveryEmailDesc": "Receive a sign-in code by email if you lose access to your authenticator app.",
-      "recoveryEmailPh": "your@email.com"
+      "recoveryEmailPh": "your@email.com",
+      "recoveryCredentialCurrent": "Current password",
+      "recoveryCredentialTotp": "Two-factor code",
+      "recoveryPending": "Confirmation link sent to {{email}}. The address becomes active after you open it."
     },
     "shortcuts": {
       "title": "Keyboard Shortcuts",
@@ -3011,5 +3014,14 @@
     "savePermissions": "Save permissions",
     "permissionsSaved": "Integration permissions updated.",
     "operationsDescription": "Recent MCP operations are shown here for review and troubleshooting."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Confirming recovery email…",
+    "workingDesc": "This takes a moment.",
+    "doneTitle": "Recovery email confirmed",
+    "doneDesc": "Your recovery email is active. You can receive sign-in codes there and reset your password.",
+    "errorTitle": "Could not confirm recovery email",
+    "errorDesc": "The link is invalid or has expired. Request a new one from settings.",
+    "backToLogin": "Back to sign in"
   }
 }

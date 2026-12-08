@@ -855,7 +855,10 @@
       "mfaSsoLockedNotice": "L'application MFA n'est pas applicable lorsque la connexion par mot de passe est désactivée. Les utilisateurs s'authentifient via SSO, qui gère ses propres exigences MFA.",
       "recoveryEmailTitle": "Email de récupération",
       "recoveryEmailDesc": "Recevez un code de connexion par email si vous perdez accès à votre application d’authentification.",
-      "recoveryEmailPh": "vous@email.fr"
+      "recoveryEmailPh": "vous@email.fr",
+      "recoveryCredentialCurrent": "Mot de passe actuel",
+      "recoveryCredentialTotp": "Code à deux facteurs",
+      "recoveryPending": "Lien de confirmation envoyé à {{email}}. L’adresse sera active après ouverture du lien."
     },
     "shortcuts": {
       "title": "Raccourcis clavier",
@@ -3011,5 +3014,14 @@
     "savePermissions": "Enregistrer les autorisations",
     "permissionsSaved": "Autorisations de l’intégration mises à jour.",
     "operationsDescription": "Les opérations MCP récentes sont affichées ici pour contrôle et diagnostic."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Confirmation de l’adresse de récupération…",
+    "workingDesc": "Cela prend un instant.",
+    "doneTitle": "Adresse de récupération confirmée",
+    "doneDesc": "Votre adresse de récupération est active. Vous pouvez y recevoir des codes de connexion et réinitialiser votre mot de passe.",
+    "errorTitle": "Impossible de confirmer l’adresse de récupération",
+    "errorDesc": "Le lien est invalide ou expiré. Demandez-en un nouveau dans les paramètres.",
+    "backToLogin": "Retour à la connexion"
   }
 }

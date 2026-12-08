@@ -22,14 +22,15 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { authenticator } from 'otplib';
 import QRCode from 'qrcode';
-import { query, pool } from '../services/db.js';
+import { query, pool, withTransaction } from '../services/db.js';
 import { imapManager } from '../index.js';
 import { decrypt, encrypt } from '../services/encryption.js';
 import { pushConfigured } from '../services/pushNotifications.js';
-import { validateHost, resolveForConnection } from '../services/hostValidation.js';
+import { resolveForConnection } from '../services/hostValidation.js';
 import { createSmtpTransport } from '../services/smtpTransport.js';
 import { getConnectionPolicy } from '../services/connectionPolicy.js';
 import { authLimiterConfig } from '../services/authLimiter.js';
+import { passwordPolicyError } from '../services/passwordPolicy.js';
 import { logAuthEvent } from '../services/authEvents.js';
 import { sendSystemEmail } from '../services/mailer.js';
 import { buildEndSessionUrl } from './oidc.js';
@@ -48,6 +49,15 @@ const router = Router();
 // doesn't exist or is SSO-only, so response latency doesn't leak account existence.
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('mailflow-timing-equalizer', 12);
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** The SQLSTATE of a database error, if the thrown value carries one. */
+function postgresErrorCode(caught: unknown): string | null {
+  if (typeof caught !== 'object' || caught === null || !('code' in caught)) return null;
+  const code = (caught as { code?: unknown }).code;
+  return typeof code === 'string' ? code : null;
+}
+
 function maskEmail(email: string) {
   if (!email) return '';
   const [local, domain] = email.split('@');
@@ -58,6 +68,71 @@ function maskEmail(email: string) {
   return masked + '@' + domain;
 }
 
+// Send an account security email (password reset, recovery-address confirmation).
+// Transport preference matches the historical forgot-password behaviour: system
+// SMTP first, then the user's first personal SMTP account, then any admin's.
+async function sendAccountEmail(userId: string, to: string, subject: string, text: string, html: string) {
+  let transport = null;
+  let fromHeader: string | null = null;
+
+  // 1. Try system SMTP
+  try {
+    const sysResult = await query<{ value: string }>("SELECT value FROM system_settings WHERE key = 'system_email_config'");
+    if (sysResult.rows.length) {
+      const cfg = JSON.parse(sysResult.rows[0].value);
+      const pass = cfg.pass ? decrypt(cfg.pass) : null;
+      if (cfg.host && cfg.user && pass) {
+        const policy = await getConnectionPolicy();
+        const sysResolved = await resolveForConnection(cfg.host, { allowPrivate: policy.allowPrivateHosts });
+        const sysTls: Record<string, unknown> = { rejectUnauthorized: true };
+        if (sysResolved.servername) sysTls.servername = sysResolved.servername;
+        transport = createSmtpTransport(sysResolved, {
+          port: cfg.port || 587,
+          secure: (cfg.port || 587) === 465,
+          auth: { user: cfg.user, pass }, tls: sysTls,
+        });
+        fromHeader = `${cfg.fromName || 'Inboxora'} <${cfg.fromEmail || cfg.user}>`;
+      }
+    }
+  } catch { /* fall through to personal account */ }
+
+  // 2. Fall back to the account owner's first personal SMTP account,
+  //    then any admin's first SMTP account (mirrors the invite email fallback).
+  if (!transport) {
+    const accountResult = await query(
+      `SELECT ea.* FROM email_accounts ea
+       JOIN users u ON ea.user_id = u.id
+       WHERE ea.enabled = true AND ea.smtp_host IS NOT NULL
+         AND (ea.user_id = $1 OR u.is_admin = true)
+       ORDER BY (ea.user_id = $1) DESC, ea.created_at
+       LIMIT 1`,
+      [userId]
+    );
+    if (accountResult.rows.length) {
+      const acct = accountResult.rows[0];
+      let smtpAuth;
+      if ((acct.oauth_provider === 'microsoft' || acct.oauth_provider === 'google') && acct.oauth_access_token) {
+        smtpAuth = { type: 'OAuth2', user: acct.auth_user || acct.email_address, accessToken: decrypt(acct.oauth_access_token) };
+      } else {
+        smtpAuth = { user: acct.auth_user, pass: decrypt(acct.auth_pass) };
+      }
+      const policy = await getConnectionPolicy();
+      const acctResolved = await resolveForConnection(acct.smtp_host, { allowPrivate: policy.allowPrivateHosts });
+      const acctTls: Record<string, unknown> = { rejectUnauthorized: policy.allowInsecureTls ? !acct.imap_skip_tls_verify : true };
+      if (acctResolved.servername) acctTls.servername = acctResolved.servername;
+      transport = createSmtpTransport(acctResolved, {
+        port: acct.smtp_port,
+        secure: acct.smtp_port === 465,
+        auth: smtpAuth, tls: acctTls,
+      });
+      fromHeader = `${acct.name} <${acct.email_address}>`;
+    }
+  }
+
+  if (!transport) throw new Error('No email transport available');
+  await transport.sendMail({ from: fromHeader ?? undefined, to, subject, text, html });
+}
+
 function getTrustDurationMs(setting: string) {
   switch (setting) {
     case '7d': return 7 * 24 * 60 * 60 * 1000;
@@ -65,6 +140,23 @@ function getTrustDurationMs(setting: string) {
     case 'permanent': return 365 * 24 * 60 * 60 * 1000;
     default: return 0; // 'never'
   }
+}
+
+// Credentials that are not browser sessions but were created from the old
+// password/session: DAV app passwords and MCP grants/tokens. A password change
+// must invalidate them too, or an attacker keeps calendar, contacts and MCP access.
+// Takes a query executor so it can run inside the password-change transaction.
+type QueryExecutor = (sql: string, params: unknown[]) => Promise<unknown>;
+
+export async function revokePasswordDerivedCredentials(run: QueryExecutor, userId: string) {
+  await run('UPDATE dav_app_passwords SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+  await run('UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+  await run(
+    `UPDATE mcp_tokens SET consumed_at = COALESCE(consumed_at, NOW())
+      WHERE consumed_at IS NULL
+        AND grant_id IN (SELECT id FROM mcp_grants WHERE user_id = $1)`,
+    [userId]
+  );
 }
 
 // Delete every server-side session belonging to a user (Redis-backed store, keys
@@ -130,6 +222,51 @@ function rateLimit(config: { maxRequests: number; windowMs: number }) {
 }
 const authLimiter = rateLimit(authLimiterConfig);
 
+type Reauthentication =
+  | { ok: true }
+  | { ok: false; status: 401 | 403 | 429; error: string; retryAfter?: number };
+
+// Prove the caller still owns the account before a security-sensitive change.
+// A session cookie alone is not enough: an XSS/shared-machine/stolen-cookie
+// attacker must not be able to redirect account recovery. Accepts the account
+// password or a TOTP code, whichever the account actually has.
+async function reauthenticateForSensitiveChange(user: UserRow, password: unknown, totpCode: unknown): Promise<Reauthentication> {
+  const hasPassword = typeof user.password_hash === 'string' && user.password_hash.length > 0;
+  const hasTotp = Boolean(user.totp_enabled && typeof user.totp_secret === 'string' && user.totp_secret);
+  if (!hasPassword && !hasTotp) {
+    return { ok: false, status: 403, error: 'Set a password or enable two-factor authentication before changing your recovery email.' };
+  }
+
+  const normalizedTotp = typeof totpCode === 'string' ? totpCode.replace(/\s/g, '') : '';
+  const providedPassword = typeof password === 'string' ? password : '';
+  if (!normalizedTotp && !providedPassword) {
+    return { ok: false, status: 401, error: 'Password or two-factor code required.' };
+  }
+
+  // Shared per-user bucket: both factors count against the same 5/15 min window.
+  const limit = await rlConsume(`reauth:${user.id}`, 5, 15 * 60 * 1000);
+  if (limit.limited) {
+    return { ok: false, status: 429, error: 'Too many attempts. Please try again later.', retryAfter: Math.ceil(limit.resetMs / 1000) };
+  }
+
+  if (normalizedTotp) {
+    if (!hasTotp) return { ok: false, status: 401, error: 'Password or two-factor code is incorrect.' };
+    const secret = decrypt(user.totp_secret as string);
+    if (secret === null || !authenticator.verify({ token: normalizedTotp, secret })) {
+      return { ok: false, status: 401, error: 'Password or two-factor code is incorrect.' };
+    }
+    // Same replay guard as the login challenge: a code is single-use.
+    const firstUse = await redisClient.set(`totp_used:${user.id}:${normalizedTotp}`, '1', { NX: true, EX: 90 });
+    return firstUse
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'Password or two-factor code is incorrect.' };
+  }
+
+  if (!hasPassword) return { ok: false, status: 401, error: 'Password or two-factor code is incorrect.' };
+  const valid = await bcrypt.compare(providedPassword, user.password_hash as string);
+  return valid ? { ok: true } : { ok: false, status: 401, error: 'Password or two-factor code is incorrect.' };
+}
+
 router.post('/register', authLimiter, async (req, res) => {
   const { username, password, inviteToken } = req.body;
   if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
@@ -146,6 +283,10 @@ router.post('/register', authLimiter, async (req, res) => {
   if (hasControlCharacter) {
     return res.status(400).json({ error: 'Username contains invalid characters' });
   }
+  // The same policy as every other place a password is set: registration must
+  // not be the weakest entry point.
+  const registrationPolicyError = passwordPolicyError(password);
+  if (registrationPolicyError) return res.status(400).json({ error: registrationPolicyError });
 
   // Hash before opening the transaction — bcrypt is intentionally slow and we
   // don't want to hold a DB connection open while it runs.
@@ -1080,17 +1221,122 @@ router.get('/profile/recovery-email', async (req, res) => {
   res.json({ email: result.rows[0]?.recovery_email || null });
 });
 
-router.patch('/profile/recovery-email', async (req, res) => {
+// Change (or clear) the recovery address. Requires re-authentication with the
+// account password or a TOTP code, and a new address becomes active only after
+// the link mailed to that address is opened. Without both steps a stolen session
+// could point recovery at an attacker address and take the account over.
+export async function updateRecoveryEmail(req: Request, res: Response) {
   if (!req.session.userId) return res.status(401).json({ error: 'Not authenticated' });
-  const { email } = req.body;
+  const { email, password, totpCode } = req.body || {};
   if (email === undefined) return res.status(400).json({ error: 'email required' });
   const trimmed = email ? String(email).trim().toLowerCase() : null;
-  if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+  if (trimmed && !EMAIL_RE.test(trimmed)) {
     return res.status(400).json({ error: 'Invalid email address' });
   }
-  await query('UPDATE users SET recovery_email = $1 WHERE id = $2', [trimmed || null, req.session.userId]);
+
+  const result = await query<UserRow>(
+    'SELECT id, username, password_hash, totp_enabled, totp_secret, recovery_email FROM users WHERE id = $1',
+    [req.session.userId]
+  );
+  const user = result.rows[0];
+  if (!user) return res.status(401).json({ error: 'Not authenticated' });
+
+  const reauth = await reauthenticateForSensitiveChange(user, password, totpCode);
+  if (!reauth.ok) {
+    if (reauth.status === 429 && reauth.retryAfter) res.setHeader('Retry-After', String(reauth.retryAfter));
+    logAuthEvent('recovery_email_reauth_fail', { username: user.username, userId: user.id, ip: req.ip, success: false });
+    return res.status(reauth.status).json({ error: reauth.error });
+  }
+
+  if (!trimmed) {
+    // Clearing needs no ownership proof beyond the re-authentication above.
+    await query('UPDATE users SET recovery_email = NULL WHERE id = $1', [user.id]);
+    await query('DELETE FROM recovery_email_change_tokens WHERE user_id = $1', [user.id]);
+    logAuthEvent('recovery_email_removed', { username: user.username, userId: user.id, ip: req.ip, success: true });
+    return res.json({ ok: true, email: null });
+  }
+
+  if (trimmed === (user.recovery_email || '').toLowerCase()) {
+    return res.json({ ok: true, email: trimmed });
+  }
+
+  const claimed = await query<{ id: string }>(
+    'SELECT id FROM users WHERE recovery_email = $1 AND id <> $2',
+    [trimmed, user.id]
+  );
+  if (claimed.rows.length) {
+    return res.status(409).json({ error: 'This recovery email is already used by another account.' });
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1-hour window
+  const confirmUrl = `${process.env.APP_URL || ''}/?recovery_email_token=${rawToken}`;
+  const emailSubject = 'Confirm your Inboxora recovery email';
+  const emailText = `A recovery email change was requested for your Inboxora account.\n\nOpen the link below to confirm this address. This link expires in 1 hour.\n\n${confirmUrl}\n\nIf you did not request this, you can ignore this email; the address will not be changed.`;
+  const emailHtml = `
+    <div style="font-family:-apple-system,Arial,sans-serif;max-width:480px;margin:0 auto;padding:32px;color:#1a1a1a;">
+      <div style="margin-bottom:24px;">
+        <span style="font-size:22px;font-weight:700;color:#1a1a1a;">Mail</span><span style="font-size:22px;font-weight:600;color:#7c6af7;">Flow</span>
+      </div>
+      <h2 style="margin:0 0 12px;font-size:18px;font-weight:600;">Confirm your recovery email</h2>
+      <p style="color:#555;line-height:1.6;margin:0 0 24px;">Open the link below to use this address for account recovery. This link expires in 1 hour.</p>
+      <a href="${confirmUrl}" style="display:inline-block;padding:12px 24px;background:#7c6af7;color:white;border-radius:8px;text-decoration:none;font-weight:500;font-size:14px;margin-bottom:24px;">Confirm address</a>
+      <p style="color:#999;font-size:12px;margin:0;">If you did not request this, you can ignore this email. Your recovery email will not change.</p>
+    </div>
+  `;
+
+  try {
+    await sendAccountEmail(user.id, trimmed, emailSubject, emailText, emailHtml);
+  } catch (caught) {
+    const err = toAppError(caught);
+    console.error('recovery-email confirmation send failed:', err.message);
+    return res.status(503).json({ error: 'Could not send the confirmation email. Check the email configuration.' });
+  }
+
+  await query(
+    `INSERT INTO recovery_email_change_tokens (user_id, new_email, token_hash, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (user_id) DO UPDATE
+       SET new_email = EXCLUDED.new_email, token_hash = EXCLUDED.token_hash,
+           expires_at = EXCLUDED.expires_at, created_at = NOW()`,
+    [user.id, trimmed, tokenHash, expiresAt]
+  );
+  logAuthEvent('recovery_email_change_requested', { username: user.username, userId: user.id, ip: req.ip, success: true });
+  res.json({ ok: true, pending: true, email: user.recovery_email || null, pendingEmail: trimmed });
+}
+
+// Public: the link is mailed to the new address, so this may be opened on another
+// device. The token is single-use, hashed at rest and expires after one hour.
+export async function confirmRecoveryEmail(req: Request, res: Response) {
+  const { token } = req.body || {};
+  if (!token || typeof token !== 'string') return res.status(400).json({ error: 'Token required' });
+  const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
+  const result = await query<{ user_id: string; new_email: string }>(
+    `DELETE FROM recovery_email_change_tokens
+      WHERE token_hash = $1 AND expires_at > NOW()
+      RETURNING user_id, new_email`,
+    [tokenHash]
+  );
+  const pending = result.rows[0];
+  if (!pending) return res.status(400).json({ error: 'Invalid or expired confirmation link' });
+
+  try {
+    await query('UPDATE users SET recovery_email = $1 WHERE id = $2', [pending.new_email, pending.user_id]);
+  } catch (caught) {
+    if (postgresErrorCode(caught) === '23505') {
+      return res.status(409).json({ error: 'This recovery email is already used by another account.' });
+    }
+    throw caught;
+  }
+  // Drop any other pending change for the same user.
+  await query('DELETE FROM recovery_email_change_tokens WHERE user_id = $1', [pending.user_id]);
+  logAuthEvent('recovery_email_changed', { userId: pending.user_id, ip: req.ip, success: true });
   res.json({ ok: true });
-});
+}
+
+router.patch('/profile/recovery-email', updateRecoveryEmail);
+router.post('/profile/recovery-email/confirm', authLimiter, confirmRecoveryEmail);
 
 // ── Password reset ────────────────────────────────────────────────────────────
 
@@ -1113,8 +1359,10 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
   }
 
   try {
-    const result = await query(
-      'SELECT id, password_hash FROM users WHERE recovery_email = $1',
+    // The unique index from 0174 guarantees at most one owner. ORDER BY/LIMIT keep
+    // the choice deterministic even on a database that has not run it yet.
+    const result = await query<{ id: string; password_hash?: string | null }>(
+      'SELECT id, password_hash FROM users WHERE recovery_email = $1 ORDER BY id LIMIT 1',
       [trimmed]
     );
     const user = result.rows[0];
@@ -1144,65 +1392,9 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
         </div>
       `;
 
-      let transport = null;
-      let fromHeader = null;
-
-      // 1. Try system SMTP
-      try {
-        const sysResult = await query<{ value: string }>("SELECT value FROM system_settings WHERE key = 'system_email_config'");
-        if (sysResult.rows.length) {
-          const cfg = JSON.parse(sysResult.rows[0].value);
-          const pass = cfg.pass ? decrypt(cfg.pass) : null;
-          if (cfg.host && cfg.user && pass) {
-            const policy = await getConnectionPolicy();
-            const sysResolved = await resolveForConnection(cfg.host, { allowPrivate: policy.allowPrivateHosts });
-            const sysTls: Record<string, unknown> = { rejectUnauthorized: true };
-            if (sysResolved.servername) sysTls.servername = sysResolved.servername;
-            transport = createSmtpTransport(sysResolved, {
-              port: cfg.port || 587,
-              secure: (cfg.port || 587) === 465,
-              auth: { user: cfg.user, pass }, tls: sysTls,
-            });
-            fromHeader = `${cfg.fromName || 'Inboxora'} <${cfg.fromEmail || cfg.user}>`;
-          }
-        }
-      } catch { /* fall through to personal account */ }
-
-      // 2. Fall back to the account owner's first personal SMTP account,
-      //    then any admin's first SMTP account (mirrors the invite email fallback).
-      if (!transport) {
-        const accountResult = await query(
-          `SELECT ea.* FROM email_accounts ea
-           JOIN users u ON ea.user_id = u.id
-           WHERE ea.enabled = true AND ea.smtp_host IS NOT NULL
-             AND (ea.user_id = $1 OR u.is_admin = true)
-           ORDER BY (ea.user_id = $1) DESC, ea.created_at
-           LIMIT 1`,
-          [user.id]
-        );
-        if (accountResult.rows.length) {
-          const acct = accountResult.rows[0];
-          let smtpAuth;
-          if ((acct.oauth_provider === 'microsoft' || acct.oauth_provider === 'google') && acct.oauth_access_token) {
-            smtpAuth = { type: 'OAuth2', user: acct.auth_user || acct.email_address, accessToken: decrypt(acct.oauth_access_token) };
-          } else {
-            smtpAuth = { user: acct.auth_user, pass: decrypt(acct.auth_pass) };
-          }
-          const policy = await getConnectionPolicy();
-          const acctResolved = await resolveForConnection(acct.smtp_host, { allowPrivate: policy.allowPrivateHosts });
-          const acctTls: Record<string, unknown> = { rejectUnauthorized: policy.allowInsecureTls ? !acct.imap_skip_tls_verify : true };
-          if (acctResolved.servername) acctTls.servername = acctResolved.servername;
-          transport = createSmtpTransport(acctResolved, {
-            port: acct.smtp_port,
-            secure: acct.smtp_port === 465,
-            auth: smtpAuth, tls: acctTls,
-          });
-          fromHeader = `${acct.name} <${acct.email_address}>`;
-        }
-      }
-
-      if (!transport) throw new Error('No email transport available');
-      await transport.sendMail({ from: fromHeader, to: trimmed, subject: emailSubject, text: emailText, html: emailHtml });
+      // Send the email before persisting the token. If delivery fails, nothing is
+      // saved and the user can retry cleanly.
+      await sendAccountEmail(user.id, trimmed, emailSubject, emailText, emailHtml);
 
       await query('DELETE FROM password_reset_tokens WHERE user_id = $1', [user.id]);
       await query(
@@ -1220,11 +1412,12 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
 });
 
 // POST /api/auth/reset-password — public, rate-limited
-router.post('/reset-password', authLimiter, async (req, res) => {
+export async function resetPassword(req: Request, res: Response) {
   const { token, password } = req.body;
   if (!token || typeof token !== 'string') return res.status(400).json({ error: 'Token required' });
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  const resetPolicyError = passwordPolicyError(password);
+  if (resetPolicyError) {
+    return res.status(400).json({ error: resetPolicyError });
   }
 
   const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
@@ -1243,12 +1436,18 @@ router.post('/reset-password', authLimiter, async (req, res) => {
     const userId = tokenResult.rows[0].user_id;
 
     const hash = await bcrypt.hash(password, 12);
-    await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+    // Revoke every credential derived from the old password atomically with the
+    // password change: trusted devices, DAV app passwords and MCP grants/tokens.
+    // A pre-existing (possibly attacker) session must not survive the reset, and
+    // neither must non-browser credentials that a session previously created.
+    await withTransaction(async client => {
+      await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+      await client.query('DELETE FROM trusted_devices WHERE user_id = $1', [userId]);
+      await revokePasswordDerivedCredentials((sql, params) => client.query(sql, params), userId);
+    });
 
-    // Revoke all existing sessions and trusted devices so a pre-existing (possibly
-    // attacker) session/device can't survive a compromise-driven password reset.
+    // Redis-backed browser sessions are outside the database transaction.
     await destroyUserSessions(userId);
-    await query('DELETE FROM trusted_devices WHERE user_id = $1', [userId]);
 
     res.locals.resetRateLimit?.();
     res.json({ ok: true });
@@ -1257,7 +1456,8 @@ router.post('/reset-password', authLimiter, async (req, res) => {
     console.error('reset-password error:', err.message);
     res.status(500).json({ error: 'Failed to reset password' });
   }
-});
+}
+router.post('/reset-password', authLimiter, resetPassword);
 
 // ── Web Push ──────────────────────────────────────────────────────────────────
 
@@ -1291,8 +1491,13 @@ router.post('/push/subscribe', async (req, res) => {
   if (endpointUrl.protocol !== 'https:') {
     return res.status(400).json({ error: 'Push endpoint must use HTTPS.' });
   }
-  const hostErr = await validateHost(endpointUrl.hostname);
-  if (hostErr) return res.status(400).json({ error: 'Push endpoint host is not allowed.' });
+  // Resolve now (fail closed on DNS errors) so an unresolvable or private endpoint
+  // cannot be stored; it is revalidated again right before every delivery.
+  try {
+    await resolveForConnection(endpointUrl.hostname);
+  } catch {
+    return res.status(400).json({ error: 'Push endpoint host is not allowed.' });
+  }
   try {
     await query(
       `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)

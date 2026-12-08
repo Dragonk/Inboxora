@@ -57,6 +57,16 @@ describe('migration integrity', () => {
     expect(sql).not.toContain('UPDATE email_accounts');
   });
 
+  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
+    // An interrupted CONCURRENTLY build leaves an INVALID index, which
+    // IF NOT EXISTS keeps and which breaks ON CONFLICT with 42P10.
+    expect(sql).toMatch(/DROP INDEX IF EXISTS idx_conversation_ingest_failures_unresolved_lookup/);
+    expect(sql).toMatch(/CREATE UNIQUE INDEX idx_conversation_ingest_failures_unresolved_lookup/);
+    expect(sql).not.toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS/);
+    expect(sql).toMatch(/resolved_at IS NULL AND message_row_id IS NOT NULL/);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');
@@ -480,5 +490,23 @@ describe('migration integrity', () => {
     expect(sql).toContain("UPDATE address_books\n   SET dav_mode = 'read_write'");
     expect(sql).toContain("UPDATE integration_collections\n   SET dav_mode = 'read_write'");
     expect(sql).toContain("WHERE dav_mode = 'off'");
+  });
+
+  it('archives duplicate recovery emails before enforcing determinism in 0174', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0173_calendar_notify_mode.sql') + 1]).toBe('0174_recovery_email_verification.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0174_recovery_email_verification.sql'), 'utf8');
+    // Existing duplicates are preserved for operators, not silently deleted.
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS recovery_email_conflicts');
+    expect(sql).toContain('INSERT INTO recovery_email_conflicts');
+    expect(sql).toContain('ROW_NUMBER() OVER (PARTITION BY recovery_email');
+    expect(sql).toContain('SET recovery_email = NULL');
+    // The reset lookup relies on at most one owner per address.
+    expect(sql).toContain('CREATE UNIQUE INDEX IF NOT EXISTS users_recovery_email_unique_idx');
+    expect(sql).toContain('WHERE recovery_email IS NOT NULL');
+    // Pending changes store only a token hash and require opening the mailed link.
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS recovery_email_change_tokens');
+    expect(sql).toContain('token_hash VARCHAR(64) NOT NULL UNIQUE');
+    expect(sql).not.toMatch(/DELETE\s+FROM\s+users/i);
   });
 });

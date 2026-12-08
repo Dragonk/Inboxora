@@ -5,7 +5,7 @@ import { decodeDavCharRefs, requireCompleteMultistatus } from '../../utils/davXm
 import { parseCalendarEvent } from '../../utils/ical.js';
 import type { ParsedICalendarEvent } from '../../utils/ical.js';
 import { davAuthenticatedFetch } from '../davHttpAuth.js';
-import { DavProjectionGuardError, executeDavWriteBack, joinDavUrl } from './davWriteBack.js';
+import { DavProjectionGuardError, davWriteHref, executeDavWriteBack, joinDavUrl } from './davWriteBack.js';
 import type {
   DavProjectionCommit,
   DavRemoteResource,
@@ -56,9 +56,9 @@ function propsOf(response: { propstat?: DavPropStat | DavPropStat[] }): Record<s
   return merged;
 }
 
-function absolute(href: string, baseUrl: string): string {
-  try { return new URL(href, baseUrl).href; }
-  catch { return href; }
+/** A server-supplied href is untrusted: keep it only while it stays on the collection origin. */
+function absolute(href: string, baseUrl: string): string | null {
+  return davWriteHref(href, baseUrl);
 }
 
 export interface CaldavRemoteEvent {
@@ -78,9 +78,12 @@ export function parseCaldavCollectionResources(xmlText: unknown, baseUrl: string
     const props = propsOf(response);
     const ical = decodeDavCharRefs(textOf(props['calendar-data']));
     if (!ical) continue;
+    const href = absolute(textOf(response.href) || String(response.href ?? ''), baseUrl);
+    // An off-origin href cannot be written back to safely; treat the resource as unaddressable.
+    if (!href) continue;
     const parsed = parseCalendarEvent(ical);
     events.push({
-      href: absolute(textOf(response.href) || String(response.href ?? ''), baseUrl),
+      href,
       version: textOf(props.getetag).replace(/"/g, '') || null,
       uid: parsed?.uid ?? null,
       raw: ical,
