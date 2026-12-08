@@ -22,6 +22,13 @@ services:
     container_name: mailflow-frontend
     restart: unless-stopped
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=256m,mode=1777
+      - /var/run:size=8m,mode=1777
+      - /tmp:size=64m,mode=1777
     ports:
       - "${APP_PORT:-443}:443"
       - "${APP_HTTP_BIND:-127.0.0.1}:${APP_HTTP_PORT:-80}:80"
@@ -49,6 +56,13 @@ services:
     container_name: mailflow-backend
     restart: unless-stopped
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
     environment:
       NODE_ENV: production
       ATTACHMENT_CLAMAV_HOST: ${ATTACHMENT_CLAMAV_HOST:-}
@@ -100,6 +114,8 @@ services:
     container_name: mailflow-postgres
     restart: unless-stopped
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     # PUID/PGID default to 0:0 (root), identical to the image's normal behaviour.
     # Set them (e.g. 99:100 on Unraid) only when bind-mounting POSTGRES_DATA to a host
     # share, and chown that share to the same uid:gid first.
@@ -125,6 +141,8 @@ services:
     container_name: mailflow-redis
     restart: unless-stopped
     logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
     user: "${PUID:-0}:${PGID:-0}"
     command: redis-server --save 60 1 --loglevel warning
     volumes:

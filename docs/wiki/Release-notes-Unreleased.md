@@ -105,6 +105,25 @@ notification tries again; the skipped notification itself is not retried.
   quoted local part could turn display text into a recipient. The package now ships its own types,
   in which `AttachmentStream.release` is nullable after use, so Inboxora calls it optionally.
 
+## Container hardening (Docker Compose)
+
+`docker-compose.yml` and `docker-compose.ghcr.yml` now apply conservative container hardening.
+No environment variable, port, volume or default `user:` mapping changed, so existing installations
+keep working; recreate the containers (`docker compose up -d`) to adopt the settings.
+
+- `security_opt: no-new-privileges` on the frontend, backend, PostgreSQL and Redis services
+  (ClamAV already had it).
+- Frontend (nginx) and backend: read-only root filesystem with writable `tmpfs` mounts for the
+  paths they actually write - `/var/cache/nginx`, `/var/run` and `/tmp` for nginx, `/tmp` for the
+  backend (PDF trust-list cache and preview trust-list refresh). The frontend certificate
+  directory stays a bind-mounted volume, so the self-signed certificate is still generated.
+- Backend: `cap_drop: ALL`. It runs as the unprivileged `node` user and binds port 3000, so it
+  needs no Linux capabilities.
+- Deliberately unchanged: PostgreSQL and Redis keep their existing `user:` configuration (the
+  `${PUID:-0}:${PGID:-0}` mapping in `docker-compose.yml`, none in the GHCR file), volumes and
+  writable data directories; they are stateful and a read-only root filesystem or dropped
+  capabilities would break their entrypoints. The frontend keeps its capabilities because
+  nginx binds ports 80/443 and starts workers as the `nginx` user.
 ## Session cookie lifetime and rolling refresh
 
 The session cookie no longer keeps one fixed 7-day expiry from sign-in. It is now
@@ -155,8 +174,11 @@ Backend `tsc --noEmit` and ESLint pass.
 - `minimatch` is forced to `^11.0.8` for `readdir-glob` through an npm override even though
   `readdir-glob` declares `^10.2.2`; the archiver directory-walk path was exercised separately and
   works with minimatch 11.
-- No database migration, configuration change or application version change is part of this
-  patch.
+- No database migration or application version change is part of this patch; the Compose
+  hardening is a container configuration change only.
+- An operator who extends the frontend or backend images with writes outside the paths covered by
+  the new `tmpfs` mounts (`/tmp`, plus nginx's `/var/cache/nginx` and `/var/run`) must add a matching
+  `tmpfs` mount or volume.
 
 ## Validation
 
@@ -169,3 +191,8 @@ Backend `tsc --noEmit` and ESLint pass.
   passed; the attachment ZIP test (`mail.graphBody.test.ts`) passes with archiver 8.
 - In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
   installed the production tree and `import('archiver')` resolved.
+- `docker compose config` succeeds for `docker-compose.yml`, `docker-compose.ghcr.yml` and the
+  ClamAV/HTTPS overlays. A local `nginx:alpine` container with the hardened settings (read-only root
+  filesystem, `no-new-privileges`, `tmpfs` on `/var/cache/nginx`, `/var/run`, `/tmp`) starts and serves
+  with worker processes as `nginx`, and a Node process with `cap_drop: ALL` writes to the `/tmp`
+  `tmpfs`. The full stack was not started as part of the change.
