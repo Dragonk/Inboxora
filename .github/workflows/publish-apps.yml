@@ -368,7 +368,7 @@ jobs:
           printf 'Signed %s artifact checksum(s).\n' "$(wc -l < signed/SHA256SUMS)"
 
       - name: Publish release files
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.source.outputs.tag }}
           # Promote the release only after container + native artifacts are verified.
