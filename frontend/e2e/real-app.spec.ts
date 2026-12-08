@@ -70,7 +70,8 @@ test('V3 contact editing persists rich fields through the live API', async ({ au
 
 test('V3 calendar creates, reloads and deletes an event against the live API', async ({ authenticatedPage: page }, testInfo) => {
   const headers = { 'X-Requested-With': 'MailFlow' };
-  const name = `V3 event ${testInfo.project.name}`;
+  // Unique per run: a same-name event left by an earlier attempt must not be the one clicked.
+  const name = `V3 event ${testInfo.project.name} ${Date.now()}`;
   const calendarResponse = await page.request.post('/api/calendar/calendars', { headers, data: { name, color: '#35548a' } });
   expect(calendarResponse.ok()).toBe(true);
   const { calendar } = await calendarResponse.json();
@@ -98,7 +99,13 @@ test('V3 calendar creates, reloads and deletes an event against the live API', a
     await expect(editor).toBeHidden();
     await page.reload(); await navigate();
     await selectCalendarView(page, 'agenda');
-    await page.getByTestId('calendar-agenda-view').getByRole('button', { name: new RegExp(name) }).click();
+    // The agenda lists an event once per day it occupies, so one crossing midnight
+    // resolves to more than one button - but never twice within one day.
+    const agenda = page.getByTestId('calendar-agenda-view');
+    for (const section of await agenda.locator('section').all()) {
+      expect(await section.getByRole('button', { name: new RegExp(name) }).count()).toBeLessThanOrEqual(1);
+    }
+    await agenda.getByRole('button', { name: new RegExp(name) }).first().click();
     // Every event opens the read-only preview first (its description renders like a
     // message body); the editor is one step further, behind Edit.
     const preview = page.getByTestId('calendar-event-preview');

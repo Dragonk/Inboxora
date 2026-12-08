@@ -99,6 +99,10 @@ public class InboxoraNativePlugin extends Plugin {
     private static final Pattern VERSION_PATTERN = Pattern.compile("\\d+(?:\\.\\d+){0,2}");
 
     private static final List<JSObject> pendingActions = new ArrayList<>();
+    // Set by the web app only while it has an authenticated, unlocked session.
+    // Intents that arrive earlier (deep links, notification taps) wait in
+    // pendingActions instead of being handed to the login or lock screen.
+    private static volatile boolean sessionReady = false;
     private static InboxoraNativePlugin instance;
     private ReleaseInfo updateInfo = null;
     private File downloadedUpdate = null;
@@ -185,6 +189,8 @@ public class InboxoraNativePlugin extends Plugin {
         if (previousHost != null && !previousHost.equals(normalizedHost)) {
             try { InboxoraPushManager.unregister(getContext()); } catch (Throwable ignored) {}
             InboxoraNotificationDedupStore.clear(getContext());
+            // An intent queued for the previous server must not run against the next one.
+            discardPendingActions();
         }
         getPrefs(getContext()).edit().putString(PREF_HOST, normalizedHost).apply();
         if (getActivity() instanceof MainActivity) {
@@ -224,6 +230,7 @@ public class InboxoraNativePlugin extends Plugin {
         InboxoraPushManager.unregister(getContext());
         InboxoraNotificationDedupStore.clear(getContext());
         getPrefs(getContext()).edit().remove(PREF_HOST).apply();
+        discardPendingActions();
         if (getActivity() instanceof MainActivity) {
             ((MainActivity) getActivity()).configureNativeMessageBridge(null);
         }
@@ -644,6 +651,25 @@ public class InboxoraNativePlugin extends Plugin {
         call.resolve(result);
     }
 
+    // The web app declares whether an authenticated, unlocked session is on
+    // screen. Queued intents are released once it is, and held back again on
+    // logout or lock so they cannot act on a later, unrelated session.
+    @PluginMethod
+    public void setSessionReady(PluginCall call) {
+        boolean ready = Boolean.TRUE.equals(call.getBoolean("ready", false));
+        // Only the configured Inboxora origin may open the gate: an SSO page
+        // loaded in the same WebView during login must not.
+        if (ready && !isConfiguredHost(getContext(), currentWebViewUrl())) ready = false;
+        sessionReady = ready;
+        if (ready) injectPendingActionsToWebView();
+        call.resolve();
+    }
+
+    private String currentWebViewUrl() {
+        if (getBridge() == null || getBridge().getWebView() == null) return null;
+        return getBridge().getWebView().getUrl();
+    }
+
     @PluginMethod
     public void ackAction(PluginCall call) {
         String id = call.getString("id", null);
@@ -703,6 +729,9 @@ public class InboxoraNativePlugin extends Plugin {
 
     static void injectPendingActions(WebView webView, Context context) {
         if (webView == null || context == null || !isConfiguredHost(context, webView.getUrl())) return;
+        // Do not hand an intent to the page before the user is signed in and the
+        // session is unlocked; it stays queued until setSessionReady(true).
+        if (!sessionReady) return;
 
         injectCapacitorCompat(webView);
 
@@ -885,6 +914,19 @@ public class InboxoraNativePlugin extends Plugin {
         if (instance != null) {
             instance.injectPendingActionsToWebView();
         }
+    }
+
+    private static void discardPendingActions() {
+        synchronized (pendingActions) {
+            pendingActions.clear();
+        }
+        sessionReady = false;
+    }
+
+    // The WebView that vouched for the session is gone (activity destroyed);
+    // no queued intent may be injected until a new session says it is ready.
+    static void clearSessionReady() {
+        sessionReady = false;
     }
 
     private void injectPendingActionsToWebView() {

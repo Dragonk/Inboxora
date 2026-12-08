@@ -105,7 +105,21 @@ export async function enqueueMailFlagIntents(inputs: readonly MailFlagIntentInpu
 export async function enqueueMailFlagIntent(input: MailFlagIntentInput): Promise<Intent | null> {
     return (await enqueueMailFlagIntents([input]))[0] ?? null;
 }
-async function enqueueMailFlagIntentInTransaction(client: PoolClient, input: MailFlagIntentInput): Promise<Intent | null> {
+/**
+ * Persist one recovery intent without replacing an existing generation.
+ *
+ * The explicit-action path always reserves a new generation, but a recovery write
+ * must not overwrite a newer user action (for example marking the message read)
+ * that committed first. A conflict returns null and leaves the row untouched.
+ */
+export async function enqueueMailFlagIntentIfAbsent(input: MailFlagIntentInput): Promise<Intent | null> {
+    return withTransaction(async client => {
+        const account = JSON.stringify([input.userId, input.accountId]);
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`mail-flag-enqueue:${account}`]);
+        return enqueueMailFlagIntentInTransaction(client, input, { onlyIfAbsent: true });
+    });
+}
+async function enqueueMailFlagIntentInTransaction(client: PoolClient, input: MailFlagIntentInput, options: { onlyIfAbsent?: boolean } = {}): Promise<Intent | null> {
     const candidate = (await client.query<MessageState>(`${STATE_SQL} WHERE m.id=$1 AND a.id=$2 AND a.user_id=$3`,
         [input.messageId, input.accountId, input.userId])).rows[0];
     if (!candidate || candidate.is_deleted || !candidate.account_enabled
@@ -130,13 +144,16 @@ async function enqueueMailFlagIntentInTransaction(client: PoolClient, input: Mai
         || state.identity.connection !== candidate.identity.connection
         || state.identity.transportGeneration !== candidate.identity.transportGeneration
         || state.identity.providerId !== providerId) return null;
-    const result = await client.query<Intent>(`INSERT INTO mail_flag_intents(message_id,flag,user_id,account_id,value,identity)
+    const result = await client.query<Intent>(options.onlyIfAbsent
+        ? `INSERT INTO mail_flag_intents(message_id,flag,user_id,account_id,value,identity)
+  VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(message_id,flag) DO NOTHING RETURNING *`
+        : `INSERT INTO mail_flag_intents(message_id,flag,user_id,account_id,value,identity)
   VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(message_id,flag) DO UPDATE SET
   generation=mail_flag_intents.generation+1,value=EXCLUDED.value,identity=EXCLUDED.identity,
   status='pending',code=NULL,next_attempt_at=NOW(),updated_at=NOW() RETURNING *`,
         [state.id, input.flag, input.userId, input.accountId, input.value, JSON.stringify(state.identity)]);
     // Authoritative flags change only after confirmation or provider readback.
-    return result.rows[0];
+    return result.rows[0] ?? null;
 }
 export interface MailFlagWorkerPort extends ImapFlagPort {
     readMessageFlags?(account: EmailAccountRow, uid: number | string, folder: string, expectedUidValidity: number | string | null): Promise<{

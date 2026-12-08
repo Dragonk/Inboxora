@@ -62,18 +62,19 @@ export async function runOneSyncHint(hint: ClaimedSyncHint): Promise<'ran' | 'de
     if (!outcome.ran) {
       // Not a failure the provider can fix: integrations are off for this installation, or the provider is
       // not configured. Keep the hint short-lived so turning the feature back on picks the work up.
-      await failSyncHint({ hintId: hint.id, code: outcome.reason ?? 'SYNC_NOT_RUN', retryDelayMs: 60_000 });
+      await failSyncHint({ hintId: hint.id, owner: hint.claimOwner, code: outcome.reason ?? 'SYNC_NOT_RUN', retryDelayMs: 60_000 });
       return 'deferred';
     }
-    await completeSyncHint(hint.id);
+    await completeSyncHint({ hintId: hint.id, owner: hint.claimOwner });
     return 'ran';
   } catch (error) {
     if (isConcurrentSync(error)) {
-      await failSyncHint({ hintId: hint.id, code: 'SYNC_IN_FLIGHT', retryDelayMs: 15_000 });
+      await failSyncHint({ hintId: hint.id, owner: hint.claimOwner, code: 'SYNC_IN_FLIGHT', retryDelayMs: 15_000 });
       return 'deferred';
     }
     await failSyncHint({
       hintId: hint.id,
+      owner: hint.claimOwner,
       code: (error as { code?: string } | null)?.code ?? 'SYNC_FAILED',
       retryDelayMs: hintRetryDelayMs(error),
     });

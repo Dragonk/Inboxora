@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../utils/api.ts';
 import { toAppError } from '../utils/errors.ts';
 
@@ -65,6 +65,12 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
   const [notice, setNotice] = useState<string | null>(null);
   const [duplicate, setDuplicate] = useState<DuplicateInfo | null>(null);
   const [deviceFlow, setDeviceFlow] = useState<{ flowId?: string; userCode?: string; verificationUri?: string } | null>(null);
+  // The poll must stop when the dialog closes, not only when an answer arrives.
+  const devicePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(() => () => {
+    if (devicePollRef.current) clearInterval(devicePollRef.current);
+    devicePollRef.current = null;
+  }, []);
 
   const microsoft = status?.microsoft;
   const google = status?.google;
@@ -128,15 +134,18 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
           const result = await api.pollProviderMsDeviceFlow(String(data.flowId)) as { status?: string };
           if (result.status === 'pending') return;
           clearInterval(poll);
+          devicePollRef.current = null;
           setDeviceFlow(null);
           if (result.status === 'success') await finishAdd('microsoft');
           else setError(t('admin.accounts.addAccountFlow.authorizationFailed'));
         } catch {
           clearInterval(poll);
+          devicePollRef.current = null;
           setDeviceFlow(null);
           setError(t('admin.accounts.addAccountFlow.authorizationFailed'));
         }
       }, intervalMs);
+      devicePollRef.current = poll;
     } catch (caught) {
       setError(toAppError(caught).message);
     } finally {

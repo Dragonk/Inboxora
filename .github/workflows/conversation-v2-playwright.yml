@@ -36,14 +36,14 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.changes.outputs.source_sha }}
       - name: Assert exact tested source
         env:
           SOURCE_SHA: ${{ needs.changes.outputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
           cache: npm
@@ -73,7 +73,7 @@ jobs:
             --project=chromium-mobile-390 \
             --project=chromium-mobile \
             --project=chromium-mobile-landscape
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: playwright-shard-${{ matrix.shard }}-${{ github.run_id }}
@@ -105,11 +105,11 @@ jobs:
             test "$SHARDS_RESULT" = skipped
           fi
           printf '%s\n' "$REASON" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: needs.changes.outputs.run_browser_e2e == 'true'
         with:
           ref: ${{ needs.changes.outputs.source_sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         if: needs.changes.outputs.run_browser_e2e == 'true'
         with:
           node-version: '22'
@@ -119,7 +119,7 @@ jobs:
         if: needs.changes.outputs.run_browser_e2e == 'true'
         working-directory: frontend
         run: npm ci --ignore-scripts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: needs.changes.outputs.run_browser_e2e == 'true'
         with:
           pattern: playwright-shard-*-${{ github.run_id }}
@@ -132,7 +132,7 @@ jobs:
           test "$(find all-blob-reports -name '*.zip' | wc -l)" -eq 4
           cd frontend
           npx playwright merge-reports --reporter=html ../all-blob-reports
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: needs.changes.outputs.run_browser_e2e == 'true'
         with:
           name: conversation-v2-playwright-${{ github.run_id }}

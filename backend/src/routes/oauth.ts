@@ -262,7 +262,8 @@ router.post('/microsoft/device', async (req: Request, res: Response) => {
 });
 
 // Step 2: poll for token — called repeatedly by the frontend until resolved.
-router.get('/microsoft/device/poll', async (req: Request, res: Response) => {
+// POST: polling reaches the provider and can create a connection, so it is not a safe read.
+router.post('/microsoft/device/poll', async (req: Request, res: Response) => {
   if (!req.session?.userId) return res.status(401).json({ error: 'Not authenticated' });
   // Prefer the flow the client names; fall back to the user's own pending flow so a client that predates
   // the flow id keeps working. Either way the entry must belong to this session's user.

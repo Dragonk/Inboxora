@@ -67,6 +67,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         flushCookies();
+        InboxoraNativePlugin.clearSessionReady();
         super.onDestroy();
     }
 
@@ -105,10 +106,9 @@ public class MainActivity extends BridgeActivity {
         Uri data = intent.getData();
         if (InboxoraNativePlugin.isPrivilegedNativeAction(action)
             && !InboxoraNativePlugin.isTrustedNativeIntent(this, intent)) return;
+        // Custom-scheme links are unauthenticated by nature; only the route host is
+        // considered for the replay guard. InboxoraDeepLink decides what is accepted.
         String route = data == null ? null : data.getHost();
-        if (data != null && (route == null || route.isEmpty())) {
-            route = data.getPath() == null ? "" : data.getPath().replaceFirst("^/", "");
-        }
         // Repeated launcher taps are new navigation requests. Notification mutations
         // still retain the existing replay guard, after the native intent is authenticated.
         if (InboxoraNativePlugin.isRepeatableLaunch(action, data == null ? null : data.getScheme(), route)) {
@@ -151,24 +151,26 @@ public class MainActivity extends BridgeActivity {
             return;
         }
 
-        if (Intent.ACTION_VIEW.equals(action) && data != null && "inboxora".equalsIgnoreCase(data.getScheme())) {
-            if ("compose".equalsIgnoreCase(route)) {
+        if (Intent.ACTION_VIEW.equals(action) && data != null) {
+            InboxoraDeepLink.Route deepLinkRoute = InboxoraDeepLink.routeFor(data.toString());
+            if (deepLinkRoute == InboxoraDeepLink.Route.COMPOSE) {
                 InboxoraNativePlugin.sendComposeAction();
                 return;
             }
 
-            if ("calendar".equalsIgnoreCase(route) || "contacts".equalsIgnoreCase(route)) {
-                InboxoraNativePlugin.sendNavigationAction(route.toLowerCase(java.util.Locale.ROOT));
+            if (deepLinkRoute == InboxoraDeepLink.Route.CALENDAR || deepLinkRoute == InboxoraDeepLink.Route.CONTACTS) {
+                InboxoraNativePlugin.sendNavigationAction(deepLinkRoute.host);
                 return;
             }
 
-            if ("sync".equalsIgnoreCase(route)) {
+            if (deepLinkRoute == InboxoraDeepLink.Route.SYNC) {
                 InboxoraNativePlugin.sendSyncAction();
                 return;
             }
         }
 
-        if ((Intent.ACTION_SENDTO.equals(action) || Intent.ACTION_VIEW.equals(action)) && data != null && "mailto".equalsIgnoreCase(data.getScheme())) {
+        if ((Intent.ACTION_SENDTO.equals(action) || Intent.ACTION_VIEW.equals(action))
+            && data != null && InboxoraDeepLink.isAllowedMailto(data.toString())) {
             InboxoraNativePlugin.sendMailtoAction(data);
         }
     }

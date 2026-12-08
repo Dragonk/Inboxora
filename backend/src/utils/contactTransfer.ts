@@ -50,7 +50,10 @@ function csvType(value: unknown): string {
 }
 
 function vcardEscape(value: unknown): string {
-  return String(value ?? '').replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll(';', '\\;').replaceAll(',', '\\,');
+  // RFC 6350 escapes a line break as \n: a raw CR would break the vCard line
+  // structure, so CRLF (and a lone CR) are normalised before escaping.
+  return String(value ?? '').replaceAll('\r\n', '\n').replaceAll('\r', '\n')
+    .replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll(';', '\\;').replaceAll(',', '\\,');
 }
 
 export function contactsToGoogleCsv(contacts: ContactRecord[]): string {

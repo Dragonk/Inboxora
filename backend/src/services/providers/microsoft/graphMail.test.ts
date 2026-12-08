@@ -230,6 +230,7 @@ describe('projecting a Graph message onto the local row', () => {
     from: { emailAddress: { name: 'Ada Lovelace', address: 'ada@contoso.test' } },
     toRecipients: [{ emailAddress: { address: 'sam@contoso.test' } }, { emailAddress: { address: '' } }],
     ccRecipients: [{ emailAddress: { name: 'Grace', address: 'grace@contoso.test' } }],
+    bccRecipients: [{ emailAddress: { address: 'hidden@contoso.test' } }],
     replyTo: [{ emailAddress: { address: 'replies@contoso.test' } }],
     changeKey: 'change-1',
   };
@@ -254,6 +255,7 @@ describe('projecting a Graph message onto the local row', () => {
     // A recipient without an address is dropped rather than stored as blank.
     expect(local?.toAddresses).toEqual([{ name: null, address: 'sam@contoso.test' }]);
     expect(local?.ccAddresses).toEqual([{ name: 'Grace', address: 'grace@contoso.test' }]);
+    expect(local?.bccAddresses).toEqual([{ name: null, address: 'hidden@contoso.test' }]);
     expect(local?.replyTo).toEqual([{ name: null, address: 'replies@contoso.test' }]);
   });
 
