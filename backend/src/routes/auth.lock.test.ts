@@ -144,3 +144,29 @@ describe('the lock PIN', () => {
     );
   });
 });
+
+describe('removing the lock PIN', () => {
+  const remove = (body: Record<string, unknown> = {}) => fetch(`${base}/api/auth/lock-pin`, {
+    method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  it('requires a session', async () => {
+    session = {};
+    expect((await remove()).status).toBe(401);
+  });
+
+  it('is a no-op when no PIN is stored', async () => {
+    query.mockResolvedValue({ rows: [{ lock_pin_hash: null }] });
+    const response = await remove();
+    expect(await response.json()).toEqual({ ok: true });
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining('UPDATE users SET lock_pin_hash = NULL'), expect.anything());
+  });
+
+  it('requires the current PIN before clearing one', async () => {
+    query.mockResolvedValue({ rows: [{ lock_pin_hash: bcrypt.hashSync('1234', 4) }] });
+    expect((await remove()).status).toBe(403);
+    expect((await remove({ currentPin: '0000' })).status).toBe(403);
+    expect((await remove({ currentPin: '1234' })).status).toBe(200);
+    expect(query).toHaveBeenCalledWith('UPDATE users SET lock_pin_hash = NULL WHERE id = $1', ['user-1']);
+  });
+});
