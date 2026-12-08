@@ -26,7 +26,8 @@ async function totpLimiter(req: Request, res: Response, next: NextFunction) {
 }
 
 // GET /api/totp/setup — generate a new TOTP secret and QR code
-router.get('/setup', async (req: Request, res: Response) => {
+// POST: setup writes a pending secret into the session and generates one.
+router.post('/setup', async (req: Request, res: Response) => {
   const userResult = await query<{ username: string; totp_enabled?: boolean }>('SELECT username, totp_enabled FROM users WHERE id = $1', [req.session.userId]);
   const user = userResult.rows[0];
   if (user?.totp_enabled) {

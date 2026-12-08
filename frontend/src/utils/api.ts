@@ -262,14 +262,14 @@ export const api = {
 
   // TOTP / 2FA
   totp: {
-    setup: () => request('GET', '/totp/setup'),
+    setup: () => request('POST', '/totp/setup'),
     enable: (code: string) => request('POST', '/totp/enable', { code }),
     disable: (password: string) => request('POST', '/totp/disable', { password }),
     cancel: () => request('POST', '/totp/cancel'),
     challenge: (code: string, rememberDevice: boolean) => request('POST', '/auth/2fa/challenge', { code, rememberDevice }),
     sendEmailOtp: () => request('POST', '/auth/2fa/send-email-otp'),
     verifyEmailOtp: (code: string, rememberDevice: boolean) => request('POST', '/auth/2fa/verify-email-otp', { code, rememberDevice }),
-    enrollmentSetup: () => request('GET', '/auth/2fa/enrollment/setup'),
+    enrollmentSetup: () => request('POST', '/auth/2fa/enrollment/setup'),
     enrollmentEnable: (code: string) => request('POST', '/auth/2fa/enrollment/enable', { code }),
   },
 
@@ -463,7 +463,7 @@ export const api = {
     // The flow id names which pending flow to poll: a second start for another mailbox must not make
     // the first one unobservable.
     const suffix = flowId ? `?flowId=${encodeURIComponent(flowId)}` : '';
-    const res = await fetch(`/oauth/microsoft/device/poll${suffix}`, { credentials: 'include' });
+    const res = await fetch(`/oauth/microsoft/device/poll${suffix}`, { method: 'POST', credentials: 'include', headers: { [CSRF_HEADER]: 'XMLHttpRequest' } });
     return res.json();
   },
   // The provider (Graph) connection via device code: a public client, so it needs neither a secret nor
