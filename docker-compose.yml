@@ -155,6 +155,40 @@ services:
       start_period: 10s
     networks:
       - mailflow
+
+  # ── Caddy (automatic HTTPS via Let's Encrypt — production only) ──────────────
+  # Use docker-compose.https.yml to avoid the port conflict with the frontend:
+  #   docker compose -f docker-compose.yml -f docker-compose.https.yml --profile https up -d --build
+  # Requires DOMAIN, ACME_EMAIL, and APP_URL to be set in .env, and ports 80/443 to be open.
+  # Caddy verifies the frontend certificate (see FRONTEND_TLS_* in the Caddyfile).
+  caddy:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    container_name: mailflow-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      FRONTEND_TLS_MODE: ${FRONTEND_TLS_MODE:-verify}
+      FRONTEND_TLS_CA_CERT: ${FRONTEND_TLS_CA_CERT:-/etc/caddy/certs/cert.pem}
+      FRONTEND_TLS_SERVER_NAME: ${FRONTEND_TLS_SERVER_NAME:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The frontend certificate (and optionally its CA) for the verified hop.
+      - ./certs:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+    networks:
+      - mailflow
+
 volumes:
   postgres_data:
   redis_data:
