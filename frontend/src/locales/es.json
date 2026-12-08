@@ -855,7 +855,10 @@
       "mfaSsoLockedNotice": "La aplicación de MFA no es aplicable cuando el inicio de sesión con contraseña está desactivado. Los usuarios se autentican a través de SSO, que gestiona sus propios requisitos de MFA.",
       "recoveryEmailTitle": "Correo de recuperación",
       "recoveryEmailDesc": "Reciba un código de inicio de sesión por correo si pierde acceso a su aplicación de autenticación.",
-      "recoveryEmailPh": "tu@correo.com"
+      "recoveryEmailPh": "tu@correo.com",
+      "recoveryCredentialCurrent": "Contraseña actual",
+      "recoveryCredentialTotp": "Código de doble factor",
+      "recoveryPending": "Enlace de confirmación enviado a {{email}}. La dirección se activará cuando lo abras."
     },
     "shortcuts": {
       "title": "Atajos de teclado",
@@ -2274,6 +2277,8 @@
     "workDaysDescription": "Días que se muestran como laborables en las vistas de semana y semana laboral.",
     "workHoursStartDescription": "Primera hora del resaltado de la jornada laboral.",
     "workHoursEndDescription": "Última hora del resaltado de la jornada laboral.",
+    "workHoursInvalid": "El horario laboral debe terminar después de empezar.",
+    "workHoursSaveFailed": "No se pudo guardar el horario laboral. Se restauró el rango anterior.",
     "defaultInviteAccount": "Remitente predeterminado de las invitaciones",
     "defaultInviteAccountNone": "Sin predeterminado — elegir por evento",
     "defaultInviteAccountDescription": "La cuenta o el alias preseleccionado al invitar a participantes a un evento.",
@@ -3011,5 +3016,14 @@
     "savePermissions": "Guardar permisos",
     "permissionsSaved": "Permisos de la integración actualizados.",
     "operationsDescription": "Las operaciones MCP recientes aparecen aquí para revisión y diagnóstico."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Confirmando el correo de recuperación…",
+    "workingDesc": "Esto tarda un momento.",
+    "doneTitle": "Correo de recuperación confirmado",
+    "doneDesc": "Tu correo de recuperación está activo. Puedes recibir allí códigos de acceso y restablecer tu contraseña.",
+    "errorTitle": "No se pudo confirmar el correo de recuperación",
+    "errorDesc": "El enlace no es válido o ha caducado. Solicita uno nuevo en los ajustes.",
+    "backToLogin": "Volver al inicio de sesión"
   }
 }

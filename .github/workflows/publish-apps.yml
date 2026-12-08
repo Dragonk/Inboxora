@@ -30,11 +30,11 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       tag: ${{ steps.source.outputs.tag }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.version || github.ref }}
           fetch-depth: 0
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
       - name: Verify tag and app versions before using signing keys
@@ -61,7 +61,7 @@ jobs:
       - name: Preserve repository LF bytes on native runners
         shell: bash
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.source.outputs.sha }}
 
@@ -71,7 +71,7 @@ jobs:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
@@ -164,7 +164,7 @@ jobs:
         run: node packages/scripts/rename-linux-artifacts.cjs
 
       - name: Upload Electron artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: inboxora-electron-${{ matrix.os }}
           if-no-files-found: error
@@ -183,7 +183,7 @@ jobs:
       - name: Preserve repository LF bytes on native runners
         shell: bash
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.source.outputs.sha }}
 
@@ -192,13 +192,13 @@ jobs:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "21"
@@ -272,7 +272,7 @@ jobs:
         run: find packages/android/app/build -maxdepth 6 -type f | sort || true
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: inboxora-android
           if-no-files-found: error
@@ -294,7 +294,7 @@ jobs:
       # the release identity, and that key lives in the repository. This must run before
       # the artifacts are downloaded: checkout cleans the workspace.
       - name: Checkout the documented release key
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.source.outputs.sha }}
           sparse-checkout: docs/keys
@@ -311,7 +311,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
@@ -368,7 +368,7 @@ jobs:
           printf 'Signed %s artifact checksum(s).\n' "$(wc -l < signed/SHA256SUMS)"
 
       - name: Publish release files
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.source.outputs.tag }}
           # Promote the release only after container + native artifacts are verified.

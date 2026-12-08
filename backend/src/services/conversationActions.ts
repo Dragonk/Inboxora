@@ -186,7 +186,7 @@ async function archiveRows(client: DbClient, rows: ConversationRow[], userId: st
   const providerResult = await movePhysicalRowsWithProvider(client, rows, destinations, imapManager);
   const changed: ActionRow[] = [];
 
-  const unmappedDeletes: { row: any, destination: any }[] = [];
+  const unmappedDeletes: { row: (typeof providerResult.moved)[number]; destination: { path: string; special_use: string | null } }[] = [];
   const deleteIds: string[] = [];
 
   const updateIds: string[] = [];

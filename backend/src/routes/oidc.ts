@@ -798,12 +798,20 @@ oidcBrowserRouter.get('/:slug/callback', async (req, res) => {
         await client.query('SELECT pg_advisory_xact_lock(7936352)');
         // Reuse existing account if username (email) already taken
         const existingUser = await client.query(
-          'SELECT id, username, is_admin FROM users WHERE username = $1',
+          'SELECT id, username, is_admin, password_hash FROM users WHERE username = $1',
           [email.toLowerCase()]
         );
         const adminFromClaim = resolveAdminFromClaim(payload, provider);
         let user;
         if (existingUser.rows.length) {
+          if (existingUser.rows[0].password_hash) {
+            // The address may belong to whoever registered it first, and local
+            // registration does not prove ownership. Linking an SSO identity into
+            // such an account would hand it to the SSO user (or the reverse), so
+            // the owner must sign in locally and link it explicitly.
+            await client.query('ROLLBACK');
+            return oidcError(res, 'login', 'An account with this address already exists. Sign in with your password before using single sign-on.');
+          }
           user = existingUser.rows[0];
           // Evaluate admin status from group claim on first SSO link (if configured)
           if (adminFromClaim !== null && adminFromClaim !== user.is_admin) {

@@ -154,6 +154,57 @@ describe('sendDavWrite forwards the HTTP preconditions to the source', () => {
       .toEqual({ kind: 'outcome_unknown', code: 'MUTATION_OUTCOME_UNKNOWN' });
   });
 
+  it('refuses a write to an origin other than the collection before sending credentials', async () => {
+    // Same host, different port: if the write were attempted it would be a
+    // connection failure (retryable), so the permanent refusal proves the href
+    // was rejected before any request - and any Authorization header - left.
+    const dead = createServer();
+    await new Promise<void>(resolve => { dead.listen(0, '127.0.0.1', resolve); });
+    const deadBase = `http://127.0.0.1:${listeningPort(dead)}`;
+    await new Promise<void>(resolve => dead.close(() => resolve()));
+    reset(204);
+    const attempt = await sendDavWrite({
+      method: 'PUT', href: `${deadBase}/calendars/user/work/evil.ics`, source: source(), headers: {}, body: 'x',
+    });
+    expect(attempt.disposition).toEqual({ kind: 'permanent', code: 'VALIDATION_ERROR' });
+    expect(recorded).toHaveLength(0);
+  });
+
+  it('follows a method-preserving redirect only while it stays on the collection origin', async () => {
+    recorded = [];
+    let redirected = false;
+    respond = res => {
+      if (!redirected) {
+        redirected = true;
+        res.statusCode = 307;
+        res.setHeader('Location', `${base}/calendars/user/work/moved.ics`);
+        res.end();
+        return;
+      }
+      res.statusCode = 204;
+      res.end();
+    };
+    const attempt = await sendDavWrite({
+      method: 'PUT', href: `${base}/calendars/user/work/e3.ics`, source: source(), headers: {}, body: 'x',
+    });
+    expect(attempt.disposition).toEqual({ kind: 'committed' });
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1].method).toBe('PUT');
+
+    // A redirect pointing off-origin is refused instead of replayed.
+    recorded = [];
+    respond = res => {
+      res.statusCode = 307;
+      res.setHeader('Location', 'https://evil.example/steal');
+      res.end();
+    };
+    const refused = await sendDavWrite({
+      method: 'PUT', href: `${base}/calendars/user/work/e4.ics`, source: source(), headers: {}, body: 'x',
+    });
+    expect(refused.disposition).toEqual({ kind: 'permanent', code: 'VALIDATION_ERROR' });
+    expect(recorded).toHaveLength(1);
+  });
+
   it('treats a refused connection as retryable, because nothing was delivered', async () => {
     // Bind and immediately close a port so the connect is refused rather than left hanging.
     const dead = createServer();

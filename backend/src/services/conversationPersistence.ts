@@ -467,7 +467,7 @@ export async function _upsertConversationCopyWithClient(
 
       if (missingReferences.length > 0) {
         const values = [];
-        const queryParams: any[] = [hydrated.userId, hydrated.accountId, logical.id];
+        const queryParams: unknown[] = [hydrated.userId, hydrated.accountId, logical.id];
         let offset = 4;
 
         for (const ref of missingReferences) {

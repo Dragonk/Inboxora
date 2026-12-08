@@ -54,7 +54,7 @@ test('native runners preserve generated LF assets and validate pinned source rat
   for(const name of ['desktop','android']) {
     const job=apps.split(`  ${name}:\n`)[1].split('\n  release:')[0];
     const policy=job.indexOf('git config --global core.autocrlf false');
-    const checkout=job.indexOf('uses: actions/checkout@v6');
+    const checkout=job.indexOf('uses: actions/checkout@');
     assert.ok(policy>=0 && checkout>policy,name);
     assert.match(job,/SOURCE_SHA: \$\{\{ needs.source.outputs.sha \}\}/);
     assert.match(job,/test "\$\(git rev-parse HEAD\)" = "\$SOURCE_SHA"/);

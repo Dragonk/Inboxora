@@ -567,7 +567,10 @@
       "mfaSsoLockedNotice": "Wymuszanie MFA nie ma zastosowania, gdy logowanie hasłem jest wyłączone. Użytkownicy uwierzytelniają się przez SSO, które zarządza własnymi wymaganiami MFA.",
       "recoveryEmailTitle": "Adres e-mail do odzyskiwania",
       "recoveryEmailDesc": "Odbierz kod logowania pocztą e-mail, jeśli utracisz dostęp do aplikacji uwierzytelniającej.",
-      "recoveryEmailPh": "twoj@e-mail.com"
+      "recoveryEmailPh": "twoj@e-mail.com",
+      "recoveryCredentialCurrent": "Obecne hasło",
+      "recoveryCredentialTotp": "Kod dwuskładnikowy",
+      "recoveryPending": "Link potwierdzający wysłano na {{email}}. Adres zacznie działać po jego otwarciu."
     },
     "privacy": {
       "title": "Prywatność",
@@ -2256,6 +2259,8 @@
     "workDaysDescription": "Dni pokazywane jako dni robocze w widoku tygodnia i tygodnia roboczego.",
     "workHoursStartDescription": "Pierwsza godzina podświetlenia dnia roboczego.",
     "workHoursEndDescription": "Ostatnia godzina podświetlenia dnia roboczego.",
+    "workHoursInvalid": "Godziny pracy muszą kończyć się po ich rozpoczęciu.",
+    "workHoursSaveFailed": "Nie udało się zapisać godzin pracy. Przywrócono poprzedni zakres.",
     "defaultInviteAccount": "Domyślna skrzynka nadawcy zaproszeń",
     "defaultInviteAccountNone": "Brak domyślnej — wybieraj przy wydarzeniu",
     "defaultInviteAccountDescription": "Konto lub alias wybierany domyślnie przy zapraszaniu uczestników wydarzenia.",
@@ -3011,5 +3016,14 @@
     "savePermissions": "Zapisz uprawnienia",
     "permissionsSaved": "Uprawnienia integracji zostały zaktualizowane.",
     "operationsDescription": "Ostatnie operacje MCP są widoczne tutaj do kontroli i diagnostyki."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Potwierdzanie adresu zapasowego…",
+    "workingDesc": "To chwilę potrwa.",
+    "doneTitle": "Adres zapasowy potwierdzony",
+    "doneDesc": "Twój adres zapasowy jest aktywny. Możesz na niego otrzymywać kody logowania i resetować hasło.",
+    "errorTitle": "Nie udało się potwierdzić adresu zapasowego",
+    "errorDesc": "Link jest nieprawidłowy lub wygasł. Poproś o nowy w ustawieniach.",
+    "backToLogin": "Powrót do logowania"
   }
 }

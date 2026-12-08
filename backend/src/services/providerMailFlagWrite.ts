@@ -1,5 +1,6 @@
 import type { EmailAccountRow } from './imapManager.js';
-import { enqueueMailFlagIntent, enqueueMailFlagIntents, processMailFlagIntent } from './mailFlagState.js';
+import { query } from './db.js';
+import { enqueueMailFlagIntent, enqueueMailFlagIntentIfAbsent, enqueueMailFlagIntents, processMailFlagIntent } from './mailFlagState.js';
 import type { MailFlagOutcome, MailFlagIntentInput, MailFlagPorts } from './mailFlagState.js';
 export interface ImapFlagPort {
     pluginFacade?: unknown;
@@ -87,6 +88,52 @@ export async function pushGraphMessageFlag(options: NativeOptions): Promise<Mail
 }
 export async function pushGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome> {
     return pushProviderMessageFlag({ ...options, uid: 0, folder: '', manager: nativePort });
+}
+/**
+ * Retry the flag intent the journal already holds instead of reserving a new generation.
+ *
+ * A cleanup retry (the wakeup record could not be deleted after its unread write)
+ * must not enqueue again: a new generation would override a later user action such as
+ * marking the message read. A terminal row is reported by its settled outcome rather
+ * than as pending, so a failed write is not mistaken for durable work. Returns null
+ * when no intent exists, so the caller can enqueue only when the earlier write was
+ * never persisted.
+ */
+export async function resumeGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome | null> {
+    const existing = await query<{ status: string; code: string | null }>(
+        'SELECT status, code FROM mail_flag_intents WHERE message_id = $1 AND flag = $2',
+        [options.messageId, options.flag],
+    );
+    const row = existing.rows[0];
+    if (!row) return null;
+    if (row.status === 'confirmed') return { status: 'confirmed' };
+    // A reconciled write is settled successfully: the provider state already
+    // matches the intent. Report it as processMailFlagIntent does, not as a
+    // permanent rejection, or cleanup would keep the record forever.
+    if (row.status === 'reconciled') return { status: 'outcome_unknown', code: row.code ?? 'RECONCILED_PROVIDER_STATE' };
+    if (!['pending', 'writing', 'readback'].includes(row.status)) {
+        return { status: 'permanent', ...(row.code ? { code: row.code } : {}) };
+    }
+    return processMailFlagIntent(options.messageId, options.flag, { manager: nativePort });
+}
+/**
+ * Persist the recovery unread write only when the journal has no intent for it,
+ * then process it.
+ *
+ * Recovery must not reserve a newer generation: if a user read committed after
+ * the caller's lookup, an upsert would replace it with an unread write. Inserting
+ * if absent leaves that row alone and resumes it instead.
+ */
+export async function recoverGmailMessageFlag(options: NativeOptions): Promise<MailFlagOutcome> {
+    const intent = await enqueueMailFlagIntentIfAbsent({
+        userId: options.userId,
+        accountId: options.accountId,
+        messageId: options.messageId,
+        flag: options.flag,
+        value: options.value,
+    });
+    if (!intent) return await resumeGmailMessageFlag(options) ?? { status: 'permanent', code: 'RESOURCE_NOT_FOUND' };
+    return processMailFlagIntent(intent.message_id, intent.flag, { manager: nativePort }, intent.generation);
 }
 export function mailFlagResponse(outcomes: Array<MailFlagOutcome & {
     id: string;

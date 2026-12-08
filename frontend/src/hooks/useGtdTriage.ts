@@ -344,10 +344,14 @@ export function useGtdTriage() {
       case 'forward': {
         try {
           const message = await resolveContextMenuMessage(thread, 'gtdSidebar', api.resolveMessage);
+          // Resolving the message can take a while: the composer belongs to the session that asked.
+          const epochAtOpen = useStore.getState().authEpoch;
+          const isStale = () => useStore.getState().authEpoch !== epochAtOpen;
           if (action === 'forward') {
             await openForwardFromMessage(message, {
               openCompose,
               getMessageBody: api.getMessageBody,
+              isStale,
             });
           } else {
             await openReplyFromMessage(message, {
@@ -355,6 +359,7 @@ export function useGtdTriage() {
               openCompose,
               getMessageBody: api.getMessageBody,
               replyAll: action === 'replyAll',
+              isStale,
             });
           }
         } catch (err) {

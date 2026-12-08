@@ -855,7 +855,10 @@
       "mfaSsoLockedNotice": "L'applicazione MFA non è applicabile quando l'accesso con password è disabilitato. Gli utenti si autenticano tramite SSO, che gestisce i propri requisiti MFA.",
       "recoveryEmailTitle": "Email di recupero",
       "recoveryEmailDesc": "Ricevi un codice di accesso via email se perdi l’accesso alla tua app di autenticazione.",
-      "recoveryEmailPh": "tua@email.it"
+      "recoveryEmailPh": "tua@email.it",
+      "recoveryCredentialCurrent": "Password attuale",
+      "recoveryCredentialTotp": "Codice a due fattori",
+      "recoveryPending": "Link di conferma inviato a {{email}}. L’indirizzo diventa attivo dopo l’apertura."
     },
     "shortcuts": {
       "title": "Scorciatoie da tastiera",
@@ -2274,6 +2277,8 @@
     "workDaysDescription": "Giorni mostrati come lavorativi nelle viste settimana e settimana lavorativa.",
     "workHoursStartDescription": "Prima ora dell'evidenziazione della giornata lavorativa.",
     "workHoursEndDescription": "Ultima ora dell'evidenziazione della giornata lavorativa.",
+    "workHoursInvalid": "L'orario di lavoro deve terminare dopo l'inizio.",
+    "workHoursSaveFailed": "Impossibile salvare l'orario di lavoro. È stato ripristinato l'intervallo precedente.",
     "defaultInviteAccount": "Mittente predefinito degli inviti",
     "defaultInviteAccountNone": "Nessun predefinito — scegli per evento",
     "defaultInviteAccountDescription": "L’account o l’alias preselezionato quando inviti partecipanti a un evento.",
@@ -3011,5 +3016,14 @@
     "savePermissions": "Salva autorizzazioni",
     "permissionsSaved": "Autorizzazioni dell’integrazione aggiornate.",
     "operationsDescription": "Le operazioni MCP recenti sono mostrate qui per controllo e diagnostica."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Conferma dell’email di recupero…",
+    "workingDesc": "Ci vuole un momento.",
+    "doneTitle": "Email di recupero confermata",
+    "doneDesc": "La tua email di recupero è attiva. Puoi ricevere lì i codici di accesso e reimpostare la password.",
+    "errorTitle": "Impossibile confermare l’email di recupero",
+    "errorDesc": "Il link non è valido o è scaduto. Richiedine uno nuovo nelle impostazioni.",
+    "backToLogin": "Torna all’accesso"
   }
 }

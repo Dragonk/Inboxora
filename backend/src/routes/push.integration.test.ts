@@ -67,9 +67,9 @@ describe.skipIf(!enabled)('push device registry with PostgreSQL', () => {
     expect(body.deviceToken).toMatch(/^mf_push_[0-9a-f-]{36}\./);
 
     const stored = (await query<{ endpoint: string; token_hash: string }>('SELECT endpoint, token_hash FROM push_devices WHERE user_id=$1 AND device_id=$2', [ownerId, 'device-1'])).rows[0];
-    // The live transport has no endpoint: only an empty encrypted blob + the
-    // bcrypt hash of the device token are stored.
-    expect(stored.endpoint.startsWith('enc:v1:')).toBe(true);
+    // The live transport has no endpoint: the column stays empty and only the
+    // bcrypt hash of the device token is stored.
+    expect(stored.endpoint).toBe('');
     expect(stored.token_hash).not.toContain(body.deviceToken);
 
     // The device token authenticates the native background API.
@@ -144,6 +144,9 @@ describe.skipIf(!enabled)('push device registry with PostgreSQL', () => {
 
   it('counts a live device as delivered over its own socket (no provider send)', async () => {
     sessions.userId = ownerId;
+    // Earlier cases leave their own live devices behind; this case counts the
+    // sockets one dispatch reaches, so start from a known registry.
+    await query('DELETE FROM push_devices WHERE user_id=$1', [ownerId]);
     const { response, body } = await register('live-device');
     expect(response.status).toBe(201);
     expect(body.deviceToken).toMatch(/^mf_push_/);

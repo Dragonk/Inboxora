@@ -19,6 +19,8 @@ export { GRAPH_UPLOAD_SESSION_FILE_MAX_BYTES };
 export const GRAPH_UPLOAD_CHUNK_ALIGNMENT = 320 * 1024;
 const CHUNK_BYTES = GRAPH_UPLOAD_CHUNK_ALIGNMENT * 4;
 const MAX_CHUNK_ATTEMPTS = 3;
+// A stalled chunk must not hang the whole send: each request carries its own deadline.
+const CHUNK_TIMEOUT_MS = 60_000;
 
 export type GraphAttachmentStrategy = 'direct' | 'upload_session' | 'too_large';
 
@@ -150,6 +152,7 @@ export async function uploadAttachmentChunks(
           'content-range': `bytes ${offset}-${end}/${total}`,
         },
         body: chunk,
+        signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
       });
     } catch (caught) {
       attempts += 1;
