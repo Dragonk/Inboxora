@@ -6,6 +6,7 @@ vi.mock('../index.js', () => ({
     updateSyncIntervalForUser: vi.fn(),
     updateFolderSyncIntervalForUser: vi.fn(),
     connectAllForUser: vi.fn(),
+    disconnectUser: vi.fn(),
   },
 }));
 vi.mock('../services/encryption.js', () => ({
