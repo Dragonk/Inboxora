@@ -22,13 +22,34 @@ required; there is no application version bump.
 
 ## SSRF host validation
 
-Outbound fetches (mail unsubscribe links, calendar subscriptions, CardDAV discovery, web push)
-now resolve IPv6 addresses numerically before deciding whether a host is private: mapped,
-compatible, NAT64, ULA, link-local, multicast, Teredo and 6to4 forms that carried a loopback or
-link-local IPv4 were previously accepted as public text. A DNS answer with no address is refused
-instead of falling through to the platform resolver (except where an operator explicitly allows
-private hosts), and a stored web-push endpoint is revalidated on every delivery, not only when it
-was registered.
+Outbound fetches that resolve through `resolveForConnection` (mail unsubscribe links, calendar
+subscriptions, CardDAV discovery, web-push delivery) now parse IPv6 numerically before deciding
+whether a host is private. The whole `::ffff:0:0/96` mapped range, the `::/96` compatible range, the
+NAT64 prefix `64:ff9b::/96`, ULA, link-local, multicast, the complete Teredo prefix and 6to4
+addresses embedding a private IPv4 are refused.
+
+Because those ranges are rejected as a whole, a **public** IPv4 embedded in them (for example
+`64:ff9b::808:808` or a mapped public address) is refused too. An operator whose service is
+reachable only through such a form must address it by its ordinary hostname or a direct IPv4/IPv6
+address instead.
+
+`resolveForConnection` also fails closed: a DNS answer with no address is refused instead of
+falling through to the platform resolver, except where an operator explicitly allows private
+hosts. That is specific to its callers: `validateHost` (used when a calendar source is registered)
+still accepts an empty answer, and the ICS fetch uses `safeFetch` with the system resolver, so a
+public host resolved only through `/etc/hosts` keeps working.
+
+A stored web-push endpoint is revalidated on every delivery, not only when it was registered. When
+that lookup fails, the subscription is skipped for this notification - logged as
+`Skipping push subscription <id>: endpoint host is not allowed` - and stays stored, so the next
+notification tries again; the skipped notification itself is not retried.
+
+### Validation
+
+`backend/src/services/hostValidation.test.ts` covers the numeric IPv6 forms (`::ffff:7f00:1`,
+`::ffff:a9fe:a9fe`, `::`, NAT64), the fail-closed empty DNS answer and the `allowPrivate` exception;
+`pushNotifications.test.ts` covers the pre-delivery endpoint check. The full backend suite and
+`tsc --noEmit` pass.
 
 ## Security
 
