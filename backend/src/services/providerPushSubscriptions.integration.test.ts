@@ -171,13 +171,13 @@ describeOrSkip('provider push persistence (PostgreSQL)', () => {
     await enqueueProviderSyncHint({
       userId: USER_ID, connectionId: CONNECTION_ID, provider: 'google', resourceType: 'mail', debounceMs: 0,
     });
-    const firstCompletion = await completeSyncHint(claimed[0]!.id);
+    const firstCompletion = await completeSyncHint({ hintId: claimed[0]!.id, owner: claimed[0]!.claimOwner });
     expect(firstCompletion.cleared).toBe(false);
     expect((await syncHintDiagnostics()).pending).toBe(1);
 
     const again = await claimDueSyncHints({ owner: 'test-owner' });
     expect(again).toHaveLength(1);
-    expect((await completeSyncHint(again[0]!.id)).cleared).toBe(true);
+    expect((await completeSyncHint({ hintId: again[0]!.id, owner: again[0]!.claimOwner })).cleared).toBe(true);
     expect((await syncHintDiagnostics()).pending).toBe(0);
   });
 
@@ -186,7 +186,7 @@ describeOrSkip('provider push persistence (PostgreSQL)', () => {
       userId: USER_ID, connectionId: CONNECTION_ID, provider: 'microsoft', resourceType: 'calendar', debounceMs: 0,
     });
     const [claimed] = await claimDueSyncHints({ owner: 'test-owner' });
-    await failSyncHint({ hintId: claimed!.id, code: 'PROVIDER_UNAVAILABLE', retryDelayMs: 60_000 });
+    await failSyncHint({ hintId: claimed!.id, owner: claimed!.claimOwner, code: 'PROVIDER_UNAVAILABLE', retryDelayMs: 60_000 });
 
     // Not due yet, and not gone.
     expect(await claimDueSyncHints({ owner: 'test-owner' })).toHaveLength(0);
@@ -196,6 +196,30 @@ describeOrSkip('provider push persistence (PostgreSQL)', () => {
       "UPDATE provider_sync_hints SET run_after = NOW() - INTERVAL '1 second' WHERE id = $1", [claimed!.id],
     ));
     expect(await claimDueSyncHints({ owner: 'test-owner' })).toHaveLength(1);
+  });
+
+  it('does not let an expired claim cancel the worker that took it over', async () => {
+    await enqueueProviderSyncHint({
+      userId: USER_ID, connectionId: CONNECTION_ID, provider: 'google', resourceType: 'mail', debounceMs: 0,
+    });
+    const [first] = await claimDueSyncHints({ owner: 'worker-a' });
+    // The claim passes its 10 minute expiry and another worker re-claims it.
+    await autocommit(client => client.query(
+      "UPDATE provider_sync_hints SET claimed_at = NOW() - INTERVAL '11 minutes' WHERE id = $1", [first!.id],
+    ));
+    const [second] = await claimDueSyncHints({ owner: 'worker-b' });
+    expect(second?.claimOwner).toBe('worker-b');
+
+    // The stale worker finishes late: it must neither delete nor release the row.
+    expect((await completeSyncHint({ hintId: first!.id, owner: first!.claimOwner })).cleared).toBe(false);
+    await failSyncHint({ hintId: first!.id, owner: first!.claimOwner, code: 'STALE', retryDelayMs: 60_000 });
+
+    const row = await autocommit(client => client.query(
+      'SELECT claim_owner, last_error_code FROM provider_sync_hints WHERE id = $1', [first!.id],
+    ));
+    expect(row.rows[0]).toEqual({ claim_owner: 'worker-b', last_error_code: null });
+
+    expect((await completeSyncHint({ hintId: second!.id, owner: second!.claimOwner })).cleared).toBe(true);
   });
 
   it('drops every hint for a connection that was disconnected', async () => {

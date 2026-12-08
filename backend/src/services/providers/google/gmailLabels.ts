@@ -111,7 +111,9 @@ export function isGmailCategoryLabel(id: string): boolean {
 export function gmailLabelIsFolder(label: GmailLabel): boolean {
   if (!label.id) return false;
   if (GMAIL_FOLDER_LABELS[label.id]) return true;
-  if (label.type === 'user') return true;
+  // Only a declared system label is excluded: Gmail may omit `type`, and the
+  // interface contract reads an omitted type as a user label.
+  if (label.type !== 'system') return true;
   // A system label that is neither a known mailbox nor one of the declared
   // message attributes is not turned into a folder: doing so would present a
   // structure Gmail does not have.

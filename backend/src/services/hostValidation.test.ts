@@ -33,7 +33,7 @@ describe('validateHostLiteral', () => {
   });
 
   it('passes a valid public IPv6', () => {
-    expect(validateHostLiteral('2001:db8::1')).toBeNull();
+    expect(validateHostLiteral('2606:4700:4700::1111')).toBeNull();
   });
 
   it('returns null for null/undefined/empty', () => {
@@ -71,15 +71,29 @@ describe('validateHostLiteral', () => {
     expect(validateHostLiteral(ip)).toMatch(/private|reserved/i);
   });
 
-  // Private IPv6
+  // Private IPv6. Equivalent addresses are written in different notations on purpose:
+  // prefix checks must be numeric, not textual.
   it.each([
-    ['::1'],              // loopback
-    ['fc00::1'],          // ULA
-    ['fd12:3456::1'],     // ULA
-    ['fe80::1'],          // link-local
-    ['::ffff:127.0.0.1'], // IPv4-mapped loopback
-    ['::ffff:192.168.1.1'], // IPv4-mapped private
-    ['::ffff:10.0.0.1'],  // IPv4-mapped private
+    ['::1'],                    // loopback, compressed
+    ['0:0:0:0:0:0:0:1'],         // loopback, fully expanded
+    ['::'],                     // unspecified (connects to the loopback on Linux)
+    ['0:0:0:0:0:0:0:0'],         // unspecified, fully expanded
+    ['fc00::1'],                // ULA
+    ['fd12:3456::1'],           // ULA
+    ['fe80::1'],                // link-local
+    ['fec0::1'],                // deprecated site-local
+    ['ff02::1'],                // multicast
+    ['100::1'],                 // discard-only
+    ['2001:db8::1'],            // documentation
+    ['64:ff9b::7f00:1'],         // NAT64 well-known prefix
+    ['::ffff:127.0.0.1'],        // IPv4-mapped loopback, dotted
+    ['::ffff:7f00:1'],          // IPv4-mapped loopback, hex
+    ['0:0:0:0:0:ffff:7f00:1'],   // IPv4-mapped loopback, expanded
+    ['::ffff:192.168.1.1'],     // IPv4-mapped private
+    ['::ffff:10.0.0.1'],        // IPv4-mapped private
+    ['::ffff:a9fe:a9fe'],       // IPv4-mapped 169.254.169.254 (metadata)
+    ['::ffff:8.8.8.8'],         // the whole IPv4-mapped range is rejected
+    ['2002:7f00:1::'],          // 6to4 wrapping 127.0.0.1
   ])('blocks private IPv6 %s', ip => {
     expect(validateHostLiteral(ip)).toMatch(/private|reserved/i);
   });
@@ -87,10 +101,11 @@ describe('validateHostLiteral', () => {
   // Bracket-wrapped IPv6
   it('blocks private IPv6 in bracket notation', () => {
     expect(validateHostLiteral('[::1]')).toMatch(/private|reserved/i);
+    expect(validateHostLiteral('[::ffff:7f00:1]')).toMatch(/private|reserved/i);
   });
 
   it('passes public IPv6 in bracket notation', () => {
-    expect(validateHostLiteral('[2001:db8::1]')).toBeNull();
+    expect(validateHostLiteral('[2606:4700:4700::1111]')).toBeNull();
   });
 
   it('trims whitespace before checking', () => {
@@ -114,6 +129,11 @@ describe('validateHost', () => {
 
   it('blocks a hostname whose AAAA record resolves to a private IP', async () => {
     vi.mocked(dns.resolve6).mockResolvedValue(['fd00::1']);
+    expect(await validateHost('evil.attacker.com')).toMatch(/private|reserved/i);
+  });
+
+  it('blocks AAAA records written in an equivalent hex notation', async () => {
+    vi.mocked(dns.resolve6).mockResolvedValue(['::ffff:7f00:1', '0:0:0:0:0:0:0:1', '::']);
     expect(await validateHost('evil.attacker.com')).toMatch(/private|reserved/i);
   });
 
@@ -150,8 +170,8 @@ describe('resolveForConnection', () => {
   });
 
   it('returns the literal IP with no servername for a public IPv6', async () => {
-    const result = await resolveForConnection('2001:db8::1');
-    expect(result.host).toBe('2001:db8::1');
+    const result = await resolveForConnection('2606:4700:4700::1111');
+    expect(result.host).toBe('2606:4700:4700::1111');
     expect(result.servername).toBeNull();
   });
 
@@ -189,12 +209,14 @@ describe('resolveForConnection', () => {
     expect(dns.resolve4).not.toHaveBeenCalled();
   });
 
-  it('falls back to the original hostname when DNS fails (NXDOMAIN)', async () => {
+  it('fails closed when DNS resolution fails (NXDOMAIN)', async () => {
     vi.mocked(dns.resolve4).mockRejectedValue(new Error('NXDOMAIN'));
     vi.mocked(dns.resolve6).mockRejectedValue(new Error('NXDOMAIN'));
-    const result = await resolveForConnection('nonexistent.invalid');
-    expect(result.host).toBe('nonexistent.invalid');
-    expect(result.servername).toBeNull();
+    await expect(resolveForConnection('nonexistent.invalid')).rejects.toThrow(/resolve/i);
+  });
+
+  it('fails closed when DNS returns no addresses', async () => {
+    await expect(resolveForConnection('empty.example.com')).rejects.toThrow(/resolve/i);
   });
 
   it('trims whitespace from the hostname', async () => {

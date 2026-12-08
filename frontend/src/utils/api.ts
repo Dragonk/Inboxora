@@ -256,7 +256,9 @@ export const api = {
 
   // Recovery email (profile security)
   getRecoveryEmail: () => request('GET', '/auth/profile/recovery-email'),
-  updateRecoveryEmail: (email: string | null) => request('PATCH', '/auth/profile/recovery-email', { email }),
+  updateRecoveryEmail: (email: string | null, credential: { password?: string; totpCode?: string }) =>
+    request('PATCH', '/auth/profile/recovery-email', { email, ...credential }),
+  confirmRecoveryEmail: (token: string) => request('POST', '/auth/profile/recovery-email/confirm', { token }),
 
   // TOTP / 2FA
   totp: {

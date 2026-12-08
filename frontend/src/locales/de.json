@@ -855,7 +855,10 @@
       "mfaSsoLockedNotice": "MFA-Durchsetzung ist nicht anwendbar, wenn die Passwortanmeldung deaktiviert ist. Benutzer authentifizieren sich über SSO, das seine eigenen MFA-Anforderungen verwaltet.",
       "recoveryEmailTitle": "Wiederherstellungs-E-Mail",
       "recoveryEmailDesc": "Erhalten Sie einen Anmeldecode per E-Mail, wenn Sie den Zugang zur Authentifizierungs-App verlieren.",
-      "recoveryEmailPh": "ihre@email.de"
+      "recoveryEmailPh": "ihre@email.de",
+      "recoveryCredentialCurrent": "Aktuelles Passwort",
+      "recoveryCredentialTotp": "Zwei-Faktor-Code",
+      "recoveryPending": "Bestätigungslink an {{email}} gesendet. Die Adresse wird nach dem Öffnen des Links aktiv."
     },
     "shortcuts": {
       "title": "Tastaturkürzel",
@@ -3011,5 +3014,14 @@
     "savePermissions": "Berechtigungen speichern",
     "permissionsSaved": "Integrationsberechtigungen aktualisiert.",
     "operationsDescription": "Letzte MCP-Vorgänge werden hier zur Prüfung und Fehlerdiagnose angezeigt."
+  },
+  "recoveryEmailConfirm": {
+    "working": "Wiederherstellungsadresse wird bestätigt…",
+    "workingDesc": "Das dauert einen Moment.",
+    "doneTitle": "Wiederherstellungsadresse bestätigt",
+    "doneDesc": "Deine Wiederherstellungsadresse ist aktiv. Du kannst dort Anmeldecodes erhalten und dein Passwort zurücksetzen.",
+    "errorTitle": "Wiederherstellungsadresse konnte nicht bestätigt werden",
+    "errorDesc": "Der Link ist ungültig oder abgelaufen. Fordere in den Einstellungen einen neuen an.",
+    "backToLogin": "Zurück zur Anmeldung"
   }
 }

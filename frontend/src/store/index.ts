@@ -189,7 +189,13 @@ export interface StoreState extends AttachmentState {
   setCustomSoundDataUrl: (dataUrl: string) => void;
   composing: boolean;
   composeData: ComposeDraft | null;
+  /** Identity of the active compose instance; a change remounts the composer. */
+  composeSessionId: number;
+  /** A later compose request waiting for the active draft to be resolved. */
+  pendingComposeData: ComposeDraft | null;
   openCompose: (data?: ComposeDraft | null) => void;
+  activatePendingCompose: () => void;
+  cancelPendingCompose: () => void;
   closeCompose: () => void;
   messageWindows: Array<{ winId?: string; messageId?: string; z?: number; id?: string; [key: string]: unknown }>;
   _winSeq: number;
@@ -611,7 +617,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         messages: [], messagesOffset: 0, messagesTotal: 0, hasMoreMessages: true,
         selectedMessageId: null, lastViewedMessageId: null,
         unreadCounts: { total: 0, byAccount: {} },
-        composing: false, composeData: null, messageWindows: [], _winSeq: 0,
+        composing: false, composeData: null, pendingComposeData: null, messageWindows: [], _winSeq: 0,
         searchQuery: '', searchResults: [], isSearching: false, loadingMessages: false,
         notifications: [], expandedThreadId: null, threadMessages: {}, loadingThread: null,
         backfillProgress: {}, categoryCounts: {}, activeGtdTab: null, gtdSections: null,
@@ -989,8 +995,44 @@ export const useStore = create<StoreState>()((set, get) => ({
   },
   composing: false,
   composeData: null,
-  openCompose: (data = null) => set({ composing: true, composeData: data }),
-  closeCompose: () => set({ composing: false, composeData: null }),
+  composeSessionId: 0,
+  pendingComposeData: null,
+  // Never replace the data of a mounted composer: its local editor state is keyed to the
+  // composeData it opened with, so a replacement would freeze every action and strand the
+  // draft. A pristine composer can hand over immediately; a dirty one keeps its editor and
+  // asks the user to save or discard before the queued intent is activated.
+  openCompose: (data = null) => {
+    const state = get();
+    if (!state.composing) {
+      set({ composing: true, composeData: data, pendingComposeData: null, composeSessionId: state.composeSessionId + 1 });
+    } else if (state.composeData !== data) {
+      set({ pendingComposeData: data });
+    }
+  },
+  activatePendingCompose: () => {
+    const state = get();
+    if (!state.pendingComposeData) return;
+    set({
+      composing: true,
+      composeData: state.pendingComposeData,
+      pendingComposeData: null,
+      composeSessionId: state.composeSessionId + 1,
+    });
+  },
+  cancelPendingCompose: () => set({ pendingComposeData: null }),
+  closeCompose: () => {
+    const state = get();
+    if (state.pendingComposeData) {
+      set({
+        composing: true,
+        composeData: state.pendingComposeData,
+        pendingComposeData: null,
+        composeSessionId: state.composeSessionId + 1,
+      });
+    } else {
+      set({ composing: false, composeData: null });
+    }
+  },
 
   // Detached message windows (#219): floating, draggable/resizable in-app windows
   // that each show one message via a MessagePane instance. Desktop-only; mounted by

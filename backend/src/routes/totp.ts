@@ -5,33 +5,23 @@ import bcrypt from 'bcryptjs';
 import { query } from '../services/db.js';
 import { requireAuth } from '../middleware/auth.js';
 import { encrypt } from '../services/encryption.js';
+import { consume as rlConsume } from '../services/rateLimiter.js';
 import type { Request, Response, NextFunction } from 'express';
 
 const router = Router();
 router.use(requireAuth);
 
-// In-memory rate limiter for TOTP verification attempts (5 per 15 min per user)
-const totpBuckets = new Map();
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, bucket] of totpBuckets) {
-    if (now > bucket.resetAt) totpBuckets.delete(key);
-  }
-}, 5 * 60 * 1000);
+// Shared rate limiter for TOTP verification attempts (5 per 15 min per user).
+// The previous in-memory map gave every process its own five attempts, so a
+// multi-instance deployment allowed five times as many guesses.
+const TOTP_LIMIT = { maxRequests: 5, windowMs: 15 * 60 * 1000 };
 
-function totpLimiter(req: Request, res: Response, next: NextFunction) {
-  const key = req.session.userId;
-  const now = Date.now();
-  const bucket = totpBuckets.get(key);
-  if (!bucket || now > bucket.resetAt) {
-    totpBuckets.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
-    return next();
-  }
-  if (bucket.count >= 5) {
-    res.setHeader('Retry-After', Math.ceil((bucket.resetAt - now) / 1000));
+async function totpLimiter(req: Request, res: Response, next: NextFunction) {
+  const { limited, resetMs } = await rlConsume(`totp:${req.session.userId}`, TOTP_LIMIT.maxRequests, TOTP_LIMIT.windowMs);
+  if (limited) {
+    res.setHeader('Retry-After', Math.ceil(resetMs / 1000));
     return res.status(429).json({ error: 'Too many attempts. Try again later.' });
   }
-  bucket.count++;
   next();
 }
 

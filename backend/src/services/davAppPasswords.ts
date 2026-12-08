@@ -73,16 +73,30 @@ export async function revokeDavAppPassword(userId: string, passwordId: unknown) 
   return result.rows[0] || null;
 }
 
+// One hash for every rejected credential, so a miss costs the same bcrypt work
+// as a hit. Shared with the unknown-user path in davCredentials.
+export const DUMMY_DAV_SECRET_HASH = bcrypt.hashSync('inboxora-dav-timing-equalizer', 12);
+
 export async function findActiveDavAppPassword(userId: string, value: unknown) {
   const parsed = parseDavAppPassword(value);
-  if (!userId || !parsed) return null;
+  if (!userId || !parsed) {
+    // Equalise the cost: an unparsable value must not be distinguishable from a
+    // wrong secret by how quickly it is rejected.
+    await bcrypt.compare(typeof value === 'string' ? value : '', DUMMY_DAV_SECRET_HASH);
+    return null;
+  }
   const result = await query<{ id: string; secret_hash: string; max_dav_mode?: string | null }>(
     `SELECT id, secret_hash, max_dav_mode FROM dav_app_passwords
      WHERE user_id = $1 AND token_prefix = $2 AND revoked_at IS NULL`,
     [userId, parsed.prefix],
   );
   const password = result.rows[0];
-  if (!password || !(await bcrypt.compare(parsed.secret, password.secret_hash))) return null;
+  // An unknown prefix runs the same comparison against the dummy hash.
+  if (!password) {
+    await bcrypt.compare(parsed.secret, DUMMY_DAV_SECRET_HASH);
+    return null;
+  }
+  if (!(await bcrypt.compare(parsed.secret, password.secret_hash))) return null;
   await query('UPDATE dav_app_passwords SET last_used_at = NOW() WHERE id = $1', [password.id]);
   return { id: password.id, maxDavMode: davMaxModeOf(password.max_dav_mode) };
 }
