@@ -5,6 +5,7 @@ vi.mock('../index.js', () => ({
   imapManager: {
     updateSyncIntervalForUser: vi.fn(),
     updateFolderSyncIntervalForUser: vi.fn(),
+    connectAllForUser: vi.fn(),
   },
 }));
 vi.mock('../services/encryption.js', () => ({
@@ -39,7 +40,13 @@ let base = '';
 beforeAll(async () => {
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { (req as { session?: unknown }).session = { destroy: vi.fn((callback: () => void) => callback()) }; next(); });
+  app.use((req, _res, next) => {
+    (req as { session?: unknown }).session = {
+      destroy: vi.fn((callback: () => void) => callback()),
+      regenerate: vi.fn((callback: (error: Error | null) => void) => callback(null)),
+    };
+    next();
+  });
   app.use('/api/auth', authRoutes);
   await new Promise<void>(resolve => { server = app.listen(0, () => resolve()); });
   base = `http://127.0.0.1:${listeningPort(server)}`;
@@ -81,6 +88,26 @@ describe('password login', () => {
     const response = await login({ username: 'sso', password: 'secret' });
     expect(response.status).toBe(401);
     expect((await response.json()) as { error: string }).toMatchObject({ error: expect.stringContaining('SSO') });
+  });
+
+  it('lets a valid trusted device skip the TOTP challenge', async () => {
+    const passwordHash = bcrypt.hashSync('right-password', 4);
+    query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ id: 'user-1', username: 'ada', is_admin: false, password_hash: passwordHash, totp_enabled: true }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'device-1' }] })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 });
+
+    const response = await fetch(`${base}/api/auth/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: 'mf_td=raw-device-token' },
+      body: JSON.stringify({ username: 'ada', password: 'right-password' }),
+    });
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as { user: { id: string } };
+    expect(body.user.id).toBe('user-1');
+    // A full session, not a pending TOTP challenge.
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining('mfa_enforcement'), expect.anything());
   });
 
   it('refuses a wrong password without starting a session', async () => {
