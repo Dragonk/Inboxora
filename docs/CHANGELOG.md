@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.6](wiki/Release-notes-4.4.6.md). Older release notes are collected in
+[Release notes 4.4.7](wiki/Release-notes-4.4.7.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -18,7 +18,7 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
-## [Unreleased]
+## [4.4.7] - 2026-12-08
 
 ### Fixed
 - The bundled Caddy HTTPS profile is back in `docker-compose.yml` and `docker-compose.ghcr.yml` (profile `https`); it had been removed together with the ntfy service even though the `Caddyfile`, `docker-compose.https.yml` and the installation docs still use it.
