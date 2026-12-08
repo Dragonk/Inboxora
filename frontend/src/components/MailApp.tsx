@@ -107,7 +107,7 @@ export default function MailApp() {
   const [mobileHeaderHost, setMobileHeaderHost] = useState<HTMLElement | null>(null);
   const {
     setAccounts, setUnreadCounts, showAdmin,
-    setShowAdmin, setAdminTab, composing, sidebarCollapsed, layout,
+    setShowAdmin, setAdminTab, composing, composeSessionId, sidebarCollapsed, layout,
     unreadCounts, selectedAccountId, openCompose, setSelectedAccount, accountsReady,
     shortcuts, selectedMessageId, setSelectedMessage,
     mobileSidebarOpen, setMobileSidebarOpen, mobileNavigationPosition, mobileSidebarSwipeEnabled, addNotification,
@@ -1079,7 +1079,7 @@ export default function MailApp() {
       )}
 
       <Suspense fallback={lazyFallback}>
-        {composing && (accountsReady ? <ComposeModal /> : (
+        {composing && (accountsReady ? <ComposeModal key={composeSessionId} /> : (
           <div data-testid="compose-accounts-loading" aria-busy="true">{lazyFallback}</div>
         ))}
       </Suspense>

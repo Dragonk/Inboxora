@@ -27,27 +27,74 @@ function isPrivateIPv4(ip: string): boolean {
   );
 }
 
+// Parses an IPv6 address into its 128-bit numeric value. Textual prefix matching is
+// unsafe because the same address has many equivalent spellings (::1 vs
+// 0:0:0:0:0:0:0:1, ::ffff:127.0.0.1 vs ::ffff:7f00:1), so every range check below works
+// on the parsed value instead of the string.
+function ipv6ToBigInt(ip: string): bigint | null {
+  const zoneIndex = ip.indexOf('%');
+  const address = zoneIndex === -1 ? ip : ip.slice(0, zoneIndex);
+  if (!isIPv6(address)) return null;
+
+  const groupsOf = (part: string): number[] => {
+    if (!part) return [];
+    return part.split(':').flatMap(group => {
+      if (!group.includes('.')) return [parseInt(group, 16)];
+      const octets = group.split('.').map(Number);
+      return [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    });
+  };
+
+  const [headPart, tailPart] = address.split('::');
+  const head = groupsOf(headPart);
+  const tail = tailPart === undefined ? [] : groupsOf(tailPart);
+  const groups = tailPart === undefined
+    ? head
+    : [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+  if (groups.length !== 8) return null;
+
+  return groups.reduce((value, group) => (value << 16n) | BigInt(group), 0n);
+}
+
+function inIPv6Cidr(value: bigint, base: string, bits: number): boolean {
+  const baseValue = ipv6ToBigInt(base);
+  if (baseValue === null) return false;
+  const shift = BigInt(128 - bits);
+  return (value >> shift) === (baseValue >> shift);
+}
+
 function isPrivateIPv6(ip: string): boolean {
-  const h = ip.toLowerCase();
-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  // IPv4-mapped IPv6 (::ffff:x.x.x.x) — check the embedded IPv4 address.
-  // Without this, ::ffff:127.0.0.1 bypasses the IPv4 private-range checks.
-  if (h.startsWith('::ffff:')) {
-    const embedded = h.slice(7);
-    if (isIPv4(embedded)) return isPrivateIPv4(embedded);
-  }
-  // 6to4 (2002::/16) — embeds an IPv4 address in bits 16-47.
-  // e.g. 2002:7f00:0001:: wraps 127.0.0.1 and bypasses IPv4 checks without this guard.
-  const sixToFour = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4}):/);
-  if (sixToFour) {
-    const hi = parseInt(sixToFour[1].padStart(4, '0'), 16);
-    const lo = parseInt(sixToFour[2].padStart(4, '0'), 16);
-    const embedded = `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
-    if (isPrivateIPv4(embedded)) return true;
-  }
+  const value = ipv6ToBigInt(ip);
+  if (value === null) return false;
+
+  // IPv4-compatible ::/96 (deprecated) covers the unspecified address (::) and
+  // loopback (::1), including any expanded spelling of them.
+  if (inIPv6Cidr(value, '::', 96)) return true;
+  // IPv4-mapped ::ffff:0:0/96 in full: every embedded IPv4 address, whatever its
+  // notation, because the mapped form can reach the embedded target on dual-stack hosts.
+  if (inIPv6Cidr(value, '::ffff:0:0', 96)) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 embeds an arbitrary IPv4 address.
+  if (inIPv6Cidr(value, '64:ff9b::', 96)) return true;
+  // Discard-only 100::/64.
+  if (inIPv6Cidr(value, '100::', 64)) return true;
+  // Unique local addresses (fc00::/7).
+  if (inIPv6Cidr(value, 'fc00::', 7)) return true;
+  // Link-local (fe80::/10) and deprecated site-local (fec0::/10).
+  if (inIPv6Cidr(value, 'fe80::', 10) || inIPv6Cidr(value, 'fec0::', 10)) return true;
+  // Multicast (ff00::/8).
+  if (inIPv6Cidr(value, 'ff00::', 8)) return true;
+  // Documentation prefix (2001:db8::/32).
+  if (inIPv6Cidr(value, '2001:db8::', 32)) return true;
   // Teredo (2001:0000::/32) — reject the entire prefix; Teredo tunnels UDP through NAT
   // and can reach private ranges via the embedded server/client address fields.
-  if (/^2001:0{1,4}:/.test(h)) return true;
+  if (inIPv6Cidr(value, '2001::', 32)) return true;
+  // 6to4 (2002::/16) embeds an IPv4 address in bits 16-47, e.g. 2002:7f00:1:: wraps
+  // 127.0.0.1; reject when the embedded address is private/reserved.
+  if (inIPv6Cidr(value, '2002::', 16)) {
+    const embedded = Number((value >> 80n) & 0xffffffffn);
+    const ipv4 = `${embedded >>> 24}.${(embedded >>> 16) & 0xff}.${(embedded >>> 8) & 0xff}.${embedded & 0xff}`;
+    if (isPrivateIPv4(ipv4)) return true;
+  }
   return false;
 }
 
@@ -179,8 +226,15 @@ export async function resolveForConnection(hostname: unknown, { allowPrivate = f
   }
 
   const all = [...new Set([...v4, ...v6])];
-  // DNS failed — let the connection attempt fail naturally (NXDOMAIN etc.).
-  if (!all.length) return { host: h, servername: null };
+  if (!all.length) {
+    // Fail closed: returning the hostname without a pinned lookup would hand the
+    // connection layer an unvalidated target and reopen the DNS rebinding window.
+    // The one exception is an explicit allowPrivate connection (self-hosted server):
+    // there the hostname may only be resolvable through the system resolver
+    // (/etc/hosts, search domains) and there is no SSRF boundary to protect.
+    if (allowPrivate) return { host: h, servername: null };
+    throw new Error('Host did not resolve to any address');
+  }
 
   // Expose only prevalidated addresses to the connection layer. No later DNS query can
   // substitute an unvalidated target, and TLS still authenticates the original hostname.

@@ -10,6 +10,7 @@ import { isDraftSnapshotCurrent } from '../utils/draftSaveAcknowledgement.ts';
 import { useTranslation } from 'react-i18next';
 import DOMPurify from 'dompurify';
 import { useStore } from '../store/index.ts';
+import type { ComposeDraft } from '../store/index.ts';
 import { createComposeTransactionGuard } from '../utils/composeTransactionGuard.ts';
 import { isDefiniteQueueRejection } from '../utils/queuedSubmission.ts';
 import SchedulePicker from './SchedulePicker.tsx';
@@ -213,7 +214,8 @@ function parseChips(val: unknown): string[] {
 /** Compose session-scoped immediate or queued mail with visible defaults and immutable retry identities. */
 export default function ComposeModal() {
   const { t } = useTranslation();
-  const { closeCompose, composeData, accounts, addNotification, setSelectedAccount, plaintextEmail: preferredPlaintext, undoSendSeconds, undoSendPreferencesStatus, undoSendSecondsSaving } = useStore();
+  const { closeCompose, composeData, pendingComposeData, activatePendingCompose, cancelPendingCompose, isLocked,
+    accounts, addNotification, setSelectedAccount, plaintextEmail: preferredPlaintext, undoSendSeconds, undoSendPreferencesStatus, undoSendSecondsSaving } = useStore();
   // A persisted draft owns its editor format; profile preference only seeds new compose sessions.
   const [bodyIsHtml] = useState(() => resolveComposeBodyIsHtml(composeData?.bodyIsHtml, preferredPlaintext));
   const plaintextCompose = !bodyIsHtml;
@@ -1529,6 +1531,29 @@ export default function ComposeModal() {
     await persistSnapshot();
   };
 
+  const currentComposeRef = useRef(currentCompose);
+  currentComposeRef.current = currentCompose;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+  const pendingDialogRequestedRef = useRef<ComposeDraft | null>(null);
+  // A second compose request never replaces the live editor: it waits in the store until this
+  // draft is saved, sent or discarded. A pristine editor can hand over losslessly; a dirty one
+  // resolves through the existing save/discard dialog, so neither draft disappears silently.
+  useEffect(() => {
+    if (!pendingComposeData) { pendingDialogRequestedRef.current = null; return; }
+    if (isLocked) return;
+    if (sending || savingDraft || autosavePending || queuedConflict || queueRetry) return;
+    if (!currentComposeRef.current()) return;
+    if (!isDirtyRef.current()) { activatePendingCompose(); return; }
+    if (showCloseDialog || showDiscardSheet || showAttachWarnForDraft || showSchedule || showMergeConfirm) return;
+    if (pendingDialogRequestedRef.current === pendingComposeData) return;
+    pendingDialogRequestedRef.current = pendingComposeData;
+    if (minimized) setMinimized(false);
+    if (isMobile) setShowDiscardSheet(true); else setShowCloseDialog(true);
+  }, [pendingComposeData, isLocked, sending, savingDraft, autosavePending, queuedConflict, queueRetry,
+      showCloseDialog, showDiscardSheet, showAttachWarnForDraft, showSchedule, showMergeConfirm, isMobile, minimized,
+      activatePendingCompose]);
+
   // Compose state is local to this modal. Autosave preserves edits across a
   // refresh/tab switch without running attachment prompts or noisy notifications.
   type AutosaveState = {
@@ -2144,7 +2169,7 @@ export default function ComposeModal() {
               {isDirty() ? t('compose.closeDraft.discard') : t('compose.discardDraft.discard')}
             </button>
             <button
-              onClick={() => setShowDiscardSheet(false)}
+              onClick={() => { setShowDiscardSheet(false); if (pendingComposeData) cancelPendingCompose(); }}
               style={{ width: '100%', padding: '16px 20px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: 16, fontWeight: 500, cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }}
             >
               {isDirty() ? t('compose.closeDraft.keepEditing') : t('compose.discardDraft.keepEditing')}
@@ -2890,7 +2915,7 @@ export default function ComposeModal() {
               {isDirty() ? t('compose.closeDraft.discard') : t('compose.discardDraft.discard')}
             </button>
             <button
-              onClick={() => setShowCloseDialog(false)}
+              onClick={() => { setShowCloseDialog(false); if (pendingComposeData) cancelPendingCompose(); }}
               style={{ padding: '8px 16px', background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: 13, cursor: 'pointer', textAlign: 'center' }}
             >
               {isDirty() ? t('compose.closeDraft.keepEditing') : t('compose.discardDraft.keepEditing')}

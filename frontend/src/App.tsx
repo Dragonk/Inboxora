@@ -11,6 +11,7 @@ import { savedPanelWidth } from './utils/panelWidth.ts';
 import LoginPage from './components/LoginPage.tsx';
 import MailApp from './components/MailApp.tsx';
 import LockScreen from './components/LockScreen.tsx';
+import RecoveryEmailConfirm from './components/RecoveryEmailConfirm.tsx';
 import DesktopTitleBar from './components/desktop/DesktopTitleBar.tsx';
 import { isElectronShell } from './utils/desktopShell.ts';
 import { cleanupDesktopWebPush } from './utils/desktopWebPushCleanup.ts';
@@ -29,6 +30,8 @@ function McpLandingHome() {
 export default function App() {
   const { user, setUser, loadPreferences, isLocked, setLocked, authEpoch } = useStore();
   const [checking, setChecking] = useState(true);
+  // Captured once: the confirmation component clears the query string on mount.
+  const [recoveryEmailToken] = useState(() => new URLSearchParams(window.location.search).get('recovery_email_token'));
 
   // Register service worker on first mount — independent of auth state.
   // The SW itself does nothing until the user explicitly grants push permission.
@@ -148,6 +151,10 @@ export default function App() {
       })
       .finally(() => setChecking(false));
   }, [loadPreferences, setUser, setLocked]);
+
+  if (recoveryEmailToken) {
+    return <RecoveryEmailConfirm token={recoveryEmailToken} />;
+  }
 
   if (checking) {
     return (

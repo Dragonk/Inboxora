@@ -20,6 +20,37 @@ The backend production dependencies are patched for the advisories that made the
 vulnerabilities after the patch. The only code changes are the call sites the dependency upgrades
 required; there is no application version bump.
 
+## SSRF host validation
+
+Outbound fetches that resolve through `resolveForConnection` (mail unsubscribe links, calendar
+subscriptions, CardDAV discovery, web-push delivery) now parse IPv6 numerically before deciding
+whether a host is private. The whole `::ffff:0:0/96` mapped range, the `::/96` compatible range, the
+NAT64 prefix `64:ff9b::/96`, ULA, link-local, multicast, the complete Teredo prefix and 6to4
+addresses embedding a private IPv4 are refused.
+
+Because those ranges are rejected as a whole, a **public** IPv4 embedded in them (for example
+`64:ff9b::808:808` or a mapped public address) is refused too. An operator whose service is
+reachable only through such a form must address it by its ordinary hostname or a direct IPv4/IPv6
+address instead.
+
+`resolveForConnection` also fails closed: a DNS answer with no address is refused instead of
+falling through to the platform resolver, except where an operator explicitly allows private
+hosts. That is specific to its callers: `validateHost` (used when a calendar source is registered)
+still accepts an empty answer, and the ICS fetch uses `safeFetch` with the system resolver, so a
+public host resolved only through `/etc/hosts` keeps working.
+
+A stored web-push endpoint is revalidated on every delivery, not only when it was registered. When
+that lookup fails, the subscription is skipped for this notification - logged as
+`Skipping push subscription <id>: endpoint host is not allowed` - and stays stored, so the next
+notification tries again; the skipped notification itself is not retried.
+
+### Validation
+
+`backend/src/services/hostValidation.test.ts` covers the numeric IPv6 forms (`::ffff:7f00:1`,
+`::ffff:a9fe:a9fe`, `::`, NAT64), the fail-closed empty DNS answer and the `allowPrivate` exception;
+`pushNotifications.test.ts` covers the pre-delivery endpoint check. The full backend suite and
+`tsc --noEmit` pass.
+
 ## Security
 
 - Gmail Pub/Sub webhook token: the endpoint accepted the shared token only from
@@ -65,6 +96,49 @@ required; there is no application version bump.
   addressparser advisories where a nested comment, a semicolon in a quoted string or a `>` in a
   quoted local part could turn display text into a recipient. The package now ships its own types,
   in which `AttachmentStream.release` is nullable after use, so Inboxora calls it optionally.
+
+## Session cookie lifetime and rolling refresh
+
+The session cookie no longer keeps one fixed 7-day expiry from sign-in. It is now
+rolling: every authenticated response re-issues it, so normal use keeps a session
+alive, while an abandoned browser, a shared computer or a stolen cookie stops
+working after an idle window. The idle window defaults to **24 hours**, and a
+session is destroyed after an absolute **7 days** however active it is. Both are
+configurable:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SESSION_IDLE_TIMEOUT_MINUTES` | `1440` (24 h) | Inactivity after which the session expires. |
+| `SESSION_ABSOLUTE_TIMEOUT_DAYS` | `7` | Hard cap on a session's total lifetime. |
+
+Invalid or non-positive values keep the default, and the idle window never
+exceeds the absolute lifetime. The absolute deadline is stored on the session, so
+a rolling refresh cannot extend a session past it; a session found past the
+deadline is destroyed and its cookie cleared.
+
+In production, a request that arrives through the trusted HTTPS proxy
+(`req.secure`, derived from `X-Forwarded-Proto` with `trust proxy`) upgrades the
+cookie to `Secure`, even when the stored session was created over cleartext, and a
+`Secure` cookie is never downgraded. Cleartext HTTP deployments keep working
+without `Secure`, so local/homelab access over plain HTTP is not broken - but it
+should stay on a trusted network.
+
+The cookie name is unchanged (`connect.sid`), so the upgrade signs nobody out.
+A `__Host-` prefixed cookie is deliberately not used yet: renaming the cookie
+would invalidate every existing session at once and needs a coordinated release.
+
+Existing sessions adopt the absolute deadline on their first request after the
+upgrade (so they last at most 7 more days) and the idle window on the same
+request.
+
+### Validation
+
+`backend/src/middleware/sessionSecurity.test.ts` covers the environment parsing
+(defaults, invalid values, idle capped by absolute), the cookie attributes
+(`HttpOnly`, `SameSite=Lax`, `Secure` only over HTTPS), rolling re-issue, the
+upgrade to `Secure` on HTTPS in production without a downgrade over cleartext, and
+that a session past its absolute deadline is destroyed and its cookie cleared.
+Backend `tsc --noEmit` and ESLint pass.
 
 ## Known safe limitations
 

@@ -2871,6 +2871,18 @@ vi.mock('./providers/microsoft/graphMailMutations.js', async (importOriginal) =>
   const actual = await importOriginal<typeof import('./providers/microsoft/graphMailMutations.js')>();
   return { ...actual, graphCreateMailFolder: vi.fn(async () => ({ id: 'graph-todo' })) };
 });
+vi.mock('./providers/google/gmailMailSync.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./providers/google/gmailMailSync.js')>();
+  return {
+    ...actual,
+    gmailLabelIdForPath: vi.fn(async () => 'gmail-todo'),
+    syncGmailMailLabelsForAccount: vi.fn(async () => []),
+  };
+});
+vi.mock('./providers/google/gmailMailMutations.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./providers/google/gmailMailMutations.js')>();
+  return { ...actual, gmailCreateLabel: vi.fn(async () => ({ id: 'gmail-todo' })) };
+});
 
 describe('removing a message copy on a native account', () => {
   it('asks the provider rather than IMAP', async () => {
@@ -2921,6 +2933,28 @@ describe('ensuring a folder on a native account', () => {
     expect(vi.mocked(graphCreateMailFolder)).toHaveBeenCalledWith(expect.objectContaining({ connectionId: 'connection-1' }), 'GTD/Todo');
     // Discovery is what produces the local row and collection, so it must run.
     expect(vi.mocked(syncGraphMailFoldersForAccount)).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'acct-1' }));
+    expect(result).toEqual({ path: 'GTD/Todo', created: true });
+  });
+
+  it('creates and discovers a Gmail label instead of calling Graph', async () => {
+    const { gmailLabelIdForPath } = await import('./providers/google/gmailMailSync.js');
+    vi.mocked(gmailLabelIdForPath).mockReset().mockResolvedValueOnce(null as never).mockResolvedValue('gmail-todo' as never);
+    const { graphCreateMailFolder } = await import('./providers/microsoft/graphMailMutations.js');
+    vi.mocked(graphCreateMailFolder).mockClear();
+    const { ImapManager } = await import('./imapManager.js');
+    const manager = new ImapManager({} as never);
+
+    const result = await manager.ensureFolder(
+      { id: 'acct-1', user_id: 'user-1', mail_transport: 'gmail_api', provider_connection_id: 'connection-1' } as never,
+      'GTD/Todo',
+    );
+
+    const { gmailCreateLabel } = await import('./providers/google/gmailMailMutations.js');
+    const { syncGmailMailLabelsForAccount } = await import('./providers/google/gmailMailSync.js');
+    expect(vi.mocked(gmailCreateLabel)).toHaveBeenCalledWith(expect.objectContaining({ connectionId: 'connection-1' }), 'GTD/Todo');
+    // Discovery is what produces the local row and collection, so it must run.
+    expect(vi.mocked(syncGmailMailLabelsForAccount)).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'acct-1' }));
+    expect(vi.mocked(graphCreateMailFolder)).not.toHaveBeenCalled();
     expect(result).toEqual({ path: 'GTD/Todo', created: true });
   });
 });
