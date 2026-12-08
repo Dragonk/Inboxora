@@ -161,6 +161,10 @@ jobs:
           REQUIRE_DEFAULT_RECIPIENTS_POSTGRES: "1"
           REQUIRE_SCHEDULED_MAIL_POSTGRES: "1"
           REQUIRE_MCP_POSTGRES: "1"
+          # These two gate suites that were never executed in CI; a job without
+          # them reports the areas as covered while every case skips.
+          REQUIRE_PUSH_POSTGRES: "1"
+          REQUIRE_MAIL_POSTGRES: "1"
           ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         # `providerSchemaUpgrade.integration.test.ts` creates and drops a database of
         # its own, so the role needs CREATEDB (the service user has it) and this job
@@ -224,6 +228,16 @@ jobs:
             src/services/providers/google src/services/providers/microsoft \
             src/services/providers/externalCollectionLinks.integration.test.ts \
             src/services/providerPushSubscriptions.integration.test.ts \
+            src/routes/push.integration.test.ts \
+            src/services/accountDeletionCleanup.integration.test.ts \
+            src/services/gmailLegacyCharsetCacheRefresh.integration.test.ts \
+            src/services/gmailNativePg.integration.test.ts \
+            src/services/microsoftConsentSequence.integration.test.ts \
+            src/services/nativeAccountService.integration.test.ts \
+            src/services/providerGoogleWrites.integration.test.ts \
+            src/services/providerOAuthLiveShape.integration.test.ts \
+            src/services/providers/davWriteBack.integration.test.ts \
+            src/services/userIntegrationsMultiSource.integration.test.ts \
             src/routes/carddavAccount.integration.test.ts \
             src/routes/davPg.integration.test.ts
 
