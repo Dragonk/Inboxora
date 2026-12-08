@@ -27,5 +27,10 @@ declare module 'express-session' {
       linkUserId?: string;
       expiresAt: number;
     };
+    /**
+     * Hard deadline of this session (epoch ms), set on first use by
+     * `sessionSecurity`. Rolling refreshes never extend it.
+     */
+    absoluteExpiresAt?: number;
   }
 }
