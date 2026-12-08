@@ -820,7 +820,7 @@
       "requireEmailVerified": "Wymagaj zweryfikowanego adresu e-mail",
       "requireEmailVerifiedDesc": "Wyłącz dla dostawców self-hosted (PocketID, Kanidm itp.), którzy nie umieszczają w swoich tokenach wartości email_verified: true.",
       "allowInsecure": "Zezwalaj na połączenia lokalne / z własnym certyfikatem",
-      "allowInsecureDesc": "Pomija weryfikację hosta i certyfikatu TLS. Używaj tylko dla dostawców dostępnych wyłącznie w sieci LAN (np. pocketid.internal). Nie jest to zalecane w przypadku wdrożeń dostępnych z Internetu.",
+      "allowInsecureDesc": "Pomija weryfikację hosta i certyfikatu TLS tylko dla endpointów discovery i kluczy podpisu dostawcy. Wymiana tokenu zawsze weryfikuje TLS, więc dostawca z certyfikatem self-signed musi mieć CA w OIDC_CA_CERT lub NODE_EXTRA_CA_CERTS. Używaj tylko dla dostawców dostępnych wyłącznie w sieci LAN (np. pocketid.internal). Nie jest to zalecane w przypadku wdrożeń dostępnych z Internetu.",
       "rpLogout": "SSO wylogowanie (RP-initiated)",
       "rpLogoutDesc": "Włącz wylogowanie SSO, które kończy również sesję u dostawcy przez przekierowanie do jego punktu końcowego wylogowania, a nie tylko usuwa plik cookie Inboxora. Wymaga to, aby dostawca udostępniał end_session_endpoint i miał zarejestrowany adres logowania Inboxora (…/logowanie) jako URI przekierowania po wylogowaniu.",
       "adminGroupClaim": "Deklaracja grupy administratorów",

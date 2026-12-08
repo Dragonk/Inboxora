@@ -916,7 +916,7 @@
       "errorRequired": "Nome, slug, URL emittente e ID client sono obbligatori.",
       "errorSecretRequired": "Il segreto client è obbligatorio.",
       "allowInsecure": "Consenti connessioni locali / autofirmate",
-      "allowInsecureDesc": "Aggira la validazione dell'host e i controlli del certificato TLS. Da usare solo per provider LAN-only (es. pocketid.internal). Non consigliato per distribuzioni esposte a Internet.",
+      "allowInsecureDesc": "Aggira la validazione dell'host e i controlli TLS solo per gli endpoint di discovery e delle chiavi di firma del provider. Lo scambio del token verifica sempre TLS, quindi un provider autofirmato deve avere la sua CA in OIDC_CA_CERT o NODE_EXTRA_CA_CERTS. Da usare solo per provider LAN-only (es. pocketid.internal). Non consigliato per distribuzioni esposte a Internet.",
       "rpLogout": "Logout SSO (RP-initiated)",
       "rpLogoutDesc": "Alla disconnessione, termina anche la sessione presso questo provider reindirizzando al suo end-session endpoint, non solo il cookie di Inboxora. Richiede che il provider esponga un end_session_endpoint e che l’URL di accesso di Inboxora (…/login) sia registrato come post-logout redirect URI.",
       "adminGroupClaim": "Claim gruppo amministratore",

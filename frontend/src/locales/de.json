@@ -925,7 +925,7 @@
       "errorRequired": "Name, Slug, Aussteller-URL und Client-ID sind erforderlich.",
       "errorSecretRequired": "Client-Secret ist erforderlich.",
       "allowInsecure": "Lokale / selbstsignierte Verbindungen erlauben",
-      "allowInsecureDesc": "Umgeht die Host-Validierung und TLS-Zertifikatsprüfungen. Nur für LAN-seitige Anbieter (z. B. pocketid.internal) verwenden. Nicht empfohlen für internetfähige Deployments.",
+      "allowInsecureDesc": "Überspringt die Host-Validierung und TLS-Zertifikatsprüfung nur für Discovery- und Signaturschlüssel-Endpunkte des Anbieters. Der Token-Austausch verifiziert TLS immer, daher braucht ein selbstsignierter Anbieter seine CA in OIDC_CA_CERT oder NODE_EXTRA_CA_CERTS. Nur für LAN-seitige Anbieter (z. B. pocketid.internal) verwenden. Nicht empfohlen für internetfähige Deployments.",
       "rpLogout": "SSO-Abmeldung (RP-initiated)",
       "rpLogoutDesc": "Beim Abmelden wird die Sitzung auch bei diesem Anbieter beendet, indem zu dessen end-session endpoint weitergeleitet wird, nicht nur das Inboxora-Cookie. Erfordert, dass der Anbieter einen end_session_endpoint bereitstellt und dass die Inboxora-Anmelde-URL (…/login) als post-logout redirect URI registriert ist.",
       "adminGroupClaim": "Admin-Gruppenanspruch",

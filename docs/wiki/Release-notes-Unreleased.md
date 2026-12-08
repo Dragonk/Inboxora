@@ -38,6 +38,20 @@ vulnerabilities after the patch. The only code changes are the call sites the de
 required; there is no application version bump.
 
 AD
+AD
+## OIDC provider TLS scoping
+
+`allow_insecure` on an SSO provider no longer turns off TLS certificate verification for
+every OIDC request. Certificate and hostname checks are skipped only for the provider's
+discovery document and signing keys, and only on the origins of those configured
+endpoints. The authorization-code exchange always verifies the certificate, so the client
+secret and the PKCE verifier are never sent to a peer that was not authenticated.
+
+A provider with a self-signed certificate therefore keeps working when its CA is trusted,
+through `OIDC_CA_CERT` (the PEM itself or a path to a PEM file) or the Node-wide
+`NODE_EXTRA_CA_CERTS`. Without a trusted CA, login stops at the token exchange with
+"Token exchange failed" instead of silently accepting any certificate. A plain-HTTP token
+endpoint is refused as well.
 ## Android cleartext traffic restricted
 
 The Android app no longer permits unencrypted HTTP to any host. The manifest dropped
@@ -56,6 +70,7 @@ API requests and the native live-push WebSocket all follow the same policy. Serv
 HTTPS with a certificate the device trusts, or reach it at localhost through a tunnel or `adb
 reverse`. This is a conscious restriction of this change, not something to work around by
 re-enabling global cleartext.
+n
 ## SSRF host validation
 
 Outbound fetches that resolve through `resolveForConnection` (mail unsubscribe links, calendar
@@ -250,11 +265,22 @@ Backend `tsc --noEmit` and ESLint pass.
 - `minimatch` is forced to `^11.0.8` for `readdir-glob` through an npm override even though
   `readdir-glob` declares `^10.2.2`; the archiver directory-walk path was exercised separately and
   works with minimatch 11.
+AD
+- No database migration, configuration change or application version change is part of this
+  patch.
+- OIDC discovery and signing keys are still read without certificate verification when
+  `allow_insecure` is on and no CA is trusted. A man-in-the-middle can block or confuse the
+  login, but cannot obtain the client secret: the token endpoint is contacted with a verified
+  certificate.
+- When the OIDC discovery document was not verified, the token endpoint must stay on the
+  issuer's own origin (the configured, pinned host). A provider that serves tokens from a
+  different origin needs its CA trusted so the document itself is verified.
 - No database migration or application version change is part of this patch; the Compose
   hardening is a container configuration change only.
 - An operator who extends the frontend or backend images with writes outside the paths covered by
   the new `tmpfs` mounts (`/tmp`, plus nginx's `/var/cache/nginx` and `/var/run`) must add a matching
   `tmpfs` mount or volume.
+n
 
 ## Validation
 
@@ -268,12 +294,19 @@ Backend `tsc --noEmit` and ESLint pass.
 - In a scratch directory, `npm ci --omit=dev` with npm 10.9.4 (the npm shipped with Node 22)
   installed the production tree and `import('archiver')` resolved.
 AD
+AD
+- OIDC TLS scoping: backend typecheck and ESLint are clean; the OIDC route suites pass (33
+  tests, including origin scoping, foreign-origin refusal, token-endpoint verification and
+  `OIDC_CA_CERT` trust). The full backend suite reports 4374 passed / 819 skipped and only the
+  known local `mail.graphBody` failure caused by the old `archiver` install in this checkout
+  (it passes in CI). The frontend i18n suite passes (2699 tests).
 - Android cleartext policy: the edited manifest and `network_security_config.xml` parse as XML,
   `aapt2 compile` accepts the full Android resource tree, and the new
   `NetworkSecurityConfigTest` passes (2 tests). A full Gradle Android build was not run in the fix
   worktree because the generated Capacitor plugin project and `node_modules` are not present
   there; the Android CI job runs `:app:testDebugUnitTest`, `:app:lintDebug` and
   `:app:assembleDebug`.
+n
 - `docker compose config` succeeds for `docker-compose.yml`, `docker-compose.ghcr.yml` and the
   ClamAV/HTTPS overlays. A local `nginx:alpine` container with the hardened settings (read-only root
   filesystem, `no-new-privileges`, `tmpfs` on `/var/cache/nginx`, `/var/run`, `/tmp`) starts and serves
