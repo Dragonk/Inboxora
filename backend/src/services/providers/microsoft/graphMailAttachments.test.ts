@@ -79,6 +79,8 @@ describe('a large attachment', () => {
     const headers = uploadInit.headers as Record<string, string>;
     // The pre-authorized URL carries its own authorization; sending one is a documented rejection.
     expect(headers.authorization).toBeUndefined();
+    // A stalled chunk aborts on its own deadline instead of hanging the send.
+    expect(uploadInit.signal).toBeInstanceOf(AbortSignal);
     expect(headers['content-range']).toMatch(/^bytes 0-\d+\/\d+$/);
     const [, end] = /^bytes 0-(\d+)\//.exec(headers['content-range'])!;
     expect(Number(end) + 1).toBe(GRAPH_UPLOAD_CHUNK_ALIGNMENT * 4);
