@@ -162,3 +162,19 @@ test('macOS signature verification requires a matching TeamIdentifier', () => {
     false,
   );
 });
+
+test('grants only allowlisted permissions to the application document', () => {
+  const host = 'https://mail.example.com';
+  assert.equal(security.permissionAllowed({ permission: 'notifications', requestingUrl: `${host}/inbox`, host }), true);
+  assert.equal(security.permissionAllowed({ permission: 'clipboard-sanitized-write', requestingUrl: `${host}/`, host }), true);
+  // Not on the allowlist, even from the app itself.
+  assert.equal(security.permissionAllowed({ permission: 'media', requestingUrl: `${host}/`, host }), false);
+  assert.equal(security.permissionAllowed({ permission: 'geolocation', requestingUrl: `${host}/`, host }), false);
+});
+
+test('refuses permissions to the identity-provider document and to unknown URLs', () => {
+  const host = 'https://mail.example.com';
+  assert.equal(security.permissionAllowed({ permission: 'notifications', requestingUrl: 'https://idp.example.test/authorize', host }), false);
+  assert.equal(security.permissionAllowed({ permission: 'notifications', requestingUrl: 'not a url', host }), false);
+  assert.equal(security.permissionAllowed({ permission: 'notifications', requestingUrl: `${host}/`, host: '' }), false);
+});
