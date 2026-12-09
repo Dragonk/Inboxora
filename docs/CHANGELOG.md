@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- The bundled nginx and Caddy edge configurations now compress text responses (JavaScript, CSS, JSON, XML, SVG) with gzip. nginx defaults to `gzip off`, so the frontend bundle and API JSON were previously transferred uncompressed; already-compressed binary formats (images, woff2) stay uncompressed. A regression test pins the directive on both the Docker and native nginx configurations and the Caddy profile.
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed

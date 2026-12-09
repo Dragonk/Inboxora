@@ -6,6 +6,7 @@ const config = readFileSync(new URL('./nginx.conf', import.meta.url), 'utf8');
 const nativeConfig = readFileSync(new URL('../contrib/nginx.conf', import.meta.url), 'utf8');
 const devCompose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
 const ghcrCompose = readFileSync(new URL('../docker-compose.ghcr.yml', import.meta.url), 'utf8');
+const caddyfile = readFileSync(new URL('../Caddyfile', import.meta.url), 'utf8');
 
 function serverBlocks(source) {
   return source.split(/\nserver \{/).slice(1);
@@ -75,6 +76,24 @@ describe('DAV reverse proxy contract', () => {
         new RegExp(`location /${path}/ \\{[\\s\\S]*?proxy_pass\\s+http://127\\.0\\.0\\.1:3000;`),
       );
     }
+  });
+});
+
+describe('HTTP compression contract', () => {
+  it('compresses text assets at the edge in the Docker and native nginx configs', () => {
+    for (const source of [config, nativeConfig]) {
+      assert.match(source, /^gzip on;$/m);
+      assert.match(source, /^gzip_vary on;$/m);
+      assert.match(source, /gzip_types[^;]*application\/javascript/);
+      assert.match(source, /gzip_types[^;]*application\/json/);
+      // Already-compressed binary formats must stay out of the list.
+      assert.doesNotMatch(source, /gzip_types[^;]*image\/png/);
+      assert.doesNotMatch(source, /gzip_types[^;]*font\/woff2/);
+    }
+  });
+
+  it('enables compression in the Caddy TLS profile', () => {
+    assert.match(caddyfile, /encode gzip/);
   });
 });
 
