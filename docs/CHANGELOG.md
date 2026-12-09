@@ -26,6 +26,9 @@ configuration requirements, the **known safe limitations**, and what was verifie
 - Microsoft Graph mail: a completed legacy message-binding repair is now skipped instead of rescanning the account on every sync (its state records the account transport generation; `0178_graph_legacy_repair_generation.sql` adds the column, after `0176`, and `0179_graph_legacy_repair_reopen.sql` re-opens the pass when a late legacy row is inserted), the immutable-id preference is resolved once per request/sync instead of per message or folder, and access tokens are reused in-process per connection, generation and expiry while a plain autocommit read replaces a transaction; a provider 401 drops the cached token.
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
+### Fixed
+- OIDC token exchange sends an explicit `Content-Length` for a string or buffer body instead of leaving Node to use chunked transfer encoding. Canaille (authlib/hypercorn) does not parse a chunked form body, so after the exchange moved from the global fetch to the internal HTTPS client SSO login failed with `unsupported_grant_type` and "Token exchange failed".
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed
