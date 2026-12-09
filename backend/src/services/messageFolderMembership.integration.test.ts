@@ -4,7 +4,7 @@ import { pool, query } from './db.js';
 import { runMigrations } from './migrations.js';
 import { listMessages } from './messageService.js';
 import { readUnreadInboxCounts } from './unreadInboxCounts.js';
-import { messageFolderMembershipSql } from './messageFolderMembership.js';
+import { messageFolderMembershipSetSql, messageFolderMembershipSql } from './messageFolderMembership.js';
 
 vi.mock('./db.js', async original => {
   const actual = await original<typeof import('./db.js')>();
@@ -18,6 +18,24 @@ const suite = hasPg ? describe : describe.skip;
 const userId = randomUUID(), otherUser = randomUUID();
 const gmail = randomUUID(), imap = randomUUID(), foreign = randomUUID(), disabled = randomUUID();
 const marked = new Map<string, string>();
+
+type TestScope = { accountIdParam: number } | { accountIdsParam: number } | { userIdParam: number };
+/** Frozen copy of the tuple-union predicate this change replaces. */
+function legacyMembershipSql(scope: TestScope, folderParam: number): string {
+  const folder = `$${folderParam}`;
+  const accounts = (alias: string) => 'accountIdParam' in scope
+    ? `${alias}.account_id = $${scope.accountIdParam}`
+    : 'accountIdsParam' in scope
+      ? `${alias}.account_id = ANY($${scope.accountIdsParam}::uuid[])`
+      : `${alias}.account_id IN (SELECT id FROM email_accounts WHERE user_id = $${scope.userIdParam} AND enabled = true)`;
+  return `((m.account_id, m.id) IN (
+    SELECT direct.account_id, direct.id FROM messages direct
+    WHERE ${accounts('direct')} AND direct.folder = ${folder}
+    UNION
+    SELECT ml.account_id, ml.message_id FROM message_labels ml
+    WHERE ${accounts('ml')} AND ml.folder_path = ${folder}
+  ))`;
+}
 
 suite('folder membership SQL on PostgreSQL', () => {
   beforeAll(async () => {
@@ -34,6 +52,7 @@ suite('folder membership SQL on PostgreSQL', () => {
       ['archived',gmail,'INBOX',false,true], ['wrong-label-owner',gmail,'Sent',false,false],
       ['imap',imap,'INBOX',false,false], ['foreign',foreign,'INBOX',false,false],
       ['disabled',disabled,'INBOX',false,false], ['deleted',gmail,'INBOX',false,false],
+      ['trash',gmail,'Trash',true,false],
     ] as const;
     for (const [i,[name,account,folder,read,archived]] of seeds.entries()) {
       const id=randomUUID();marked.set(name,id);
@@ -41,12 +60,17 @@ suite('folder membership SQL on PostgreSQL', () => {
         VALUES($1,$2,$3::bigint,$4,$5,$6,NOW()-$3::bigint*interval '1 second',$7,$8,$9)`,
         [id,account,i+1,folder,`<${name}@example.test>`,name,read,archived,name==='deleted']);
     }
-    for (const name of ['secondary','twice','archived','deleted','foreign','wrong-label-owner']) {
+    for (const name of ['secondary','twice','archived','deleted','foreign','wrong-label-owner','trash']) {
       // Include duplicate folder labels and malformed foreign account membership.
       const account = ['wrong-label-owner','foreign'].includes(name)?foreign:gmail;
       await pool.query(`INSERT INTO message_labels(message_id,account_id,label_id,folder_path)
         VALUES($1,$2,'INBOX','INBOX'),($1,$2,'custom-inbox','INBOX')`,[marked.get(name),account]);
     }
+    // A label with no projected folder, a label on a disabled account, and a
+    // label whose account does not own its message.
+    await pool.query(`INSERT INTO message_labels(message_id,account_id,label_id,folder_path) VALUES
+      ($1,$2,'null-path',NULL),($3,$4,'INBOX','INBOX'),($5,$6,'cross-owner','INBOX')`,
+      [marked.get('primary'),gmail,marked.get('disabled'),disabled,marked.get('foreign'),gmail]);
   }, 30_000);
   afterAll(async () => {
     // Delete only the synthetic fixtures owned by the two UUIDs above.
@@ -75,14 +99,28 @@ suite('folder membership SQL on PostgreSQL', () => {
     expect(secondPage.messages.map(row=>row.id)).toEqual([marked.get('secondary')]);
   });
 
-  it('is equivalent to the correlated predicate for every filter and account scope', async () => {
-    for(const folder of ['INBOX','Sent','Archive','Missing']) for(const accounts of [[gmail],[gmail,imap],[foreign]]) {
-      const old=`(m.folder=$2 OR EXISTS(SELECT 1 FROM message_labels ml WHERE ml.message_id=m.id AND ml.account_id=m.account_id AND ml.folder_path=$2))`;
-      const next=messageFolderMembershipSql({accountIdsParam:1},2);
-      const rows=await pool.query(`SELECT m.id FROM messages m WHERE m.account_id=ANY($1::uuid[]) AND (${old}) IS DISTINCT FROM (${next})`,[accounts,folder]);
-      expect(rows.rows).toEqual([]);
+  it('matches the legacy tuple predicate for every scope and fixture edge', async () => {
+    const scopes: Array<[TestScope, unknown[]]> = [
+      [{accountIdParam:1},[gmail]],
+      [{accountIdParam:1},[foreign]],
+      [{accountIdParam:1},[disabled]],
+      [{accountIdsParam:1},[[gmail,imap,foreign,disabled]]],
+      [{userIdParam:1},[userId]],
+      [{userIdParam:1},[otherUser]],
+    ];
+    const fixtureAccounts=[gmail,imap,foreign,disabled];
+    for(const [scope,params] of scopes) for(const folder of ['INBOX','Sent','Trash','Archive','Work','Rare','Missing']) {
+      const legacy=legacyMembershipSql(scope,2);
+      const ordered=messageFolderMembershipSql(scope,2);
+      const set=messageFolderMembershipSetSql(scope,2);
+      // Restrict to the fixture accounts: other suites may share the test database.
+      const rows=await pool.query(`SELECT
+        COUNT(*) FILTER (WHERE (${legacy}) IS DISTINCT FROM (${ordered}))::int AS ordered_mismatch,
+        COUNT(*) FILTER (WHERE (${legacy}) IS DISTINCT FROM (${set}))::int AS set_mismatch
+        FROM messages m WHERE m.account_id = ANY($3::uuid[])`,[...params,folder,fixtureAccounts]);
+      expect(rows.rows[0],`${JSON.stringify(scope)} ${folder}`).toEqual({ordered_mismatch:0,set_mismatch:0});
     }
-  });
+  }, 30_000);
 
   it('keeps the large multi-label mailbox plan bounded at normal and low working memory', async () => {
     const scale=await pool.query(`INSERT INTO email_accounts(user_id,name,email_address,imap_host,mail_transport)

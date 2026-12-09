@@ -2,11 +2,11 @@ import { deferMailFlagReadback } from '../../mailFlagState.js';
 import { publishMailStateChanged } from '../../mailStateEvents.js';
 import type { PoolClient } from 'pg';
 import { graphDeltaFields } from './graphDeltaFields.js';
-import { lockGraphMailWrites, admitGraphDeltaLocation, prepareGraphDeltaPage } from './graphMailContinuity.js';
+import { lockGraphMailWrites, admitGraphDeltaLocation, prepareGraphDeltaPage, readGraphLocationSnapshots } from './graphMailContinuity.js';
 import type { GraphLocationChecks } from './graphMailContinuity.js';
-import { query, withSavepoint, withTransaction } from '../../db.js';
-import { toAppError } from '../../../utils/errors.js';
-import { bindVerifiedLegacyGraphMessage } from './graphLegacyMessageBindings.js';
+import { query, withTransaction } from '../../db.js';
+import { bindVerifiedLegacyGraphMessages } from './graphLegacyMessageBindings.js';
+import type { GraphLegacyBindingCandidate } from './graphLegacyMessageBindings.js';
 import { runGraphLegacyMessageBindingRepair } from './graphLegacyMessageBindingRepair.js';
 import { ProviderAuthError } from '../../providerAuthService.js';
 import {
@@ -31,13 +31,12 @@ import {
   localMessageForGraphMessage,
   providerUidForGraphMessage,
 } from './graphMail.js';
-import type { GraphMessage, LocalMailFolder } from './graphMail.js';
+import type { GraphMessage, LocalGraphMessage, LocalMailFolder } from './graphMail.js';
 import { applyIngestRulesToRows } from '../../providerIngestRules.js';
 import { scheduleProviderMailNotifications } from '../../providerMailNotifications.js';
-import { persistConversationCopyForRow } from '../../conversationRowIngest.js';
+import { persistConversationCopiesForRows } from '../../conversationRowIngest.js';
 import { immutableIdsEnabled } from './graphMessageIdType.js';
 import {
-  clearGraphPendingRemoval,
   enqueueGraphBaselineRemovalCandidates,
   enqueueGraphPendingRemoval,
   processGraphPendingRemovals,
@@ -506,13 +505,136 @@ function parseGraphMessagePageCheckpoint(value: string | null | undefined): Grap
 const LOCAL_WINS_SECONDS = 30;
 
 /**
+ * The compatibility UIDs a page will write, resolved against the target folder in one read.
+ *
+ * `messages` keeps the legacy UNIQUE (account_id, uid, folder) beside the provider
+ * identity. The derived number is stable, but two different provider ids can collide on
+ * it, and a collision used to abort the row and need a SAVEPOINT retry. Reading the
+ * folder's numbers once lets the page pick a free one up front, so the ordinary insert
+ * needs no savepoint. Numbers are reserved in page order, so no two messages of one page
+ * pick the same one.
+ */
+async function planGraphMessageUids(
+  client: PoolClient,
+  input: { accountId: string; folderPath: string; messages: ReadonlyArray<{ providerMessageId: string; uid: string }> },
+): Promise<Map<string, string>> {
+  const candidates = input.messages.map(message =>
+    [0, 1, 2].map(attempt => providerUidForGraphMessage(message.providerMessageId, attempt)));
+  const wanted = [...new Set(candidates.flat())];
+  const taken = new Map<string, string>();
+  if (wanted.length) {
+    const existing = await client.query<{ uid: string; provider_message_id: string | null }>(
+      `SELECT uid::text AS uid, provider_message_id
+         FROM messages
+        WHERE account_id = $1 AND folder = $2 AND uid = ANY($3::bigint[])`,
+      [input.accountId, input.folderPath, wanted],
+    );
+    for (const row of existing.rows) taken.set(row.uid, row.provider_message_id ?? '');
+  }
+  const planned = new Map<string, string>();
+  for (const [index, message] of input.messages.entries()) {
+    const uid = candidates[index]!.find(candidate => {
+      const owner = taken.get(candidate);
+      return owner === undefined || owner === message.providerMessageId;
+    });
+    if (!uid) continue;
+    planned.set(message.providerMessageId, uid);
+    taken.set(uid, message.providerMessageId);
+  }
+  return planned;
+}
+
+interface AppliedGraphRow {
+  id: string;
+  inserted: boolean;
+  flags_protected: boolean;
+}
+
+/** Upsert one message row, including the header hydration the caller used to update separately. */
+async function upsertGraphMessageRow(
+  client: PoolClient,
+  context: MessageContext,
+  message: GraphMessage,
+  local: LocalGraphMessage,
+  uid: string,
+): Promise<AppliedGraphRow | null> {
+  const result = await client.query<AppliedGraphRow>(
+    `INSERT INTO messages (
+       account_id, uid, folder, provider_message_id, message_id, thread_id, subject, from_name, from_email,
+       to_addresses, cc_addresses, reply_to, list_unsubscribe, list_unsubscribe_post,
+       date, snippet, is_read, is_starred, has_attachments, synced_at, draft_bcc_addresses,
+       parsed_headers, parsed_headers_complete
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,NOW(),$22::jsonb,$23::jsonb,$24)
+     ON CONFLICT (account_id, provider_message_id) WHERE provider_message_id IS NOT NULL DO UPDATE SET
+     provider_visibility_checked_at = CASE WHEN messages.is_deleted OR messages.is_archived
+       THEN NULL ELSE messages.provider_visibility_checked_at END,
+       folder = EXCLUDED.folder,
+       uid = EXCLUDED.uid,
+       message_id = CASE WHEN $21::jsonb ? 'internetMessageId' THEN EXCLUDED.message_id ELSE messages.message_id END,
+       thread_id = CASE WHEN $21::jsonb ? 'conversationId' THEN EXCLUDED.thread_id ELSE messages.thread_id END,
+       subject = CASE WHEN $21::jsonb ? 'subject' THEN EXCLUDED.subject ELSE messages.subject END,
+       from_name = CASE WHEN $21::jsonb ? 'from' THEN EXCLUDED.from_name ELSE messages.from_name END,
+       from_email = CASE WHEN $21::jsonb ? 'from' THEN EXCLUDED.from_email ELSE messages.from_email END,
+       to_addresses = CASE WHEN $21::jsonb ? 'toRecipients' THEN EXCLUDED.to_addresses ELSE messages.to_addresses END,
+       cc_addresses = CASE WHEN $21::jsonb ? 'ccRecipients' THEN EXCLUDED.cc_addresses ELSE messages.cc_addresses END,
+       draft_bcc_addresses = CASE WHEN $21::jsonb ? 'bccRecipients' THEN EXCLUDED.draft_bcc_addresses ELSE messages.draft_bcc_addresses END,
+       reply_to = CASE WHEN $21::jsonb ? 'replyTo' THEN EXCLUDED.reply_to ELSE messages.reply_to END,
+       -- Graph delta entries may omit internet headers; retain prior hydration.
+       list_unsubscribe = COALESCE(EXCLUDED.list_unsubscribe, messages.list_unsubscribe),
+       list_unsubscribe_post = COALESCE(EXCLUDED.list_unsubscribe_post, messages.list_unsubscribe_post),
+       date = CASE WHEN $21::jsonb ?| ARRAY['receivedDateTime','sentDateTime'] THEN EXCLUDED.date ELSE messages.date END,
+       snippet = CASE WHEN $21::jsonb ? 'bodyPreview' THEN EXCLUDED.snippet ELSE messages.snippet END,
+       is_read = CASE
+         WHEN NOT ($21::jsonb ? 'isRead') THEN messages.is_read
+         WHEN NOT EXISTS (
+           SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
+             AND intent.flag = '\\Seen' AND intent.status IN ('pending','writing','readback')
+         ) AND (messages.read_changed_at IS NULL OR messages.read_changed_at < NOW() - make_interval(secs => $20))
+           THEN EXCLUDED.is_read ELSE messages.is_read END,
+       is_starred = CASE
+         WHEN NOT ($21::jsonb ? 'flag') THEN messages.is_starred
+         WHEN NOT EXISTS (
+           SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
+             AND intent.flag = '\\Flagged' AND intent.status IN ('pending','writing','readback')
+         ) AND (messages.star_changed_at IS NULL OR messages.star_changed_at < NOW() - make_interval(secs => $20))
+           THEN EXCLUDED.is_starred ELSE messages.is_starred END,
+       has_attachments = CASE WHEN $21::jsonb ? 'hasAttachments' THEN EXCLUDED.has_attachments ELSE messages.has_attachments END,
+       -- The former separate headers UPDATE, folded into the same statement.
+       parsed_headers = CASE WHEN $24::boolean THEN $23::jsonb ELSE messages.parsed_headers END,
+       parsed_headers_complete = messages.parsed_headers_complete OR $24::boolean,
+       synced_at = NOW()
+     RETURNING id, (xmax = 0) AS inserted,
+       (read_changed_at >= NOW() - make_interval(secs => $20)
+        OR star_changed_at >= NOW() - make_interval(secs => $20)
+        OR EXISTS (SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
+                    AND intent.status IN ('pending','writing','readback'))) IS TRUE AS flags_protected`,
+    [
+      context.accountId, uid, context.folderPath, local.providerMessageId, local.messageId, local.threadId,
+      local.subject, local.fromName, local.fromEmail,
+      JSON.stringify(local.toAddresses), JSON.stringify(local.ccAddresses), JSON.stringify(local.replyTo),
+      local.listUnsubscribe, local.listUnsubscribePost,
+      local.date, local.snippet, local.isRead, local.isStarred, local.hasAttachments, LOCAL_WINS_SECONDS,
+      JSON.stringify(graphDeltaFields(message)),
+      JSON.stringify(local.bccAddresses),
+      local.parsedHeadersComplete ? JSON.stringify(local.parsedHeaders) : null,
+      local.parsedHeadersComplete,
+    ],
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
  * Upsert one page of messages.
  *
  * The `ON CONFLICT` target is the partial provider-identity index: an identical
  * message is updated in place, so re-reading the same page changes nothing. A `uid`
  * collision — astronomically unlikely, and possible only between two *different*
- * provider ids — is resolved by asking for the next derived number instead of
- * failing the page.
+ * provider ids — is resolved before any row is written instead of failing the page.
+ *
+ * The page's repeated reads and writes are batched: one location read for every
+ * identity, one UID read, one upsert per row, one legacy-binding candidate join and
+ * one pending-removal delete. Each statement is still page-scoped by the same
+ * account lock, so the projection order and outcome do not change.
  */
 export async function applyGraphMailMessagesPage(
   client: PoolClient,
@@ -522,7 +644,35 @@ export async function applyGraphMailMessagesPage(
 ): Promise<{ created: number; updated: number; deleted: number; skipped: number; rowIds: string[]; ingestRowIds: string[] }> {
   await lockGraphMailWrites(client, context.accountId);
   const totals = { created: 0, updated: 0, deleted: 0, skipped: 0, rowIds: [] as string[], ingestRowIds: [] as string[] };
-  for (const message of messages) {
+
+  // Everything a page can decide in one read is read once, before any row is written.
+  const live: Array<{ index: number; local: LocalGraphMessage }> = [];
+  for (const [index, message] of messages.entries()) {
+    if (!message.id || message['@removed']) continue;
+    const local = localMessageForGraphMessage(message);
+    if (local) live.push({ index, local });
+  }
+  const locationSnapshots = await readGraphLocationSnapshots(
+    client, context.accountId, live.map(entry => entry.local.providerMessageId),
+  );
+  const plannedUids = await planGraphMessageUids(client, {
+    accountId: context.accountId,
+    folderPath: context.folderPath,
+    messages: live.map(entry => ({ providerMessageId: entry.local.providerMessageId, uid: entry.local.uid })),
+  });
+  const localByIndex = new Map(live.map(entry => [entry.index, entry.local]));
+
+  // One DELETE for the page, flushed before a tombstone could enqueue a row again so
+  // the order-dependent outcome of the former per-message deletes is preserved exactly.
+  const pendingRemovalClears: string[] = [];
+  const flushPendingRemovalClears = async () => {
+    if (!pendingRemovalClears.length) return;
+    const rowIds = pendingRemovalClears.splice(0);
+    await client.query('DELETE FROM graph_pending_message_removals WHERE message_row_id = ANY($1::uuid[])', [rowIds]);
+  };
+  const legacyCandidates: GraphLegacyBindingCandidate[] = [];
+
+  for (const [messageIndex, message] of messages.entries()) {
     if (!message.id) { totals.skipped += 1; continue; }
     if (message['@removed']) {
       // Be conservative with destructive provider events. Only an explicit
@@ -539,6 +689,9 @@ export async function applyGraphMailMessagesPage(
         continue;
       }
 
+      // Preserve the former order: a live row applied earlier cleared its
+      // tombstone immediately, so it must be cleared before this one is queued.
+      await flushPendingRemovalClears();
       await enqueueGraphPendingRemoval(client, {
         connectionId: context.connectionId,
         accountId: context.accountId,
@@ -552,114 +705,53 @@ export async function applyGraphMailMessagesPage(
     if (!await admitGraphDeltaLocation(client, {
       accountId: context.accountId, connectionId: context.connectionId,
       folderPath: context.folderPath, messageId: message.id, checks: locationChecks,
+      snapshots: locationSnapshots,
     })) { totals.skipped += 1; continue; }
-    const local = localMessageForGraphMessage(message);
+    const local = localByIndex.get(messageIndex);
     if (!local) { totals.skipped += 1; continue; }
-    let applied: { id: string; inserted: boolean; flags_protected: boolean } | null = null;
-    for (let attempt = 0; attempt < 3 && !applied; attempt++) {
-      const uid = attempt === 0 ? local.uid : providerUidForGraphMessage(local.providerMessageId, attempt);
-      try {
-        // The legacy (account_id, uid, folder) index can reject the derived number, and a failed statement
-        // aborts the transaction; the savepoint is what lets the next attempt run at all (DB-01).
-        applied = await withSavepoint(client, `graph_uid_${attempt}`, async () => {
-          const result = await client.query<{ id: string; inserted: boolean; flags_protected: boolean }>(
-            `INSERT INTO messages (
-               account_id, uid, folder, provider_message_id, message_id, thread_id, subject, from_name, from_email,
-               to_addresses, cc_addresses, reply_to, list_unsubscribe, list_unsubscribe_post,
-               date, snippet, is_read, is_starred, has_attachments, synced_at, draft_bcc_addresses
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,NOW(),$22::jsonb)
-             ON CONFLICT (account_id, provider_message_id) WHERE provider_message_id IS NOT NULL DO UPDATE SET
-             provider_visibility_checked_at = CASE WHEN messages.is_deleted OR messages.is_archived
-               THEN NULL ELSE messages.provider_visibility_checked_at END,
-               folder = EXCLUDED.folder,
-               uid = EXCLUDED.uid,
-               message_id = CASE WHEN $21::jsonb ? 'internetMessageId' THEN EXCLUDED.message_id ELSE messages.message_id END,
-               thread_id = CASE WHEN $21::jsonb ? 'conversationId' THEN EXCLUDED.thread_id ELSE messages.thread_id END,
-               subject = CASE WHEN $21::jsonb ? 'subject' THEN EXCLUDED.subject ELSE messages.subject END,
-               from_name = CASE WHEN $21::jsonb ? 'from' THEN EXCLUDED.from_name ELSE messages.from_name END,
-               from_email = CASE WHEN $21::jsonb ? 'from' THEN EXCLUDED.from_email ELSE messages.from_email END,
-               to_addresses = CASE WHEN $21::jsonb ? 'toRecipients' THEN EXCLUDED.to_addresses ELSE messages.to_addresses END,
-               cc_addresses = CASE WHEN $21::jsonb ? 'ccRecipients' THEN EXCLUDED.cc_addresses ELSE messages.cc_addresses END,
-               draft_bcc_addresses = CASE WHEN $21::jsonb ? 'bccRecipients' THEN EXCLUDED.draft_bcc_addresses ELSE messages.draft_bcc_addresses END,
-               reply_to = CASE WHEN $21::jsonb ? 'replyTo' THEN EXCLUDED.reply_to ELSE messages.reply_to END,
-               -- Graph delta entries may omit internet headers; retain prior hydration.
-               list_unsubscribe = COALESCE(EXCLUDED.list_unsubscribe, messages.list_unsubscribe),
-               list_unsubscribe_post = COALESCE(EXCLUDED.list_unsubscribe_post, messages.list_unsubscribe_post),
-               date = CASE WHEN $21::jsonb ?| ARRAY['receivedDateTime','sentDateTime'] THEN EXCLUDED.date ELSE messages.date END,
-               snippet = CASE WHEN $21::jsonb ? 'bodyPreview' THEN EXCLUDED.snippet ELSE messages.snippet END,
-               is_read = CASE
-                 WHEN NOT ($21::jsonb ? 'isRead') THEN messages.is_read
-                 WHEN NOT EXISTS (
-                   SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
-                     AND intent.flag = '\\Seen' AND intent.status IN ('pending','writing','readback')
-                 ) AND (messages.read_changed_at IS NULL OR messages.read_changed_at < NOW() - make_interval(secs => $20))
-                   THEN EXCLUDED.is_read ELSE messages.is_read END,
-               is_starred = CASE
-                 WHEN NOT ($21::jsonb ? 'flag') THEN messages.is_starred
-                 WHEN NOT EXISTS (
-                   SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
-                     AND intent.flag = '\\Flagged' AND intent.status IN ('pending','writing','readback')
-                 ) AND (messages.star_changed_at IS NULL OR messages.star_changed_at < NOW() - make_interval(secs => $20))
-                   THEN EXCLUDED.is_starred ELSE messages.is_starred END,
-               has_attachments = CASE WHEN $21::jsonb ? 'hasAttachments' THEN EXCLUDED.has_attachments ELSE messages.has_attachments END,
-               synced_at = NOW()
-             RETURNING id, (xmax = 0) AS inserted,
-               (read_changed_at >= NOW() - make_interval(secs => $20)
-                OR star_changed_at >= NOW() - make_interval(secs => $20)
-                OR EXISTS (SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = messages.id
-                            AND intent.status IN ('pending','writing','readback'))) IS TRUE AS flags_protected`,
-            [
-              context.accountId, uid, context.folderPath, local.providerMessageId, local.messageId, local.threadId,
-              local.subject, local.fromName, local.fromEmail,
-              JSON.stringify(local.toAddresses), JSON.stringify(local.ccAddresses), JSON.stringify(local.replyTo),
-              local.listUnsubscribe, local.listUnsubscribePost,
-              local.date, local.snippet, local.isRead, local.isStarred, local.hasAttachments, LOCAL_WINS_SECONDS,
-              JSON.stringify(graphDeltaFields(message)),
-              JSON.stringify(local.bccAddresses),
-            ],
-          );
-          return result.rows[0] ?? null;
-        });
-        if (applied) {
-          // Persist before the delta/history cursor can advance, including when the
-          // protected value happens to agree: the provider may change again meanwhile.
-          if (applied.flags_protected) await deferMailFlagReadback(applied.id, client);
-          await client.query(
-            `UPDATE messages
-                SET parsed_headers = CASE WHEN $3 THEN $2::jsonb ELSE parsed_headers END,
-                    parsed_headers_complete = parsed_headers_complete OR $3
-              WHERE id = $1`,
-            [applied.id, JSON.stringify(local.parsedHeaders), local.parsedHeadersComplete],
-          );
-          // A legacy IMAP row remains a distinct physical copy. Bind it only after
-          // Graph has given us one verified provider record and strict corroborating
-          // metadata makes exactly one counterpart eligible.
-          await bindVerifiedLegacyGraphMessage(client, {
-            accountId: context.accountId,
-            connectionId: context.connectionId,
-            canonicalMessageId: applied.id,
-            providerMessageId: local.providerMessageId,
-            rfcMessageId: local.messageId,
-            fromEmail: local.fromEmail,
-            date: local.date,
-          });
-          // The id is collected so the caller can run the conversation projection
-          // **after** this transaction commits: the engine opens its own, and nesting
-          // the two is the mistake this return value exists to prevent.
-          await clearGraphPendingRemoval(client, applied.id);
-          totals.rowIds.push(applied.id);
-          if (applied.inserted) { totals.created += 1; totals.ingestRowIds.push(applied.id); }
-          else totals.updated += 1;
-        }
-      } catch (caught) {
-        // 23505 here is the legacy (account_id, uid, folder) index: another message
-        // already owns this derived number, so ask for the next one.
-        if (toAppError(caught).code === '23505') continue;
-        throw caught;
-      }
-    }
-    if (!applied) totals.skipped += 1;
+    const uid = plannedUids.get(local.providerMessageId);
+    // No free compatibility number among the bounded attempts: the row is skipped,
+    // exactly as the former three-attempt retry loop ended.
+    if (!uid) { totals.skipped += 1; continue; }
+    // The UID was resolved against the folder under the page lock, so the ordinary
+    // insert needs no SAVEPOINT. A residual unique violation is a genuine conflict
+    // (a writer outside this account lock); the page fails, its cursor is not
+    // advanced and the next run retries it.
+    const applied = await upsertGraphMessageRow(client, context, message, local, uid);
+    if (!applied) { totals.skipped += 1; continue; }
+    // This transaction has now written the row, so a later duplicate of the same
+    // identity in this page must re-read it instead of trusting the page snapshot.
+    locationSnapshots.delete(message.id);
+    // Persist before the delta/history cursor can advance, including when the
+    // protected value happens to agree: the provider may change again meanwhile.
+    if (applied.flags_protected) await deferMailFlagReadback(applied.id, client);
+    // A legacy IMAP row remains a distinct physical copy. Bind it only after
+    // Graph has given us one verified provider record and strict corroborating
+    // metadata makes exactly one counterpart eligible. The candidate read runs
+    // once for the page and the binding writes keep this row order.
+    legacyCandidates.push({
+      canonicalMessageId: applied.id,
+      providerMessageId: local.providerMessageId,
+      rfcMessageId: local.messageId,
+      fromEmail: local.fromEmail,
+      date: local.date,
+    });
+    // The id is collected so the caller can run the conversation projection
+    // **after** this transaction commits: the engine opens its own, and nesting
+    // the two is the mistake this return value exists to prevent.
+    pendingRemovalClears.push(applied.id);
+    totals.rowIds.push(applied.id);
+    if (applied.inserted) { totals.created += 1; totals.ingestRowIds.push(applied.id); }
+    else totals.updated += 1;
   }
+
+  await bindVerifiedLegacyGraphMessages(client, {
+    accountId: context.accountId,
+    connectionId: context.connectionId,
+    folderPath: context.folderPath,
+    messages: legacyCandidates,
+  });
+  await flushPendingRemovalClears();
   return totals;
 }
 
@@ -686,20 +778,18 @@ export async function listGraphFolderTargets(client: PoolClient, input: { connec
 /**
  * Project the messages a page wrote into the conversation engine.
  *
- * Called **after** the page's transaction commits — the engine opens its own — and one
- * row at a time so a single failure is recorded against that row by the shared
- * function rather than aborting the sync. The body of a Graph message is not needed
- * here: delivery and provider metadata come from the persisted row, which is what the
- * ingest paths share.
+ * Called **after** the page's transaction commits. The engine runs the whole page
+ * in one SERIALIZABLE transaction under the per-account serialize key, with a
+ * SAVEPOINT per row, so a single failure is recorded against that row instead of
+ * aborting the sync. The body of a Graph message is not needed here: delivery and
+ * provider metadata come from the persisted row, which is what the ingest paths share.
  *
  * Exported because provider-side search writes rows through the same projection and
  * must run the same post-commit step, rather than a second copy of it.
  */
 export async function persistConversations(rowIds: readonly string[], account: ConversationAccountRow): Promise<void> {
-  for (const rowId of rowIds) {
-    await persistConversationCopyForRow(rowId, account, null).catch(error =>
-      console.warn(`Graph conversation projection failed for ${rowId}:`, error instanceof Error ? error.message : error));
-  }
+  await persistConversationCopiesForRows(rowIds, account).catch(error =>
+    console.warn('Graph conversation projection failed:', error instanceof Error ? error.message : error));
 }
 
 
@@ -830,7 +920,10 @@ export async function syncGraphMailMessagesForAccount(input: {
   const account = accountResult.rows[0];
   if (!account) return { accountId: input.accountId, folders: 0, created: 0, updated: 0, deleted: 0, skipped: 0, fullSyncFolders: 0, incompleteFolders: 0, failedFolders: 0 };
 
-  await reconcileGraphMailVisibility(input);
+  // Resolve the immutable-id preference once per account run and hand it to every
+  // folder/visibility/removal pass, instead of re-reading the connection per folder.
+  const immutableIds = await immutableIdsEnabled(input.connectionId);
+  await reconcileGraphMailVisibility({ ...input, immutableIds });
   const targets = await withTransaction(client => listGraphFolderTargets(client, input));
   const totals: GraphMailMessageSyncResult = {
     accountId: input.accountId, folders: 0, created: 0, updated: 0, deleted: 0, skipped: 0, fullSyncFolders: 0, incompleteFolders: 0, failedFolders: 0,
@@ -838,7 +931,7 @@ export async function syncGraphMailMessagesForAccount(input: {
 
   for (const target of targets) {
     try {
-      const result = await syncGraphMailMessagesForFolder({ ...input, account, target });
+      const result = await syncGraphMailMessagesForFolder({ ...input, account, target, immutableIds });
       totals.folders += 1;
       totals.created += result.created;
       totals.updated += result.updated;
@@ -877,6 +970,7 @@ export async function syncGraphMailMessagesForAccount(input: {
     userId: input.userId,
     connectionId: input.connectionId,
     accountId: input.accountId,
+    immutableIds,
     ...(input.config ? { config: input.config } : {}),
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
   });
@@ -917,6 +1011,8 @@ export async function syncGraphMailMessagesForFolder(input: {
   owner?: string;
   /** The page cap for this folder's delta; see the account-level input. */
   maxPages?: number;
+  /** Resolved once by the account-level caller; omitted callers read the connection here. */
+  immutableIds?: boolean;
 }): Promise<FolderMessageSyncResult> {
   const syncStateId = await withTransaction(client => ensureSyncState(client, {
     userId: input.userId,
@@ -942,7 +1038,7 @@ export async function syncGraphMailMessagesForFolder(input: {
     userId: input.userId,
     connectionId: input.connectionId,
     owner,
-    immutableIds: await immutableIdsEnabled(input.connectionId),
+    immutableIds: input.immutableIds ?? await immutableIdsEnabled(input.connectionId),
     ...(input.config ? { config: input.config } : {}),
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
   };

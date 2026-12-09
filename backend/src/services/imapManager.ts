@@ -4848,7 +4848,9 @@ export class ImapManager {
     const native = account.mail_transport === 'gmail_api' || account.mail_transport === 'microsoft_graph';
     if (!native && !providerProfile(account).snippetIndex) return; // respect provider refusal/backoff profiles
     await prefetchVisibleBodies(account, messageIds.map(String), native
-      ? message => readNativePrefetchBody(account, message)
+      ? (message, immutableIds) => immutableIds === undefined
+        ? readNativePrefetchBody(account, message)
+        : readNativePrefetchBody(account, message, immutableIds)
       : message => this.fetchMessageBody(account, message.uid, message.folder));
   }
 

@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 // The component, store and i18n read DOM globals at import time, so everything
 // that depends on them is imported after global-jsdom has registered the DOM.
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
-await import('../i18n.ts');
+const { initI18n } = await import('../i18n.ts');
+await initI18n();
 const { useStore } = await import('../store/index.ts');
 const { api } = await import('../utils/api.ts');
 const { default: LoginPage } = await import('./LoginPage.tsx');
