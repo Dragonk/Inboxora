@@ -22,6 +22,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 
 ### Changed
 - Add concurrent supporting indexes for provider-operation lookups (`resource_id`, provider message id in the payload) and for the composite tenant foreign keys on `messages`. The journal and the RI triggers previously scanned tables that only grow; no row or existing index is changed.
+- CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
 ## [4.4.8] - 2026-12-08
 
