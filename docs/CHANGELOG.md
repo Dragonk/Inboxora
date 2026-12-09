@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- Add concurrent supporting indexes for provider-operation lookups (`resource_id`, provider message id in the payload) and for the composite tenant foreign keys on `messages`. The journal and the RI triggers previously scanned tables that only grow; no row or existing index is changed.
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed
