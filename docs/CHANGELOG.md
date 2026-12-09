@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- The bundled nginx and Caddy edge configurations now compress text responses (JavaScript, CSS, JSON, XML, SVG) with gzip. nginx defaults to `gzip off`, so the frontend bundle and API JSON were previously transferred uncompressed; already-compressed binary formats (images, woff2) stay uncompressed. A regression test pins the directive on both the Docker and native nginx configurations and the Caddy profile.
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
 ## [4.4.8] - 2026-12-08
