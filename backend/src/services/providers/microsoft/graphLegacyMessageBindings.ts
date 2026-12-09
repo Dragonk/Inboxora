@@ -106,7 +106,99 @@ export async function bindVerifiedLegacyGraphMessage(
     })));
     return 'ambiguous';
   }
-  const legacyMessageId = candidates.rows[0]!.id;
+  return recordVerifiedLegacyBinding(client, input, candidates.rows[0]!.id);
+}
+
+/** One canonical row a page wants to bind to its legacy IMAP-era counterpart. */
+export interface GraphLegacyBindingCandidate {
+  canonicalMessageId: string;
+  providerMessageId: string;
+  rfcMessageId: string | null;
+  fromEmail: string | null;
+  date: string | Date | null;
+}
+
+/**
+ * Bind a whole page in one candidate read.
+ *
+ * Every applied row of a Graph page lives in the same folder (the upsert always
+ * writes the delta's folder), so the per-message candidate SELECT can be evaluated
+ * once for the page: the arrays are unnested and joined with the exact predicate of
+ * `bindVerifiedLegacyGraphMessage`, keeping its per-canonical `ORDER BY id LIMIT 2`.
+ * The binding writes then run in page order, so two canonical rows competing for
+ * one legacy row resolve exactly as they did one by one.
+ */
+export async function bindVerifiedLegacyGraphMessages(
+  client: QueryExecutor,
+  input: {
+    accountId: string;
+    connectionId: string;
+    folderPath: string;
+    messages: readonly GraphLegacyBindingCandidate[];
+  },
+): Promise<void> {
+  const eligible = input.messages.filter(message => message.rfcMessageId?.trim());
+  if (!eligible.length) return;
+  // A page can repeat one physical identity; one candidate read and one binding
+  // write per canonical row is enough (the second pass would find the binding).
+  const pageEntries = [...new Map(eligible.map(message => [message.canonicalMessageId, message])).values()];
+  const candidates = await client.query<{ canonical_message_id: string; legacy_message_id: string }>(
+    `SELECT v.canonical_message_id, m.id AS legacy_message_id
+       FROM unnest($2::uuid[], $3::text[], $4::text[], $5::timestamptz[])
+         AS v(canonical_message_id, rfc_message_id, from_email, message_date)
+       JOIN LATERAL (
+         SELECT legacy.id
+           FROM messages legacy
+          WHERE legacy.account_id = $1
+            AND NULLIF(BTRIM(legacy.provider_message_id), '') IS NULL
+            AND NULLIF(BTRIM(legacy.message_id), '') = v.rfc_message_id
+            AND legacy.from_email IS NOT DISTINCT FROM v.from_email
+            AND legacy.date IS NOT DISTINCT FROM v.message_date
+            AND legacy.id <> v.canonical_message_id
+            AND legacy.folder = $6
+          ORDER BY legacy.id
+          LIMIT 2
+       ) m ON TRUE`,
+    [
+      input.accountId,
+      pageEntries.map(message => message.canonicalMessageId),
+      pageEntries.map(message => message.rfcMessageId!.trim()),
+      pageEntries.map(message => message.fromEmail),
+      pageEntries.map(message => message.date),
+      input.folderPath,
+    ],
+  );
+  const byCanonical = new Map<string, string[]>();
+  for (const row of candidates.rows) {
+    const found = byCanonical.get(row.canonical_message_id) ?? [];
+    if (!found.includes(row.legacy_message_id)) found.push(row.legacy_message_id);
+    byCanonical.set(row.canonical_message_id, found);
+  }
+  for (const message of pageEntries) {
+    const found = byCanonical.get(message.canonicalMessageId) ?? [];
+    if (found.length === 0) continue;
+    if (found.length !== 1) {
+      await Promise.all(found.map(legacyMessageId => markGraphBindingNeedsReview(client, {
+        legacyMessageId, canonicalMessageId: message.canonicalMessageId,
+        accountId: input.accountId, connectionId: input.connectionId, reason: 'multiple_legacy_candidates',
+      })));
+      continue;
+    }
+    await recordVerifiedLegacyBinding(client, {
+      accountId: input.accountId, connectionId: input.connectionId, canonicalMessageId: message.canonicalMessageId,
+    }, found[0]!);
+  }
+}
+
+/**
+ * Record the binding for one verified candidate, preserving a conflicting binding
+ * as a review case instead of overwriting it.
+ */
+async function recordVerifiedLegacyBinding(
+  client: QueryExecutor,
+  input: { accountId: string; connectionId: string; canonicalMessageId: string },
+  legacyMessageId: string,
+): Promise<'bound' | 'ambiguous'> {
   const inserted = await client.query<{ legacy_message_id: string }>(
     `INSERT INTO graph_legacy_message_bindings
        (legacy_message_id, canonical_message_id, account_id, connection_id, status, evidence)
