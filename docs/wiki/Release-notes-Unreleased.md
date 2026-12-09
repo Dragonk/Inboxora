@@ -288,6 +288,50 @@ upgrade to `Secure` on HTTPS in production without a downgrade over cleartext, a
 that a session past its absolute deadline is destroyed and its cookie cleared.
 Backend `tsc --noEmit` and ESLint pass.
 
+## On-demand language catalogs
+
+The frontend no longer ships all nine interface catalogs in its first-paint bundle. English, the
+fallback, stays bundled; German, French, Spanish, Italian, Russian, Simplified Chinese, Polish and
+Czech are downloaded as separate chunks when the saved or selected language needs them. The store
+chunk that carried every catalog dropped from about 463 kB gzip to about 93 kB gzip, and each
+catalog is now a 44-54 kB gzip chunk fetched only by users of that language.
+
+The app waits for the saved language before the first render, so a non-English user does not see
+an English flash while the catalog loads. If the catalog chunk cannot be downloaded, the app
+renders with the bundled English fallback instead of staying blank. Returning to a language whose
+chunk was already downloaded costs no additional request, and a language whose download failed is
+retried the next time it is selected.
+
+### Offline limitation
+
+A language whose catalog has not been downloaded yet needs the frontend assets (or their HTTP
+cache) to be reachable. Offline, the lock screen, login and every already-downloaded language keep
+working, and anything not available falls back to English; a newly selected language that is not
+cached stays in English until it can be fetched. English is always available.
+
+### Validation
+
+`frontend/src/locales/i18n-source.test.ts` covers loading a catalog on demand, English staying
+bundled, a newer language pick superseding a pending switch, retrying a failed download, and
+rejecting inherited object properties (`constructor`) as language codes. Frontend typecheck,
+ESLint, the i18n suite and the full unit suite pass, and the production build emits the eight
+catalogs as separate lazy chunks that are not preloaded in `index.html`.
+
+## Language change keeps the live mail socket connected
+
+Changing the interface language used to re-run the WebSocket effect: the hook's notification
+strings came from the `t` function returned by `useTranslation`, whose identity changes with the
+language, and it was part of the socket lifecycle dependencies. The cleanup cancelled the pending
+mail refresh and invalidated in-flight unread-count requests, so a language switch could interrupt
+live mail updates and unread counts. The hook now reads those strings from the stable i18n
+singleton, so the interface updates without reconnecting a healthy socket.
+
+### Validation
+
+`frontend/src/hooks/useWebSocket.notification.test.ts` asserts that the socket lifecycle
+dependencies no longer include a hook-bound translation function. Frontend typecheck, ESLint and
+the full unit suite pass.
+
 ## Known safe limitations
 
 - Android cleartext is limited to `localhost`, `127.0.0.1` and `10.0.2.2`; IPv6 loopback `::1` and
@@ -345,3 +389,251 @@ n
   with worker processes as `nginx`, and a Node process with `cap_drop: ALL` writes to the `/tmp`
   `tmpfs`. The full stack was not started as part of the change.
 n
+
+## Hot-path support indexes (migration 0177)
+
+`0177_mail_hot_path_support_indexes.sql` runs after `0176` and adds four indexes
+built with `CREATE INDEX CONCURRENTLY`:
+
+- `provider_operations (resource_id, user_id, account_id) WHERE resource_id IS NOT NULL`
+  and `provider_operations (user_id, account_id, (payload->>'providerMessageId'))`
+  - the visibility reconciliation and the body-cache retention probe filter on
+  these columns, and the journal had no index for them;
+- `messages (conversation_id, conversation_user_id, account_id)` and
+  `messages (logical_message_id, conversation_user_id, account_id)` - the
+  composite tenant foreign keys are checked by RI triggers on every parent
+  delete, and the existing supporting indexes are partial (`is_deleted = false`),
+  which RI cannot use.
+
+### Operator impact
+
+- Apply the migration before deploying the application version that expects it.
+  It is additive: no row is rewritten and no existing index is dropped.
+- `CONCURRENTLY` does not block mail writes, but it is slower than a plain build,
+  uses disk roughly equal to the final index size and produces WAL. On a large
+  mailbox plan for minutes and for temporary I/O; run it in a low-traffic window.
+- If a build is interrupted, `IF NOT EXISTS` keeps the resulting INVALID index.
+  A repair migration (the `0175` precedent) must drop and rebuild it; the runner
+  will not re-run the same migration.
+
+### Known limitations
+
+- The indexes accelerate lookups; they do not reduce the number of rows scanned
+  by the mailbox list, which is addressed separately.
+
+### Validation
+
+- `migrationIntegrity.test.ts` pins the complete statements (including the
+  absence of a partial `is_deleted` predicate on the FK indexes).
+- The full migration chain was applied to a throwaway PostgreSQL 16 database and
+  all four indexes report `indisvalid = true`.
+## Edge compression for text responses
+
+The bundled edge configurations now compress text responses with gzip. nginx
+defaults to `gzip off`, so the frontend bundle (about 3 MB of JavaScript before
+minification-aware measurement, roughly 900 KB gzip) and API JSON were sent
+uncompressed on every cold load. The Docker nginx configuration, the native
+`contrib/nginx.conf` template and the Caddy HTTPS profile all enable it for
+JavaScript, CSS, JSON, XML, the web manifest and SVG; already-compressed binary
+formats (images, fonts) are deliberately excluded.
+
+### Operator impact
+
+- No configuration change is required: the settings ship in the bundled
+  configurations. Operators who maintain their own nginx/Caddy config can copy
+  the directives.
+- `gzip_proxied any` keeps compression working behind another reverse proxy.
+- In the native nginx template the directives live inside the server blocks, so
+  an inherited `gzip` setting from the parent `http` block is overridden instead
+  of duplicated (a duplicate directive in the same context is a fatal nginx
+  error).
+
+### Known limitations
+
+- Pre-compressed static files (`gzip_static`) are not generated by the build;
+  nginx compresses on the fly. Caddy uses gzip (not zstd) in the bundled
+  profile.
+- Already-compressed formats are not compressed again.
+
+### Validation
+
+- New regression cases in `frontend/nginx.dav.test.ts` assert the directives in
+  both nginx configurations and the Caddy profile, that binary types stay out of
+  `gzip_types`, that comment text cannot satisfy the assertions, and that the
+  native template does not declare gzip in the shared context.
+- `nginx -t` passes for `frontend/nginx.conf` and `contrib/nginx.conf` in
+  `nginx:alpine` (nginx 1.31.10).
+- Frontend typecheck and the focused test file pass.
+
+## Mail list paging
+
+The flat mail list now matches a folder through an ordered predicate: the owning account's
+`folder` is checked directly, and Gmail labels are matched with an `EXISTS` semi-join. Two
+additive concurrent indexes on `messages (account_id, date DESC NULLS LAST, id DESC)` back it:
+one partial for `is_deleted = false AND is_archived = false`, and one `is_deleted`-only for the
+Archive view, whose `(folder = 'Archive' OR is_archived = true)` filter does not imply the partial
+predicate. On a seeded 300,000-message PostgreSQL 16 mailbox the specific-account INBOX page went
+from ~1.16 s to 0.2 ms and the Archive page from 16 ms to 0.23 ms.
+
+### Operator impact
+
+- Migration `0181_mail_list_order_index.sql` is additive and runs outside a transaction with
+  `CREATE INDEX CONCURRENTLY`; it rewrites no rows. It follows 0180, so apply the earlier chain first. As with
+  every concurrent index build, an interrupted run can leave an INVALID index that
+  `IF NOT EXISTS` keeps; rebuild it with a forward-repair migration (the 0175 precedent) before
+  relying on the plan.
+- No configuration change is required.
+
+### Known limitations
+
+- Counts, unread counts, category counts and threaded lists deliberately keep the set-based
+  membership: the ordered form measured slower for whole-set aggregation (INBOX count
+  ~1.18 s -> ~1.33 s) and it loses the label-driven plan for rare labels.
+- A rare label page can cost ~120 ms on the 300k mailbox because the ordered scan walks dates
+  until it finds matches (the set plan was ~1 ms). The INBOX page remains sub-millisecond.
+- The unified inbox across several accounts does not benefit: `account_id = ANY(...)` cannot
+  produce a global date order from the account-leading index, so it stays at the previous
+  ~1.2-1.4 s.
+
+### Validation
+
+- Differential PostgreSQL test: the new predicate and the frozen legacy tuple-union predicate
+  return the same rows for INBOX, Sent, Trash, Archive, a custom label and a missing folder across
+  account, account-set and user scopes, covering folder+label, label-only, folder-only, duplicate
+  labels, NULL `folder_path`, archived INBOX rows, malformed cross-account labels, disabled
+  accounts and unified scope.
+- `npx tsc --noEmit`, ESLint on the touched files and the focused vitest suites pass; the
+  integration suite ran against `postgres:16-alpine`.
+## OIDC token exchange Content-Length
+
+The token exchange that completes an SSO login now sends an explicit
+`Content-Length` header for the form body. It previously wrote the body without
+one, so Node fell back to chunked transfer encoding, and Canaille
+(authlib with hypercorn/h11) does not fill `request.form` for a chunked request:
+the token endpoint answered `400 {"error":"unsupported_grant_type"}` and the
+callback showed "Token exchange failed". The header is the UTF-8 byte length of
+a string body (or the byte length of a buffer), so multi-byte form values are
+sent intact; requests without a body are unchanged.
+
+### Operator impact
+
+- No configuration or migration is required. Deploying the fixed backend image
+  restores SSO login through providers that reject chunked form bodies.
+- The server-side behavior is the only change: client secrets, PKCE and TLS
+  verification of the token endpoint are unaffected.
+
+### Validation
+
+- `oidc.insecurefetch.test.ts` posts a multi-byte form body to a local HTTP
+  server and asserts the received `Content-Length` equals its UTF-8 byte length
+  and that the body arrives complete, covers a `Uint8Array` body, and checks
+  that a request without a body carries neither `Content-Length` nor
+  `Transfer-Encoding`.
+- The backend unit suite (379 files), backend typecheck and backend lint pass.
+## Mail search predicate indexes (migration 0180)
+
+`0180_mail_search_predicate_indexes.sql` runs after `0179` and adds six GIN
+indexes built with `CREATE INDEX CONCURRENTLY`, so that every arm of the
+per-term mail-search OR is index-supported:
+
+- trigram (`pg_trgm`) on `to_addresses::text`, `cc_addresses::text`, `snippet`,
+  `body_text` and on the capped html-stripped body
+  `regexp_replace(LEFT(coalesce(body_html,''), 600000), '<[^>]*>', ' ', 'g')`;
+- `to_tsvector('english', LEFT(coalesce(body_text,''), 600000))`.
+
+Existing trigram indexes already covered `from_name`, `from_email` and
+`subject`, and a GIN index covered the stored `search_vector`. The search query
+itself is unchanged: the indexes mirror its expressions byte for byte, so
+matching semantics stay exactly the same (substring `ILIKE`, not FTS-only).
+
+### Why this approach
+
+Two directions were measured on a throwaway PostgreSQL 16 with 300k messages
+and 1.65 GB of realistic body text:
+
+- **Indexes for every arm (chosen).** All six selective benchmark cases
+  (`invoice` in a folder, all folders, two terms, a Polish inflected term, a
+  negated term and `in:Archive`) went from the 30 s `statement_timeout` to
+  96-1034 ms, and the plans use `BitmapOr` over all ten arms with no
+  `Seq Scan` on `messages`.
+- **Normalized stored columns plus a restructured query.** Simulating its
+  cheaper recheck (stored stripped text and stored tsvector) still took 10.5 s
+  for a common term, which remains over the timeout, while requiring a schema
+  change, a trigger, a batched backfill, retention integration and a guard for
+  the 1 MB tsvector limit. It was rejected.
+
+The new indexes add about 570 MB on a 1.85 GB mailbox and GIN write
+amplification on `messages`; the build took about 9 minutes for 300k messages.
+
+### Operator impact
+
+- Apply the migration before deploying the application version that expects
+  it. It is additive: no row is rewritten and no existing index is dropped.
+- `CONCURRENTLY` does not block mail writes, but it is slower than a plain
+  build, uses disk roughly equal to the final index size and produces WAL. On a
+  large mailbox run it in a low-traffic window; plan for minutes and for
+  temporary I/O.
+- If a build is interrupted, `IF NOT EXISTS` keeps the resulting INVALID
+  index. A repair migration (the `0175` precedent: `DROP INDEX`, then rebuild)
+  must handle it; the runner will not re-run the same migration.
+
+### Known limitations
+
+- Very common terms can still exceed `statement_timeout`: the bitmap recheck
+  has to evaluate the exact predicate on many candidate rows. This was already
+  the case before the change and is not made worse by it; early-terminating
+  ranked search is a separate improvement.
+- Terms shorter than three characters have no trigrams and cannot use the
+  trigram indexes; they fall back to a scan, as before.
+- The FTS arm keeps the 600k-character cap on the body text (the existing
+  1 MB tsvector guard). The `ILIKE` body arm reads the full column, so a match
+  beyond the cap is still found.
+
+### Validation
+
+- Measured with the real `searchMail()` on PostgreSQL 16: p50 of five warm runs
+  per case, before (all cases timed out at 30 s) and after (96-1034 ms for the
+  selective cases). The captured plans show `BitmapOr` over the ten arms.
+- `mailSearch.test.ts` cross-checks every positive-term arm against the index
+  definitions in the migration chain, pins the exact arm expressions, and
+  asserts the account/soft-delete/folder/trash/access scope and the unchanged
+  negation rule.
+- `mailSearch.integration.test.ts` adds Polish inflected bodies, an html-only
+  body, a mid-word substring and a body longer than the FTS cap.
+- `migrationIntegrity.test.ts` pins `0180` after `0179`, the `-- no-transaction`
+  marker and the concurrent index statements.
+
+## Performance diagnostics include transactions and pool waits
+
+The in-memory performance baseline used by the diagnostics report previously
+timed only statements issued through the pool-level query helper. Statements run
+inside a transaction - most writes and all conversation ingest - were invisible,
+and there was no metric for time spent waiting for a pooled connection.
+
+Transaction clients are now wrapped in a timing proxy, and the wait for
+`pool.connect()` is recorded in a separate histogram (`db.poolWait` in the
+snapshot), including the wait that ends in a connection timeout. All metrics
+remain bounded histograms with route patterns only, no ids or message content,
+and are reset on restart.
+
+### Operator impact
+
+- No configuration change. The diagnostics report gains `poolWait` (count, mean,
+  p50, p95, max) next to query latency, and query latency now covers writes and
+  ingest it previously omitted.
+- Slightly more per-query overhead (one `process.hrtime` pair per statement and
+  one per pool acquisition); it is measurement only and does not change queries.
+
+### Known limitations
+
+- Percentiles are estimated from histogram buckets (upper bound of the bucket).
+- Metrics are per process and lost on restart; with several backend replicas each
+  has its own view.
+- `pool.connect()` timeouts are recorded, but the request still fails with the
+  original error.
+
+### Validation
+
+- Unit tests cover transaction-client timing (elapsed milliseconds recorded only
+  after settlement) and full pool-wait aggregation/reset.
+- `tsc --noEmit` and ESLint on the touched files pass; the backend suite passes.

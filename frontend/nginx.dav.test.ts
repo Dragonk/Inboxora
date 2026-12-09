@@ -6,6 +6,7 @@ const config = readFileSync(new URL('./nginx.conf', import.meta.url), 'utf8');
 const nativeConfig = readFileSync(new URL('../contrib/nginx.conf', import.meta.url), 'utf8');
 const devCompose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
 const ghcrCompose = readFileSync(new URL('../docker-compose.ghcr.yml', import.meta.url), 'utf8');
+const caddyfile = readFileSync(new URL('../Caddyfile', import.meta.url), 'utf8');
 
 function serverBlocks(source) {
   return source.split(/\nserver \{/).slice(1);
@@ -75,6 +76,35 @@ describe('DAV reverse proxy contract', () => {
         new RegExp(`location /${path}/ \\{[\\s\\S]*?proxy_pass\\s+http://127\\.0\\.0\\.1:3000;`),
       );
     }
+  });
+});
+
+describe('HTTP compression contract', () => {
+  // Commented directives are documentation, not configuration: strip them so a
+  // regex cannot be satisfied by a comment (and cannot run across blocks).
+  const withoutComments = (source: string) => source.replace(/^\s*#.*$/gm, '');
+
+  it('compresses text assets at the edge in the Docker and native nginx configs', () => {
+    for (const source of [config, nativeConfig].map(withoutComments)) {
+      assert.match(source, /^\s*gzip on;$/m);
+      assert.match(source, /^\s*gzip_vary on;$/m);
+      assert.match(source, /^\s*gzip_types[^;]*application\/javascript/m);
+      assert.match(source, /^\s*gzip_types[^;]*application\/json/m);
+      // Already-compressed binary formats must stay out of the list.
+      assert.doesNotMatch(source, /^\s*gzip_types[^;]*image\/png/m);
+      assert.doesNotMatch(source, /^\s*gzip_types[^;]*font\/woff2/m);
+    }
+  });
+
+  it('keeps native gzip directives inside server blocks so an inherited http setting is overridden', () => {
+    const source = withoutComments(nativeConfig);
+    const beforeFirstServer = source.slice(0, source.indexOf('server {'));
+    assert.doesNotMatch(beforeFirstServer, /gzip on;/);
+    assert.match(source, /server \{[\s\S]*?gzip on;/);
+  });
+
+  it('enables compression in the Caddy TLS profile', () => {
+    assert.match(withoutComments(caddyfile), /encode gzip/);
   });
 });
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from './providerAuthService.js';
 
 const tokens = vi.hoisted(() => ({ google: vi.fn(), microsoft: vi.fn() }));
-vi.mock('./providerTokenService.js', () => ({ getGoogleAccessToken: tokens.google, getMicrosoftAccessToken: tokens.microsoft }));
+vi.mock('./providerTokenService.js', () => ({ getGoogleAccessToken: tokens.google, getMicrosoftAccessToken: tokens.microsoft, invalidateAccessTokenCache: vi.fn() }));
 import { googleApiRequest } from './providers/google/googleApiClient.js';
 import { graphPost } from './providers/microsoft/graphApiClient.js';
 
