@@ -35,6 +35,11 @@ function dailyRow(id: string, { tzid = null, etag = 'etag-1' }: { tzid?: string 
 const FROM = new Date('2026-09-01T00:00:00Z');
 const TO = new Date('2026-09-15T00:00:00Z');
 
+function eventIdentity(event: { series_id?: string; starts_at?: Date }) {
+  const start = event.starts_at instanceof Date ? event.starts_at.toISOString() : String(event.starts_at);
+  return `${event.series_id ?? 'none'}:${start}`;
+}
+
 const previousEnv: Record<string, string | undefined> = {};
 beforeEach(() => {
   clearCalendarProjectionCache();
@@ -225,5 +230,69 @@ describe('calendar projection worker pool', () => {
     // Reading it again drops the expired entry rather than serving it.
     const after = await projectCalendarResources([dense], FROM, TO, { userId: 'user-1' });
     expect(after.truncated).toBe(true);
+  });
+
+  // The uncached branch used to filter the whole aggregate once per row, which is
+  // quadratic; it now shares the cached branch's single grouping pass. Both paths
+  // must still return exactly the same per-resource events.
+  it('groups events per resource when the cache is disabled, matching the cached path', async () => {
+    const rows = [dailyRow('group-a'), dailyRow('group-b'), dailyRow('group-c')];
+    const cached = await projectCalendarResources(rows, FROM, TO, { userId: 'user-group' });
+    const uncached = await projectCalendarResources(rows, FROM, TO, { userId: 'user-group', cache: false });
+
+    const grouped = (events: typeof cached.events) => {
+      const bySeries = new Map<string, string[]>();
+      for (const event of events) {
+        const series = event.series_id ?? 'none';
+        const list = bySeries.get(series) ?? [];
+        list.push(eventIdentity(event));
+        bySeries.set(series, list);
+      }
+      for (const list of bySeries.values()) list.sort();
+      return bySeries;
+    };
+
+    const expected = grouped(cached.events);
+    expect(expected.size).toBe(3);
+    expect(grouped(uncached.events)).toEqual(expected);
+    // No event may leak into another resource's group.
+    for (const [series, identities] of expected) {
+      expect(identities).toHaveLength(14);
+      expect(identities.every(identity => identity.startsWith(`${series}:`))).toBe(true);
+    }
+  });
+
+  // Queue order used to be maintained with Array.shift(), which copies the whole
+  // backing array on every dequeue. The Map-based queue must keep the same FIFO
+  // order: letting exactly four jobs run proves the oldest rows were served first.
+  it('keeps FIFO order across many enqueues and dequeues', async () => {
+    process.env.CALENDAR_PROJECTION_WORKERS = '1';
+    const rows = Array.from({ length: 8 }, (_, index) => dailyRow(`fifo-${index}`));
+    let checks = 0;
+    const result = await projectCalendarResources(rows, FROM, TO, {
+      cache: false,
+      shouldAbort: () => {
+        checks += 1;
+        return checks > 4;
+      },
+    });
+    expect([...new Set(result.events.map(event => event.series_id))]).toEqual(['fifo-0', 'fifo-1', 'fifo-2', 'fifo-3']);
+    expect(result.events).toHaveLength(4 * 14);
+    expect(result.failures).toEqual([]);
+  });
+
+  it('returns from an aborted dispatch without processing the remaining jobs', async () => {
+    process.env.CALENDAR_PROJECTION_WORKERS = '1';
+    const rows = [dailyRow('abort-a'), dailyRow('abort-b'), dailyRow('abort-c')];
+    // A connected client is unaffected: the same rows project in full.
+    const normal = await projectCalendarResources(rows, FROM, TO, { cache: false });
+    expect(normal.events).toHaveLength(42);
+    expect(normal.failures).toEqual([]);
+
+    const aborted = await projectCalendarResources(rows, FROM, TO, { userId: 'user-abort', shouldAbort: () => true });
+    expect(aborted.events).toEqual([]);
+    expect(aborted.failures).toEqual([]);
+    // A dropped projection must not be cached as an empty success for later requests.
+    expect(calendarProjectionCacheStats().entries).toBe(0);
   });
 });
