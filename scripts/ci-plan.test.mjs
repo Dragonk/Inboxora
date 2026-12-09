@@ -90,7 +90,7 @@ test('real git diffs cover prose, changed CI and a rename out of documentation',
   }finally{rmSync(cwd,{recursive:true,force:true});}
 });
 
-test('workflow gates keep required check names, selective outputs and 15 minute caps',()=>{
+test('workflow gates keep required check names, selective outputs and bounded job caps',()=>{
   const ci=readFileSync(new URL('../.github/workflows/ci.yml',import.meta.url),'utf8');
   assert.match(ci,/needs\.changes\.outputs\.run_backend == 'true'/);
   assert.match(ci,/needs\.changes\.outputs\.run_backend_database == 'true'/);
@@ -100,7 +100,9 @@ test('workflow gates keep required check names, selective outputs and 15 minute 
   assert.match(browser,/name: Playwright browser E2E \(desktop \+ mobile\)/);
   assert.match(browser,/shard: \[1, 2, 3, 4\]/);
   assert.match(browser,/run_browser_e2e/);
-  assert.match(browser,/timeout-minutes: 15/);
+  // The browser suite takes 13-15 minutes per shard; 25 keeps a margin without
+  // letting a hung shard run unbounded. Other jobs stay at 15.
+  assert.match(browser,/timeout-minutes: 25/);
 
   const db=readFileSync(new URL('../.github/workflows/conversation-v2-postgres-integration.yml',import.meta.url),'utf8');
   assert.match(db,/stage: \[upgrade, regression, scale\]/);
