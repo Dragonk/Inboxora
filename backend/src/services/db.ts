@@ -1,7 +1,7 @@
 import pg from 'pg';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { encrypt, isEncrypted } from './encryption.js';
-import { recordDb } from './performanceMetrics.js';
+import { recordDb, recordPoolWait } from './performanceMetrics.js';
 import { toAppError } from '../utils/errors.js';
 
 const { Pool } = pg;
@@ -77,12 +77,39 @@ export async function query<T = DbRow>(text: string, params: unknown[] = []): Pr
 // Run fn(client) inside a serializable transaction. Commits on success, rolls
 // back on throw. The client exposes a .query(text, params) method identical to
 // the top-level query() helper.
+/**
+ * Wrap a checked-out client so every statement the transaction callback runs is
+ * timed, exactly like the pool-level `query()` helper. Transaction clients used
+ * to be invisible to the performance baseline, which hid most writes and all
+ * conversation ingest.
+ */
+export function timedTransactionClient(client: PoolClient): PoolClient {
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      if (property !== 'query') return Reflect.get(target, property, receiver);
+      return async (...args: unknown[]) => {
+        const start = process.hrtime.bigint();
+        try {
+          return await Reflect.apply(target.query as (...queryArgs: unknown[]) => Promise<unknown>, target, args);
+        } finally {
+          recordDb(Number(process.hrtime.bigint() - start) / 1e6);
+        }
+      };
+    },
+  });
+}
+
 export async function withTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
   { serializable = false, retries = 2, serializeKey = null }: { serializable?: boolean; retries?: number; serializeKey?: string | null } = {},
 ): Promise<T> {
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const client = await pool.connect();
+    const waitStart = process.hrtime.bigint();
+    // finally also runs when the pool times out: a rejected acquisition is the
+    // most important wait sample to keep, not one to drop.
+    const client = await pool.connect().finally(() => {
+      recordPoolWait(Number(process.hrtime.bigint() - waitStart) / 1e6);
+    });
     let advisoryLocked = false;
     let discardClient = false;
     try {
@@ -94,7 +121,7 @@ export async function withTransaction<T>(
         advisoryLocked = true;
       }
       await client.query(serializable ? 'BEGIN ISOLATION LEVEL SERIALIZABLE' : 'BEGIN');
-      const result = await fn(client);
+      const result = await fn(timedTransactionClient(client));
       await client.query('COMMIT');
       return result;
     } catch (err) {

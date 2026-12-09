@@ -4,8 +4,8 @@ import { expect, test } from 'vitest';
 test('reply ingest diagnostics are isolated from successful Conversation persistence', async () => {
   const source = await readFile(new URL('./conversationRowIngest.ts', import.meta.url), 'utf8');
   const diagnostic = source.slice(
-    source.indexOf('// Diagnostic observation must never downgrade'),
-    source.indexOf('  } catch (caught) {'),
+    source.indexOf('async function recordReplyIngestDiagnostic'),
+    source.indexOf('/** Project one row in its own transaction'),
   );
 
   expect(diagnostic).toMatch(/try \{\s*const parentHeader/);

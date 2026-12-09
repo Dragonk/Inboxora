@@ -13,6 +13,9 @@ describe.skipIf(process.env.REQUIRE_MCP_POSTGRES !== '1')('mail search SQL and s
   const account = randomUUID(); const gmail = randomUUID(); const foreignAccount = randomUUID();
   const phrase = randomUUID(); const separated = randomUUID(); const uncached = randomUUID(); const otherDay = randomUUID();
   const foreign = randomUUID(); const archived = randomUUID(); const labelInbox = randomUUID();
+  const inflected = randomUUID(); const htmlBody = randomUUID(); const cappedBody = randomUUID(); const substring = randomUUID();
+  // Longer than FTS_BODY_CHAR_CAP; the tail is only reachable through the uncapped ILIKE arm.
+  const longBody = `${'lorem ipsum dolor sit amet '.repeat(40000)}needle-beyond-cap`;
   const input = (q:string, extra:Record<string,unknown> = {}) => ({q,accountId:account,limit:'100',...extra});
   const ids = (result:Awaited<ReturnType<typeof searchMail>>) => result.messages.map(message => message.id);
   beforeAll(async () => {
@@ -34,6 +37,12 @@ describe.skipIf(process.env.REQUIRE_MCP_POSTGRES !== '1')('mail search SQL and s
       ($2,$3,-2,'INBOX','Inbox native message','label needle','2026-09-30T11:00:00Z','native-inbox')`,[archived,labelInbox,gmail]);
     await query(`INSERT INTO message_labels(message_id,account_id,label_id,folder_path) VALUES
       ($1,$3,'archive-label','Archive'),($2,$3,'INBOX','INBOX')`,[archived,labelInbox,gmail]);
+    await query(`INSERT INTO messages(id,account_id,uid,folder,subject,body_text,body_html,date,from_email) VALUES
+      ($1,$5,10,'INBOX','Polish inflected','Zamówienie na fakturę numer 77',NULL,'2026-09-29T12:00:00Z','alice@example.test'),
+      ($2,$5,11,'INBOX','Html body',NULL,'<html><body>faktura<p>numer</p>88</body></html>','2026-09-29T11:00:00Z','alice@example.test'),
+      ($3,$5,12,'INBOX','Capped body',$6,NULL,'2026-09-29T10:00:00Z','alice@example.test'),
+      ($4,$5,13,'INBOX','Substring body','supercalifragilistic',NULL,'2026-09-29T09:00:00Z','alice@example.test')`,
+    [inflected,htmlBody,cappedBody,substring,account,longBody]);
   });
   beforeEach(() => { remote.mockReset(); remote.mockResolvedValue({rowIds:[],truncated:false}); });
   afterAll(async () => { await query('DELETE FROM users WHERE id=ANY($1::uuid[])',[[user,foreignUser]]); await pool.end(); });
@@ -45,6 +54,24 @@ describe.skipIf(process.env.REQUIRE_MCP_POSTGRES !== '1')('mail search SQL and s
     const result = await searchMail(user,input('"invoice 100%" żółw'));
     expect(ids(result).sort()).toEqual([phrase,otherDay].sort());
     expect(ids(await searchMail(user,input('"invoice 100%"')))).not.toContain(separated);
+  });
+  it('keeps substring ILIKE semantics for bodies, including Polish inflection', async () => {
+    // A prefix matches every inflected form through ILIKE; the english FTS
+    // config does not stem Polish, so this would be lost by an FTS-only rewrite.
+    expect(ids(await searchMail(user,input('faktur')))).toEqual(expect.arrayContaining([inflected,htmlBody]));
+    // Exact substring, no stemming: the nominative form is not contained in "fakturę".
+    const nominative = ids(await searchMail(user,input('faktura')));
+    expect(nominative).toContain(htmlBody);
+    expect(nominative).not.toContain(inflected);
+    // Mid-word substrings match too; a token-based matcher would miss them.
+    expect(ids(await searchMail(user,input('califragi')))).toContain(substring);
+  });
+  it('matches html bodies through the stripped-text arm', async () => {
+    expect(ids(await searchMail(user,input('"faktura numer 88"')))).toContain(htmlBody);
+  });
+  it('does not lose matches beyond the FTS cap: the ILIKE body arm reads the full column', async () => {
+    expect(longBody.length).toBeGreaterThan(600000);
+    expect(ids(await searchMail(user,input('needle-beyond-cap')))).toContain(cappedBody);
   });
   it('finds matches in recipients and outside the current folder when no folder is selected', async () => {
     expect(ids(await searchMail(user,input('jane@example.test')))).toContain(phrase);
