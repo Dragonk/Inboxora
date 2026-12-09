@@ -146,6 +146,16 @@ describe('calendar day event index', () => {
     assert.deepEqual(resolved, ['a-all-day', 'b-all-day', 'a-timed', 'z-timed']);
     assert.deepEqual(resolved, collect(events, new Date(2026, 8, 14)));
   });
+
+  it('answers a repeated day query from the same cached array', () => {
+    const resolve = createDayEventsResolver([{ id: 'one', starts_at: '2026-09-14T09:00:00', ends_at: '2026-09-14T10:00:00' }]);
+    const first = resolve(new Date(2026, 8, 14));
+    // Identity is the observable part of the memoization: the grid asks for the
+    // same day many times per render and must not re-filter or re-sort each time.
+    assert.equal(resolve(new Date(2026, 8, 14)), first);
+    assert.notEqual(resolve(new Date(2026, 8, 15)), first);
+    assert.deepEqual(first.map(event => event.id), ['one']);
+  });
 });
 
 describe('week grid focus and centring', () => {

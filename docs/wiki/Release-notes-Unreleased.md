@@ -447,3 +447,15 @@ sent intact; requests without a body are unchanged.
   that a request without a body carries neither `Content-Length` nor
   `Transfer-Encoding`.
 - The backend unit suite (379 files), backend typecheck and backend lint pass.
+
+## Calendar rendering containment
+
+The calendar's month and time grids no longer re-render while an event is edited. The editor keeps its own draft, so each keystroke re-renders the dialog only, and the grids are memoized against stable day buckets, handlers and per-day layouts. The month agenda builds its per-day groups through the same shared day resolver as the grid instead of filtering and sorting every event once per day, and date formatters plus "today" are computed once per render instead of once per cell.
+
+### Operator impact
+
+- No configuration, migration or API change: this only changes how much work the frontend repeats while rendering the calendar.
+
+### Validation
+
+- Frontend `tsc --noEmit`, ESLint on the touched files, the focused calendar suites (117 tests), the full frontend unit suite (4031 passed) and the production build pass.

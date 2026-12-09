@@ -27,3 +27,25 @@ test('agendas use end-exclusive multi-day membership and put all-day events befo
   assert.deepEqual(agendaDays(events, new Date(2026, 9, 1)), []);
   assert.equal(events[0], later, 'presentation must not mutate fetched data');
 });
+
+test('the month agenda groups exactly the sorted per-day events', () => {
+  // A spanning all-day event, a timed event and an event outside the month exercise
+  // the per-day bucketing the agenda now shares with the grid resolver.
+  const events = [
+    { id: 'span', all_day: true, starts_at: '2026-09-09', ends_at: '2026-09-12' },
+    { id: 'timed', starts_at: new Date(2026, 8, 10, 14).toISOString(), ends_at: new Date(2026, 8, 10, 15).toISOString() },
+    { id: 'outside', starts_at: new Date(2026, 9, 2, 9).toISOString(), ends_at: new Date(2026, 9, 2, 10).toISOString() },
+    { id: 'all-day', all_day: true, starts_at: '2026-09-10', ends_at: '2026-09-11' },
+  ];
+  const anchor = new Date(2026, 8, 1);
+  const expected: Array<{ day: number; ids: Array<string | undefined> }> = [];
+  const start = new Date(2026, 8, 1), end = new Date(2026, 9, 1);
+  for (const day = new Date(start); day < end; day.setDate(day.getDate() + 1)) {
+    const entries = sortedDayEvents(events, day);
+    if (entries.length) expected.push({ day: day.getDate(), ids: entries.map(event => event.id) });
+  }
+  assert.deepEqual(
+    agendaDays(events, anchor).map(group => ({ day: group.day.getDate(), ids: group.events.map(event => event.id) })),
+    expected,
+  );
+});

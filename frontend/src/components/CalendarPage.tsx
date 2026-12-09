@@ -8,7 +8,7 @@ import { openDeepLinkMessage } from '../utils/gtd.ts';
 import type { GtdThread } from '../utils/gtd.ts';
 import MobileFloatingAction from './MobileFloatingAction.tsx';
 import { localizeContactCalendar, localizeContactEvent } from '../utils/contactDateLabels.ts';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -86,6 +86,17 @@ function isStoreMessageRow(message: GtdThread): message is GtdThread & StoreMess
   return typeof message.id === 'string' && typeof message.account_id === 'string';
 }
 
+// The fields a scope switch restores; identity (id/calendar/recurrence) is kept.
+function editableSnapshot(source: Partial<CalendarEventFormState>) {
+  return {
+    summary: source.summary ?? '', description: source.description ?? '', location: source.location ?? '',
+    url: source.url ?? '', organizer: source.organizer ?? '',
+    attendees: Array.isArray(source.attendees) ? source.attendees : [],
+    sendInvites: Boolean(source.sendInvites), inviteAccountId: source.inviteAccountId ?? '', inviteAliasId: source.inviteAliasId ?? '',
+    allDay: Boolean(source.allDay), startsAt: source.startsAt ?? '', endsAt: source.endsAt ?? '',
+  };
+}
+
 const DATE_LOCALE_OVERRIDES: Record<string, string> = { zhCN: 'zh-CN' };
 
 // The i18n instance always reports a language, so a definite tag goes in and comes out;
@@ -105,12 +116,21 @@ function weekDays(anchor: Date, workWeek: boolean, weekStartsOn = 1, workDays: n
   if (!workWeek) return Array.from({ length: 7 }, (_, index) => { const day = new Date(start); day.setDate(day.getDate() + index); return day; });
   return [...workDays].sort((a: number, b: number) => ((a - weekStartsOn + 7) % 7) - ((b - weekStartsOn + 7) % 7)).map(dayOfWeek => { const day = new Date(start); day.setDate(day.getDate() + ((dayOfWeek - weekStartsOn + 7) % 7)); return day; });
 }
-function isToday(day: Date) { const today = new Date(); return day.toDateString() === today.toDateString(); }
-function eventTime(event: { starts_at?: string | number | Date | null; [key: string]: unknown }) { return new Date(String(event.starts_at ?? '')).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+// Formatters are stateless and comparatively expensive to construct, so the hot
+// grid render reuses one instance instead of building one per cell.
+const EVENT_TIME_FORMAT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+function isToday(day: Date, todayKey: string) { return day.toDateString() === todayKey; }
+function eventTime(event: { starts_at?: string | number | Date | null; [key: string]: unknown }) {
+  const date = new Date(String(event.starts_at ?? ''));
+  // Intl.format throws on an invalid date where toLocaleTimeString returned its
+  // own "Invalid Date"; keep the lenient output for malformed events.
+  if (Number.isNaN(date.getTime())) return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return EVENT_TIME_FORMAT.format(date);
+}
 function isWeekend(day: Date) { const weekday = day.getDay(); return weekday === 0 || weekday === 6; }
-// "Now" marker for the time grid — read at render time (the line refreshes
-// whenever the view re-renders; purely presentational, no timers).
-function nowMinutes() { const now = new Date(); return now.getHours() * 60 + now.getMinutes(); }
+// "Now" marker for the time grid — the caller reads the clock once per render
+// (the line refreshes whenever the view re-renders; purely presentational, no timers).
+function nowMinutes(now: Date) { return now.getHours() * 60 + now.getMinutes(); }
 
 export default function CalendarPage({ isActive = true }) {
   const { t, i18n } = useTranslation();
@@ -199,12 +219,6 @@ export default function CalendarPage({ isActive = true }) {
   // One operation controller for the page's lifetime; the lazy state initializer
   // builds it once and keeps it across renders (the same object the ref held before).
   const [invitation] = useState(createInvitationOperationController);
-  // Editing a recurring event asks which occurrence the change applies to. The list
-  // only carries occurrences, so the master fields (including its rule) are fetched
-  // when the dialog opens; both snapshots let a scope switch swap the form values
-  // without losing the user's editing.
-  const [seriesSnapshot, setSeriesSnapshot] = useState<Partial<CalendarEventFormState> | null>(null);
-  const [occurrenceSnapshot, setOccurrenceSnapshot] = useState<Partial<CalendarEventFormState> | null>(null);
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
   const settingsOpen = useStore(state => state.showAdmin);
   useEffect(() => { if (settingsOpen) setMobilePanelOpen(false); }, [settingsOpen]);
@@ -260,121 +274,55 @@ export default function CalendarPage({ isActive = true }) {
     setDayPanelOpen(false);
     setPreview(null);
   }, [invitation, isActive, isMobile]);
-  const writable = calendars.filter(calendar => !calendar.read_only);
-  const senderAccounts = accounts.filter(account => calendarSenders([account]).length > 0);
-  const openCreate = (date = anchor) => {
+  const writable = useMemo(() => calendars.filter(calendar => !calendar.read_only), [calendars]);
+  const senderAccounts = useMemo(() => accounts.filter(account => calendarSenders([account]).length > 0), [accounts]);
+  const openCreate = useCallback((date = anchor) => {
     if (!writable.length) return;
     invitation.reset();
     // The sender chosen in Settings → Calendar is preselected. A default whose
     // account can no longer send is ignored rather than carried as a dead value.
     const defaultSender = calendarSenders(senderAccounts).find(sender => sender.value === calendarSenderValue(calendarInviteAccountId, calendarInviteAliasId));
     const defaultInviteAccountId = defaultSender?.accountId || '';
-    setSeriesSnapshot(null);
-    setOccurrenceSnapshot(null);
     setForm({ ...emptyForm(writable[0]?.id || '', date, defaultInviteAccountId, defaultSender?.aliasId || ''), mode: 'create' });
-  };
-  const openEdit = (event: CalendarFormEvent) => {
+  }, [anchor, calendarInviteAccountId, calendarInviteAliasId, invitation, senderAccounts, writable]);
+  // The dialog fetches the series master and the delivery status itself; the page
+  // only hands it the event row that was opened.
+  const openEdit = useCallback((event: CalendarFormEvent) => {
     invitation.reset();
     const id = String(event.series_id || event.id);
     const recurring = Boolean(event.recurring && event.recurrence_id);
     const outboxId = typeof event.cancellation_outbox_id === 'string' ? event.cancellation_outbox_id : null;
-    const opened: CalendarEventFormState = { mode: 'edit', ...event, id, seriesId: event.series_id ? String(event.series_id) : undefined, editScope: recurring ? 'single' : undefined, recurrenceId: recurring ? event.recurrence_id : undefined, calendarId: event.calendar_id || '', summary: event.summary || '', description: event.description || '', location: event.location || '', url: event.url || '', organizer: event.organizer || '', attendees: Array.isArray(event.attendees) ? event.attendees : [], sendInvites: Boolean(event.invite_account_id && event.attendees?.length), inviteAccountId: event.invite_account_id || '', inviteAliasId: typeof event.invite_alias_id === 'string' ? event.invite_alias_id : '', cancellationDelivery: outboxId ? { outboxId, status: null } : null, allDay: Boolean(event.all_day), startsAt: event.all_day ? String(event.starts_at).slice(0, 10) : toDateTimeLocal(event.starts_at), endsAt: event.all_day ? String(event.ends_at).slice(0, 10) : toDateTimeLocal(event.ends_at) };
-    setForm(opened);
-    setSeriesSnapshot(null);
-    setOccurrenceSnapshot(recurring ? editableSnapshot(opened) : null);
-    if (recurring && event.series_id) {
-      // The master carries the rule and the series' own start/end; the row we were
-      // clicked on is only one occurrence of it.
-      api.calendar.getEvent(String(event.series_id)).then(result => {
-        const master = result?.event;
-        if (!master || typeof master !== 'object') return;
-        const masterRecord = master as Record<string, unknown>;
-        const allDay = Boolean(masterRecord.all_day);
-        const stored = recurrenceFormFromStored(masterRecord.recurrence as Parameters<typeof recurrenceFormFromStored>[0], allDay);
-        const snapshot: Partial<CalendarEventFormState> = {
-          summary: String(masterRecord.summary ?? ''),
-          description: String(masterRecord.description ?? ''),
-          location: String(masterRecord.location ?? ''),
-          url: String(masterRecord.url ?? ''),
-          organizer: String(masterRecord.organizer ?? ''),
-          attendees: Array.isArray(masterRecord.attendees) ? masterRecord.attendees as string[] : [],
-          sendInvites: Boolean(masterRecord.invite_account_id && Array.isArray(masterRecord.attendees) && masterRecord.attendees.length),
-          inviteAccountId: String(masterRecord.invite_account_id ?? ''), inviteAliasId: String(masterRecord.invite_alias_id ?? ''),
-          allDay,
-          startsAt: allDay ? String(masterRecord.starts_at ?? '').slice(0, 10) : toDateTimeLocal(masterRecord.starts_at),
-          endsAt: allDay ? String(masterRecord.ends_at ?? '').slice(0, 10) : toDateTimeLocal(masterRecord.ends_at),
-          ...stored,
-        };
-        setSeriesSnapshot(snapshot);
-        // A user who switched to "whole series" before the fetch resolved gets the
-        // master values now instead of keeping the occurrence's.
-        setForm(current => current?.id === id && current.editScope === 'series'
-          ? { ...current, ...snapshot, editScope: 'series', seriesId: String(event.series_id), id }
-          : current);
-      }).catch(() => {});
-    }
-    if (outboxId) {
-      api.calendar.getCancellationDelivery(id).then(result => {
-        const operation = result?.operation;
-        const status = result?.invitationStatus;
-        if (operation?.kind !== 'cancellation' || operation.outboxId !== outboxId) return;
-        setForm(current => current?.id === id && current.cancellationDelivery?.outboxId === outboxId
-          ? { ...current, cancellationDelivery: { outboxId, status: typeof status?.status === 'string' ? status.status : null, lastError: typeof status?.lastError === 'string' ? status.lastError : null } }
-          : current);
-      }).catch(() => {});
-    }
-  };
-  // The fields a scope switch restores; identity (id/calendar/recurrence) is kept.
-  const editableSnapshot = (source: Partial<CalendarEventFormState>) => ({
-    summary: source.summary ?? '', description: source.description ?? '', location: source.location ?? '',
-    url: source.url ?? '', organizer: source.organizer ?? '',
-    attendees: Array.isArray(source.attendees) ? source.attendees : [],
-    sendInvites: Boolean(source.sendInvites), inviteAccountId: source.inviteAccountId ?? '', inviteAliasId: source.inviteAliasId ?? '',
-    allDay: Boolean(source.allDay), startsAt: source.startsAt ?? '', endsAt: source.endsAt ?? '',
-  });
-  const changeEditScope = (scope: 'single' | 'following' | 'series') => {
-    if (!form) return;
-    // "This and following" keeps the occurrence's own time (the remainder starts there) but takes the
-    // series' rule fields, so the editor can state what the rest of the series will repeat as.
-    const snapshot = scope === 'series'
-      ? seriesSnapshot
-      : scope === 'following'
-        ? (occurrenceSnapshot && seriesSnapshot
-          ? { ...occurrenceSnapshot, recurrence: seriesSnapshot.recurrence, recurrencePreserve: seriesSnapshot.recurrencePreserve }
-          : occurrenceSnapshot)
-        : occurrenceSnapshot;
-    if (!snapshot) return;
-    invitation.reset();
-    setForm(current => current ? { ...current, ...snapshot, editScope: scope } : current);
-  };
-  const save = async () => {
-    if (!form) return;
-    const payload = eventPayload(form);
-    if (!payload) { setError(t('calendar.invalidEvent')); return; }
+    setForm({ mode: 'edit', ...event, id, seriesId: event.series_id ? String(event.series_id) : undefined, editScope: recurring ? 'single' : undefined, recurrenceId: recurring ? event.recurrence_id : undefined, calendarId: event.calendar_id || '', summary: event.summary || '', description: event.description || '', location: event.location || '', url: event.url || '', organizer: event.organizer || '', attendees: Array.isArray(event.attendees) ? event.attendees : [], sendInvites: Boolean(event.invite_account_id && event.attendees?.length), inviteAccountId: event.invite_account_id || '', inviteAliasId: typeof event.invite_alias_id === 'string' ? event.invite_alias_id : '', cancellationDelivery: outboxId ? { outboxId, status: null } : null, allDay: Boolean(event.all_day), startsAt: event.all_day ? String(event.starts_at).slice(0, 10) : toDateTimeLocal(event.starts_at), endsAt: event.all_day ? String(event.ends_at).slice(0, 10) : toDateTimeLocal(event.ends_at) });
+  }, [invitation]);
+  // Saves the draft the dialog committed. A retryable invitation result (or a
+  // failed save) comes back as a patch the dialog applies to its own draft, so
+  // the page never holds the in-progress form.
+  const saveEvent = async (draft: CalendarEventFormState): Promise<Partial<CalendarEventFormState> | null> => {
+    const payload = eventPayload(draft);
+    if (!payload) { setError(t('calendar.invalidEvent')); return null; }
     setSaving(true); setError(null);
     try {
       // `api.calendar.updateEvent` takes a definite id while the retry controller may
       // pass `undefined`; `String(id)` serialises exactly as the API's own template does.
-      const { result, retryable } = await invitation.save(form, payload, {
+      const { result, retryable } = await invitation.save(draft, payload, {
         createEvent: (data, key) => api.calendar.createEvent(data, key),
         updateEvent: (id, data, key) => api.calendar.updateEvent(String(id), data, key),
       });
       if (retryable) {
         const message = result?.invitationError || t('calendar.invitationPending', 'Invitation delivery is still pending; retry to check its status.');
         const operation = result?.invitationOperation?.kind === 'cancellation' ? result.invitationOperation : null;
-        setForm(current => (current ? {
-          ...current,
+        setError(message);
+        return {
           ...(typeof operation?.outboxId === 'string' ? { cancellationDelivery: { outboxId: operation.outboxId, status: typeof result?.invitationStatus?.status === 'string' ? result.invitationStatus.status : null, lastError: typeof result?.invitationStatus?.lastError === 'string' ? result.invitationStatus.lastError : null } } : {}),
           invitationError: message,
-        } : current));
-        setError(message);
-      } else {
-        setForm(null); await load();
+        };
       }
+      setForm(null); await load();
+      return null;
     } catch (err) {
       const message = toAppError(err).message || t('calendar.saveFailed');
-      if (payload.sendInvites) setForm(current => (current ? { ...current, invitationError: message } : current));
       setError(message);
+      return payload.sendInvites ? { invitationError: message } : null;
     } finally { setSaving(false); }
   };
   // `scope` decides the request shape: 'single' and 'following' address one occurrence, 'all'
@@ -396,36 +344,34 @@ export default function CalendarPage({ isActive = true }) {
       setDeleteTarget(null);
     }
   };
-  const remove = async () => {
-    if (!form?.id) return;
-    const target = { id: form.id, calendarId: form.calendarId, recurrenceId: form.recurrenceId };
+  const remove = async (draft: CalendarEventFormState) => {
+    if (!draft.id) return;
+    const target = { id: draft.id, calendarId: draft.calendarId, recurrenceId: draft.recurrenceId };
     // An event opened from a series is one occurrence, so which of the three things to remove is
     // the user's choice rather than something to assume.
-    if (form.recurrenceId) { setDeleteTarget(target); return; }
+    if (draft.recurrenceId) { setDeleteTarget(target); return; }
     if (!window.confirm(t('calendar.confirmDelete'))) return;
     setSaving(true);
     try { await performDelete(target, 'all'); } finally { setSaving(false); }
   };
-  const retryCancellation = async () => {
-    if (!form?.id || !form.cancellationDelivery?.outboxId) return;
-    const eventId = form.id;
-    const outboxId = form.cancellationDelivery.outboxId;
-    const operationError = form.invitationError || null;
+  const retryCancellation = async (draft: CalendarEventFormState): Promise<Partial<CalendarEventFormState> | null> => {
+    if (!draft.id || !draft.cancellationDelivery?.outboxId) return null;
+    const eventId = draft.id;
+    const outboxId = draft.cancellationDelivery.outboxId;
+    const operationError = draft.invitationError || null;
     setSaving(true);
     try {
       const result = await api.calendar.retryCancellationDelivery(eventId);
       const status = result?.invitationStatus;
       const deliveryStatus = typeof status?.status === 'string' ? status.status : null;
-      setForm(current => current?.id === eventId && current.cancellationDelivery?.outboxId === outboxId ? {
-        ...current,
-        cancellationDelivery: { outboxId, status: deliveryStatus, lastError: typeof status?.lastError === 'string' ? status.lastError : null },
-        ...(deliveryStatus === 'sent' && current.invitationError === operationError ? { invitationError: null } : {}),
-      } : current);
       if (deliveryStatus === 'sent') setError(current => current === operationError ? null : current);
-    } catch (err) { setError(toAppError(err).message || t('calendar.saveFailed')); }
+      return {
+        cancellationDelivery: { outboxId, status: deliveryStatus, lastError: typeof status?.lastError === 'string' ? status.lastError : null },
+        ...(deliveryStatus === 'sent' && draft.invitationError === operationError ? { invitationError: null } : {}),
+      };
+    } catch (err) { setError(toAppError(err).message || t('calendar.saveFailed')); return null; }
     finally { setSaving(false); }
   };
-  const changeForm = (key: string, value: unknown) => { invitation.reset(); setForm(current => (current ? { ...current, [key]: value, invitationError: null } : current)); };
   const deleteEvent = async (event: CalendarViewEvent) => {
     const id = event.series_id || event.id;
     if (!id) return;
@@ -438,27 +384,30 @@ export default function CalendarPage({ isActive = true }) {
   };
   const [deleteTarget, setDeleteTarget] = useState<CalendarDeleteTarget | null>(null);
   const [contextMenu, setContextMenu] = useState<{ event: CalendarViewEvent; x: number; y: number; triggerRef: { current: unknown } } | null>(null);
-  const days = view === 'month' ? calendarDays(anchor, calendarWeekStartsOn) : weekDays(anchor, view === 'workweek', calendarWeekStartsOn, calendarWorkDays);
-  const visibleEvents = visibleCalendarIds == null ? events : events.filter(event => typeof event.calendar_id === 'string' && visibleCalendarIds.includes(event.calendar_id));
+  const days = useMemo(() => view === 'month' ? calendarDays(anchor, calendarWeekStartsOn) : weekDays(anchor, view === 'workweek', calendarWeekStartsOn, calendarWorkDays), [anchor, calendarWorkDays, calendarWeekStartsOn, view]);
+  const visibleEvents = useMemo(() => visibleCalendarIds == null ? events : events.filter(event => typeof event.calendar_id === 'string' && visibleCalendarIds.includes(event.calendar_id)), [events, visibleCalendarIds]);
   // One parse-and-bucket pass per event list, reused by every day cell and every
   // render, instead of re-filtering and re-sorting the whole array per day.
   const dayEventsFor = useMemo(() => createDayEventsResolver(visibleEvents), [visibleEvents]);
-  const toggleCalendar = (id: string) => {
+  const toggleCalendar = useCallback((id: string) => {
     const current = visibleCalendarIds == null ? calendars.map((calendar: { id: string }) => calendar.id) : visibleCalendarIds;
     setVisibleCalendarIds(current.includes(id) ? current.filter(value => value !== id) : [...current, id]);
-  };
-  const title = view === 'month' || view === 'agenda'
-    ? anchor.toLocaleDateString(locale, { month: 'long', year: 'numeric' })
-    : `${days[0].toLocaleDateString(locale, { month: 'short', day: 'numeric' })} – ${days[days.length - 1].toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' })}`;
-  const step = (direction: number) => setAnchor(current => shiftCalendarAnchor(current, view, direction));
-  const shiftMiniMonth = (direction: number) => setAnchor(current => shiftCalendarAnchor(current, 'month', direction));
-  const openEvent = (event: CalendarViewEvent) => {
+  }, [calendars, setVisibleCalendarIds, visibleCalendarIds]);
+  const monthTitleFormat = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric' }), [locale]);
+  const shortDayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }), [locale]);
+  const mediumDayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' }), [locale]);
+  const title = useMemo(() => view === 'month' || view === 'agenda'
+    ? monthTitleFormat.format(anchor)
+    : `${shortDayFormat.format(days[0])} – ${mediumDayFormat.format(days[days.length - 1])}`, [anchor, days, mediumDayFormat, monthTitleFormat, shortDayFormat, view]);
+  const step = useCallback((direction: number) => setAnchor(current => shiftCalendarAnchor(current, view, direction)), [view]);
+  const shiftMiniMonth = useCallback((direction: number) => setAnchor(current => shiftCalendarAnchor(current, 'month', direction)), []);
+  const openEvent = useCallback((event: CalendarViewEvent) => {
     // Always open the mail-like preview first, for every event. Editing is one tap
     // away from it, so opening a local event no longer skips the readable view (the
     // description is only ever rendered like a message body in the preview).
     invitation.reset();
     setPreview(event);
-  };
+  }, [invitation]);
   const editablePreview = Boolean(preview && !preview.read_only);
   // Validate the preview's link once, so the guard and the anchor share the narrowed value.
   const previewUrl = preview ? safeHttpUrl(preview.url) : null;
@@ -488,10 +437,14 @@ export default function CalendarPage({ isActive = true }) {
       setSelectedMessage,
     });
   };
-  const selectDay = (day: Date) => { setAnchor(day); if (compact) setDayPanelOpen(true); };
+  const selectDay = useCallback((day: Date) => { setAnchor(day); if (compact) setDayPanelOpen(true); }, [compact]);
+  const openContextMenu = useCallback((event: CalendarViewEvent, x: number, y: number, trigger?: unknown) => {
+    setContextMenu({ event, x, y, triggerRef: { current: trigger } });
+  }, []);
+  const resetInvitation = useCallback(() => invitation.reset(), [invitation]);
   const sidebarProps = { anchor, calendars, visibleCalendarIds, weekStartsOn: calendarWeekStartsOn, locale,
     onSelectDate: setAnchor, onShiftMonth: shiftMiniMonth, onToggleCalendar: toggleCalendar, onSetCalendarVisibility: setVisibleCalendarIds,
-    onSourcesChanged: load, onCalendarsChanged: load, onCreate: () => openCreate(), canCreate: writable.length > 0, t };
+    onSourcesChanged: load, onCalendarsChanged: load, onCreate: openCreate, canCreate: writable.length > 0, t };
   const agendaProps = { events: visibleEvents, anchor, locale, onOpen: openEvent, t };
   return <div ref={surfaceRef} data-testid="calendar-page" className={`calendar-page calendar-v3${compact ? ' calendar-compact' : ''}${isMobile ? ' calendar-mobile' : ''}`}>
     {isActive && <MobileFloatingAction label={t('calendar.newEvent')} onClick={() => openCreate()} disabled={!writable.length || Boolean(form)} />}
@@ -524,7 +477,7 @@ export default function CalendarPage({ isActive = true }) {
       {!writable.length && !loading && <div className="calendar-notice">{t('calendar.noWritable')}</div>}
       {loading && <div role="status" className="calendar-notice">{t('calendar.loading')}</div>}
       <div className="calendar-body" aria-busy={loading}>
-        {view === 'agenda' ? <CalendarAgenda {...agendaProps} monthly /> : <CalendarGrid days={days} dayEventsFor={dayEventsFor} view={view} anchor={anchor} isMobile={isMobile} locale={locale} onSelectDay={selectDay} openCreate={openCreate} openEdit={openEvent} openContextMenu={(event, x, y, trigger) => setContextMenu({ event, x, y, triggerRef: { current: trigger } })} t={t} calendarWorkHoursStart={calendarWorkHoursStart} calendarWorkHoursEnd={calendarWorkHoursEnd} />}
+        {view === 'agenda' ? <CalendarAgenda {...agendaProps} monthly /> : <CalendarGrid days={days} dayEventsFor={dayEventsFor} view={view} anchor={anchor} isMobile={isMobile} locale={locale} onSelectDay={selectDay} openCreate={openCreate} openEdit={openEvent} openContextMenu={openContextMenu} t={t} calendarWorkHoursStart={calendarWorkHoursStart} calendarWorkHoursEnd={calendarWorkHoursEnd} />}
       </div>
     </main>
     {!compact && calendarShowAgenda && <PanelResizeHandle testId="calendar-agenda-resize" onMouseDown={handleAgendaResizeMouseDown} />}
@@ -535,7 +488,7 @@ export default function CalendarPage({ isActive = true }) {
     {isMobile && mobilePanelOpen && <Dialog title={t('calendar.panel')} closeLabel={t('calendar.close')} onClose={() => setMobilePanelOpen(false)} testId="calendar-mobile-dock" className="calendar-panel-dialog ui-sheet">
       <CalendarSidebar {...sidebarProps} onSelectDate={day => { setAnchor(day); setMobilePanelOpen(false); }} />
     </Dialog>}
-    {form && <EventDialog form={form} error={error} calendars={writable} accounts={senderAccounts} saving={saving} fullScreen={isMobile} seriesReady={seriesSnapshot !== null} onChange={changeForm} onEditScopeChange={changeEditScope} onAllDayChange={allDay => { invitation.reset(); setForm(current => current && { ...toggleAllDayTimes(current, allDay), mode: current.mode, calendarId: current.calendarId, attendees: current.attendees }); }} onSave={save} onRetryCancellation={retryCancellation} onDelete={remove} onClose={() => { invitation.reset(); setForm(null); setError(null); }} t={t} />}
+    {form && <EventDialog form={form} error={error} calendars={writable} accounts={senderAccounts} saving={saving} fullScreen={isMobile} onSave={saveEvent} onRetryCancellation={retryCancellation} onDelete={remove} onResetInvitation={resetInvitation} onClose={() => { invitation.reset(); setForm(null); setError(null); }} t={t} />}
     {preview && <Dialog
       title={localizeContactEvent(preview, t).summary || t('calendar.untitled')}
       closeLabel={t('calendar.close')}
@@ -592,28 +545,28 @@ interface EventDialogProps {
   calendars: Array<{ id: string; name?: string | null; color?: string | null; [key: string]: unknown }>;
   accounts: Array<{ id: string; email_address?: string | null; name?: string | null; [key: string]: unknown }>;
   saving: boolean;
-  onChange: (field: string, value: unknown) => void;
-  onEditScopeChange: (scope: 'single' | 'following' | 'series') => void;
-  /** The series master (including its rule) has been fetched for this edit. */
-  seriesReady: boolean;
-  onAllDayChange: (allDay: boolean) => void;
-  onSave: () => void;
-  onRetryCancellation: () => void;
-  onDelete: () => void;
+  onSave: (form: CalendarEventFormState) => Promise<Partial<CalendarEventFormState> | null>;
+  onRetryCancellation: (form: CalendarEventFormState) => Promise<Partial<CalendarEventFormState> | null>;
+  onDelete: (form: CalendarEventFormState) => void;
+  onResetInvitation: () => void;
   onClose: () => void;
   t: TFunction;
   fullScreen?: boolean;
 }
-function CalendarGrid({ days, dayEventsFor, view, anchor, isMobile, locale, onSelectDay, openCreate, openEdit, openContextMenu, t, calendarWorkHoursStart, calendarWorkHoursEnd }: CalendarGridProps) {
+const CalendarGrid = memo(function CalendarGrid({ days, dayEventsFor, view, anchor, isMobile, locale, onSelectDay, openCreate, openEdit, openContextMenu, t, calendarWorkHoursStart, calendarWorkHoursEnd }: CalendarGridProps) {
   const month = view === 'month';
+  // One clock read and one formatter set per render, shared by all 42 cells.
+  const todayKey = new Date().toDateString();
+  const weekdayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { weekday: 'long' }), [locale]);
+  const fullDayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }), [locale]);
   if (!month) return <TimeGrid days={days} dayEventsFor={dayEventsFor} view={view} isMobile={isMobile} locale={locale} openCreate={openCreate} openEdit={openEdit} openContextMenu={openContextMenu} onSelectDay={onSelectDay} anchor={anchor} t={t} calendarWorkHoursStart={calendarWorkHoursStart} calendarWorkHoursEnd={calendarWorkHoursEnd} />;
   return <div data-testid="calendar-grid" style={{ ...calendarSurface, flex: 1, minWidth: 0 }}>
-    <div style={monthDow}>{days.slice(0, 7).map(day => <div key={`header-${day.toISOString()}`} style={monthDowCell}><span data-testid="calendar-weekday" style={monthDowLabel}>{day.toLocaleDateString(locale, { weekday: 'long' })}</span></div>)}</div>
+    <div style={monthDow}>{days.slice(0, 7).map(day => <div key={`header-${day.toISOString()}`} style={monthDowCell}><span data-testid="calendar-weekday" style={monthDowLabel}>{weekdayFormat.format(day)}</span></div>)}</div>
     <div data-testid="calendar-month-grid" style={{ ...dayGrid, gridTemplateColumns: `repeat(7, minmax(${isMobile && !month ? 112 : 0}px, 1fr))`, gridAutoRows: 'minmax(108px, 1fr)', gap: 1, background: 'var(--border-subtle)', borderTop: '1px solid var(--border-subtle)' }}>
       {days.map(day => {
         const inMonth = day.getMonth() === anchor.getMonth(); const dayEvents = dayEventsFor(day); const visibleDayEvents = dayEvents.slice(0, 3); const hiddenCount = dayEvents.length - visibleDayEvents.length;
         return <section key={day.toDateString()} className="cal-cell" data-selected={day.toDateString() === anchor.toDateString()} onClick={event => { if (event.target === event.currentTarget) onSelectDay(day); }} onDoubleClick={event => { if (event.target === event.currentTarget) openCreate(day); }} style={{ ...monthCell, ...(isWeekend(day) ? weekendCell : {}), ...(inMonth ? {} : outCell) }}>
-          <button type="button" className="calendar-day-select" aria-label={day.toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} aria-pressed={day.toDateString() === anchor.toDateString()} onClick={() => onSelectDay(day)} style={{ ...dateChip, ...(isToday(day) ? dateChipToday : {}) }}>{day.getDate()}</button>
+          <button type="button" className="calendar-day-select" aria-label={fullDayFormat.format(day)} aria-pressed={day.toDateString() === anchor.toDateString()} onClick={() => onSelectDay(day)} style={{ ...dateChip, ...(isToday(day, todayKey) ? dateChipToday : {}) }}>{day.getDate()}</button>
           <div style={eventStack}>{visibleDayEvents.map(event => {
             const showMenu = (target: React.MouseEvent<HTMLButtonElement>) => openContextMenu(event, target.clientX, target.clientY, target.currentTarget);
             const invokeMenu = (keyboardEvent: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -629,14 +582,14 @@ function CalendarGrid({ days, dayEventsFor, view, anchor, isMobile, locale, onSe
       })}
     </div>
   </div>;
-}
+});
 
 function timeToMinutes(value: unknown) {
   const [hours, minutes] = String(value || '09:00').split(':').map(Number);
   return (Number.isFinite(hours) ? hours : 9) * 60 + (Number.isFinite(minutes) ? minutes : 0);
 }
 
-function TimeGrid({ days, dayEventsFor, view, isMobile, locale, openCreate, openEdit, openContextMenu, onSelectDay, anchor, t, calendarWorkHoursStart, calendarWorkHoursEnd }: CalendarGridProps) {
+const TimeGrid = memo(function TimeGrid({ days, dayEventsFor, view, isMobile, locale, openCreate, openEdit, openContextMenu, onSelectDay, anchor, t, calendarWorkHoursStart, calendarWorkHoursEnd }: CalendarGridProps) {
   const scroller = useRef<HTMLDivElement | null>(null);
   const centeredGridKey = useRef<string | null>(null);
   useEffect(() => {
@@ -644,10 +597,20 @@ function TimeGrid({ days, dayEventsFor, view, isMobile, locale, openCreate, open
   }, [calendarWorkHoursEnd, calendarWorkHoursStart, view]);
   const columns = `52px repeat(${days.length}, minmax(${isMobile ? 150 : 0}px, 1fr))`;
   const workHours = workHoursGeometry(calendarWorkHoursStart, calendarWorkHoursEnd);
+  // One clock read and one formatter set per render, shared by every day column.
+  const now = new Date();
+  const todayKey = now.toDateString();
+  const nowMinute = nowMinutes(now);
+  const weekdayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { weekday: 'short' }), [locale]);
+  const fullDayFormat = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: 'full' }), [locale]);
   // All-day and multi-day events are laid out per day and drawn as full-height bands
   // inside the day columns, so one that covers a day actually fills it instead of
-  // shrinking to a chip in a thin row above the grid.
-  const allDayEvents = days.map(day => layoutAllDayEvents(dayEventsFor(day), day));
+  // shrinking to a chip in a thin row above the grid. The layout is memoized per
+  // day: a render that changes neither the days nor their events reuses it.
+  const dayLayouts = useMemo(() => days.map(day => {
+    const dayEvents = dayEventsFor(day);
+    return { allDay: layoutAllDayEvents(dayEvents, day), timed: layoutTimedEvents(dayEvents, day) };
+  }), [days, dayEventsFor]);
   // One scroll container owns both axes. Splitting them across nested elements (an outer
   // horizontal scroller around an inner vertical one) made touch panning stutter: a
   // gesture locks to a single container and axis, so every sideways drag had to be handed
@@ -691,20 +654,19 @@ function TimeGrid({ days, dayEventsFor, view, isMobile, locale, openCreate, open
     >
       <div style={{ width: isMobile ? 52 + days.length * 150 : '100%', minWidth: isMobile ? 52 + days.length * 150 : 0 }}>
         <div style={{ display: 'grid', gridTemplateColumns: columns, position: 'sticky', top: 0, zIndex: 3, background: 'var(--bg-secondary)' }}>
-          <div style={timeAxisHeader} />{days.map((day, index) => <button type="button" key={day.toDateString()} data-calendar-day-index={index} data-calendar-today={isToday(day) ? 'true' : undefined} aria-label={day.toLocaleDateString(locale, { dateStyle: 'full' })} aria-pressed={day.toDateString() === anchor.toDateString()} onClick={() => onSelectDay(day)} style={{ ...dayHeader, borderTop: 0, borderLeft: 0, borderRight: 0, cursor: 'pointer' }}><span style={dayHeaderWeekday}>{day.toLocaleDateString(locale, { weekday: 'short' })}</span><strong style={{ ...dayHeaderDay, ...(isToday(day) ? todayDayChip : {}) }}>{day.getDate()}</strong></button>)}
+          <div style={timeAxisHeader} />{days.map((day, index) => <button type="button" key={day.toDateString()} data-calendar-day-index={index} data-calendar-today={isToday(day, todayKey) ? 'true' : undefined} aria-label={fullDayFormat.format(day)} aria-pressed={day.toDateString() === anchor.toDateString()} onClick={() => onSelectDay(day)} style={{ ...dayHeader, borderTop: 0, borderLeft: 0, borderRight: 0, cursor: 'pointer' }}><span style={dayHeaderWeekday}>{weekdayFormat.format(day)}</span><strong style={{ ...dayHeaderDay, ...(isToday(day, todayKey) ? todayDayChip : {}) }}>{day.getDate()}</strong></button>)}
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: columns }}>
           <div style={timeAxis}>{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ ...timeAxisSpan, top: hour * 60 }}>{`${String(hour).padStart(2, '0')}:00`}</span>)}</div>
           {days.map((day, dayIndex) => {
-            const dayEvents = dayEventsFor(day);
-            const timed = layoutTimedEvents(dayEvents, day);
-            return <div key={day.toDateString()} onDoubleClick={() => openCreate(day)} style={{ ...timeColumn, ...(isWeekend(day) ? weekendColumn : {}) }}>{Array.from({ length: 24 }, (_, hour) => <i key={hour} style={{ top: hour * 60 }} />)}{allDayEvents[dayIndex].map(({ event, column, columns: allDayColumns, continuesFrom, continuesTo }) => <div key={event.id} data-testid="calendar-allday-band" className="calendar-allday-band" style={{ left: `calc(${column * 100 / allDayColumns}% + ${continuesFrom ? 0 : 3}px)`, width: `calc(${100 / allDayColumns}% - ${(continuesFrom ? 0 : 3) + (continuesTo ? 0 : 3)}px)`, borderLeftWidth: continuesFrom ? 0 : 1, borderRightWidth: continuesTo ? 0 : 1, borderTopLeftRadius: continuesFrom ? 0 : 6, borderBottomLeftRadius: continuesFrom ? 0 : 6, borderTopRightRadius: continuesTo ? 0 : 6, borderBottomRightRadius: continuesTo ? 0 : 6, background: `color-mix(in srgb, ${event.calendar_color || 'var(--accent)'} 18%, transparent)`, borderColor: event.calendar_color || 'var(--accent)' }}><button className="cal-ev calendar-allday-band-label" data-testid="calendar-allday-band-label" onClick={() => openEdit(event)} onContextMenu={keyboardEvent => { keyboardEvent.preventDefault(); showMenu(event, keyboardEvent); }} onKeyDown={keyboardEvent => invokeMenu(event, keyboardEvent)} title={event.read_only ? t('calendar.readOnly') : t('calendar.edit')} style={{ background: event.calendar_color || 'var(--accent)', color: readableText(event.calendar_color || '') }}>{event.summary || t('calendar.untitled')}</button></div>)}<div aria-label={`${t('calendar.workHoursStart', 'Working hours start')} ${calendarWorkHoursStart} – ${t('calendar.workHoursEnd', 'Working hours end')} ${calendarWorkHoursEnd}`} data-testid="calendar-work-hours-boundary" style={{ ...workHoursBoundary, ...(isToday(day) ? workHoursBoundaryToday : {}), top: workHours.start, height: Math.max(0, workHours.end - workHours.start) }} />{isToday(day) && <div aria-hidden="true" style={{ ...nowLine, top: nowMinutes() }}><span style={nowLineDot} /></div>}{timed.map(({ event, geometry, column, columns: count }) => <div key={event.id} style={{ ...timedEvent, top: geometry.start, height: Math.max(18, geometry.end - geometry.start), left: `calc(${column * 100 / count}% + 3px)`, width: `calc(${100 / count}% - 6px)`, padding: 0, display: 'flex', overflow: 'visible' }}><button className="cal-ev" onClick={() => openEdit(event)} onContextMenu={keyboardEvent => { keyboardEvent.preventDefault(); showMenu(event, keyboardEvent); }} onKeyDown={keyboardEvent => invokeMenu(event, keyboardEvent)} title={event.read_only ? t('calendar.readOnly') : t('calendar.edit')} style={{ ...timedEvent, position: 'absolute', inset: 0, width: '100%', height: '100%', background: event.calendar_color || 'var(--accent)', color: readableText(event.calendar_color || ''), cursor: event.read_only ? 'default' : 'pointer' }}><strong style={timedEventTime}>{eventTime(event)}</strong> {event.summary || t('calendar.untitled')}{geometry.end - geometry.start > 30 && event.location && <span style={timedEventLoc}>{event.location}</span>}</button></div>)}</div>;
+            const { allDay: allDayEvents, timed } = dayLayouts[dayIndex];
+            return <div key={day.toDateString()} onDoubleClick={() => openCreate(day)} style={{ ...timeColumn, ...(isWeekend(day) ? weekendColumn : {}) }}>{Array.from({ length: 24 }, (_, hour) => <i key={hour} style={{ top: hour * 60 }} />)}{allDayEvents.map(({ event, column, columns: allDayColumns, continuesFrom, continuesTo }) => <div key={event.id} data-testid="calendar-allday-band" className="calendar-allday-band" style={{ left: `calc(${column * 100 / allDayColumns}% + ${continuesFrom ? 0 : 3}px)`, width: `calc(${100 / allDayColumns}% - ${(continuesFrom ? 0 : 3) + (continuesTo ? 0 : 3)}px)`, borderLeftWidth: continuesFrom ? 0 : 1, borderRightWidth: continuesTo ? 0 : 1, borderTopLeftRadius: continuesFrom ? 0 : 6, borderBottomLeftRadius: continuesFrom ? 0 : 6, borderTopRightRadius: continuesTo ? 0 : 6, borderBottomRightRadius: continuesTo ? 0 : 6, background: `color-mix(in srgb, ${event.calendar_color || 'var(--accent)'} 18%, transparent)`, borderColor: event.calendar_color || 'var(--accent)' }}><button className="cal-ev calendar-allday-band-label" data-testid="calendar-allday-band-label" onClick={() => openEdit(event)} onContextMenu={keyboardEvent => { keyboardEvent.preventDefault(); showMenu(event, keyboardEvent); }} onKeyDown={keyboardEvent => invokeMenu(event, keyboardEvent)} title={event.read_only ? t('calendar.readOnly') : t('calendar.edit')} style={{ background: event.calendar_color || 'var(--accent)', color: readableText(event.calendar_color || '') }}>{event.summary || t('calendar.untitled')}</button></div>)}<div aria-label={`${t('calendar.workHoursStart', 'Working hours start')} ${calendarWorkHoursStart} – ${t('calendar.workHoursEnd', 'Working hours end')} ${calendarWorkHoursEnd}`} data-testid="calendar-work-hours-boundary" style={{ ...workHoursBoundary, ...(isToday(day, todayKey) ? workHoursBoundaryToday : {}), top: workHours.start, height: Math.max(0, workHours.end - workHours.start) }} />{isToday(day, todayKey) && <div aria-hidden="true" style={{ ...nowLine, top: nowMinute }}><span style={nowLineDot} /></div>}{timed.map(({ event, geometry, column, columns: count }) => <div key={event.id} style={{ ...timedEvent, top: geometry.start, height: Math.max(18, geometry.end - geometry.start), left: `calc(${column * 100 / count}% + 3px)`, width: `calc(${100 / count}% - 6px)`, padding: 0, display: 'flex', overflow: 'visible' }}><button className="cal-ev" onClick={() => openEdit(event)} onContextMenu={keyboardEvent => { keyboardEvent.preventDefault(); showMenu(event, keyboardEvent); }} onKeyDown={keyboardEvent => invokeMenu(event, keyboardEvent)} title={event.read_only ? t('calendar.readOnly') : t('calendar.edit')} style={{ ...timedEvent, position: 'absolute', inset: 0, width: '100%', height: '100%', background: event.calendar_color || 'var(--accent)', color: readableText(event.calendar_color || ''), cursor: event.read_only ? 'default' : 'pointer' }}><strong style={timedEventTime}>{eventTime(event)}</strong> {event.summary || t('calendar.untitled')}{geometry.end - geometry.start > 30 && event.location && <span style={timedEventLoc}>{event.location}</span>}</button></div>)}</div>;
           })}
         </div>
       </div>
     </div>
   </div>;
-}
+});
 
 /** Per-event reminder override. The override lives beside the event on the server
  * (not in the dialog's save payload), so it loads and saves through its own
@@ -785,8 +747,106 @@ function EventReminderField({ eventId }: { eventId: string }) {
   );
 }
 
-function EventDialog({ form, error, calendars, accounts, saving, seriesReady, onChange, onEditScopeChange, onAllDayChange, onSave, onRetryCancellation, onDelete, onClose, t, fullScreen = false }: EventDialogProps) {
+function EventDialog({ form: initialForm, error, calendars, accounts, saving, onSave, onRetryCancellation, onDelete, onResetInvitation, onClose, t, fullScreen = false }: EventDialogProps) {
   const { i18n } = useTranslation();
+  // The draft lives in the dialog: typing re-renders only this subtree, and the
+  // page (with its month and time grids) is not involved until Save commits.
+  const [form, setForm] = useState(initialForm);
+  // Editing a recurring event asks which occurrence the change applies to. The list
+  // only carries occurrences, so the master fields (including its rule) are fetched
+  // when the dialog opens; both snapshots let a scope switch swap the form values
+  // without losing the user's editing.
+  const [seriesSnapshot, setSeriesSnapshot] = useState<Partial<CalendarEventFormState> | null>(null);
+  const [occurrenceSnapshot, setOccurrenceSnapshot] = useState<Partial<CalendarEventFormState> | null>(() => initialForm.recurrenceId ? editableSnapshot(initialForm) : null);
+  // A new seed (another event, or the editor reopened) replaces the whole draft.
+  useEffect(() => {
+    setForm(initialForm);
+    setSeriesSnapshot(null);
+    setOccurrenceSnapshot(initialForm.recurrenceId ? editableSnapshot(initialForm) : null);
+  }, [initialForm]);
+  const seriesId = form.seriesId;
+  const occurrenceId = form.recurrenceId;
+  const openedId = initialForm.id;
+  useEffect(() => {
+    if (!seriesId || !occurrenceId) return;
+    let cancelled = false;
+    // The master carries the rule and the series' own start/end; the row we were
+    // clicked on is only one occurrence of it.
+    api.calendar.getEvent(seriesId).then(result => {
+      if (cancelled) return;
+      const master = result?.event;
+      if (!master || typeof master !== 'object') return;
+      const masterRecord = master as Record<string, unknown>;
+      const allDay = Boolean(masterRecord.all_day);
+      const stored = recurrenceFormFromStored(masterRecord.recurrence as Parameters<typeof recurrenceFormFromStored>[0], allDay);
+      const snapshot: Partial<CalendarEventFormState> = {
+        summary: String(masterRecord.summary ?? ''),
+        description: String(masterRecord.description ?? ''),
+        location: String(masterRecord.location ?? ''),
+        url: String(masterRecord.url ?? ''),
+        organizer: String(masterRecord.organizer ?? ''),
+        attendees: Array.isArray(masterRecord.attendees) ? masterRecord.attendees as string[] : [],
+        sendInvites: Boolean(masterRecord.invite_account_id && Array.isArray(masterRecord.attendees) && masterRecord.attendees.length),
+        inviteAccountId: String(masterRecord.invite_account_id ?? ''), inviteAliasId: String(masterRecord.invite_alias_id ?? ''),
+        allDay,
+        startsAt: allDay ? String(masterRecord.starts_at ?? '').slice(0, 10) : toDateTimeLocal(masterRecord.starts_at),
+        endsAt: allDay ? String(masterRecord.ends_at ?? '').slice(0, 10) : toDateTimeLocal(masterRecord.ends_at),
+        ...stored,
+      };
+      setSeriesSnapshot(snapshot);
+      // A user who switched to "whole series" before the fetch resolved gets the
+      // master values now instead of keeping the occurrence's.
+      setForm(current => current?.id === openedId && current.editScope === 'series'
+        ? { ...current, ...snapshot, editScope: 'series', seriesId, id: openedId }
+        : current);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [occurrenceId, openedId, seriesId]);
+  const outboxId = form.cancellationDelivery?.outboxId;
+  const formId = form.id;
+  useEffect(() => {
+    if (!formId || !outboxId) return;
+    let cancelled = false;
+    api.calendar.getCancellationDelivery(formId).then(result => {
+      if (cancelled) return;
+      const operation = result?.operation;
+      const status = result?.invitationStatus;
+      if (operation?.kind !== 'cancellation' || operation.outboxId !== outboxId) return;
+      setForm(current => current?.id === formId && current.cancellationDelivery?.outboxId === outboxId
+        ? { ...current, cancellationDelivery: { outboxId, status: typeof status?.status === 'string' ? status.status : null, lastError: typeof status?.lastError === 'string' ? status.lastError : null } }
+        : current);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [formId, outboxId]);
+  const changeEditScope = (scope: 'single' | 'following' | 'series') => {
+    // "This and following" keeps the occurrence's own time (the remainder starts there) but takes the
+    // series' rule fields, so the editor can state what the rest of the series will repeat as.
+    const snapshot = scope === 'series'
+      ? seriesSnapshot
+      : scope === 'following'
+        ? (occurrenceSnapshot && seriesSnapshot
+          ? { ...occurrenceSnapshot, recurrence: seriesSnapshot.recurrence, recurrencePreserve: seriesSnapshot.recurrencePreserve }
+          : occurrenceSnapshot)
+        : occurrenceSnapshot;
+    if (!snapshot) return;
+    onResetInvitation();
+    setForm(current => ({ ...current, ...snapshot, editScope: scope }));
+  };
+  const onChange = (key: string, value: unknown) => { onResetInvitation(); setForm(current => ({ ...current, [key]: value, invitationError: null })); };
+  const onAllDayChange = (allDay: boolean) => {
+    onResetInvitation();
+    setForm(current => ({ ...toggleAllDayTimes(current, allDay), mode: current.mode, calendarId: current.calendarId, attendees: current.attendees }));
+  };
+  // Save commits the draft; the page returns a patch only for a retryable or
+  // failed save, which is merged back into the still-open draft.
+  const save = async () => {
+    const patch = await onSave(form);
+    if (patch) setForm(current => ({ ...current, ...patch }));
+  };
+  const retryCancellation = async () => {
+    const patch = await onRetryCancellation(form);
+    if (patch) setForm(current => ({ ...current, ...patch }));
+  };
   const attendeeValue = form.attendees.join(', ');
   // A new event may be recurring, and a series edit must be able to change the
   // rule. Editing one occurrence never touches the series rule.
@@ -794,12 +854,13 @@ function EventDialog({ form, error, calendars, accounts, saving, seriesReady, on
   const recurrence = form.recurrence ?? { frequency: 'none' as const, interval: 1, byWeekday: [] as number[], end: 'never' as const, until: '', count: 1 };
   const setRecurrence = (patch: Partial<typeof recurrence>) => onChange('recurrence', { ...recurrence, ...patch });
   const weekdayOrder = [1, 2, 3, 4, 5, 6, 0];
-  const weekdayFormatter = new Intl.DateTimeFormat(i18n.language, { weekday: 'short' });
+  const weekdayFormatter = useMemo(() => new Intl.DateTimeFormat(i18n.language, { weekday: 'short' }), [i18n.language]);
+  const senderOptions = useMemo(() => calendarSenders(accounts), [accounts]);
   return <Dialog title={form.mode === 'edit' ? t('calendar.editEvent') : t('calendar.newEvent')} closeLabel={t('calendar.close')} onClose={onClose} busy={saving} testId="calendar-event-dialog" className={fullScreen ? 'calendar-event-dialog-full ui-fullscreen' : ''} footer={<>
-    <div>{form.mode === 'edit' && <Button variant="danger" disabled={saving} onClick={onDelete}>{t('calendar.delete')}</Button>}</div>
+    <div>{form.mode === 'edit' && <Button variant="danger" disabled={saving} onClick={() => onDelete(form)}>{t('calendar.delete')}</Button>}</div>
     <div style={{ display: 'flex', gap: 8 }}>
-      {form.cancellationDelivery && form.cancellationDelivery.status !== 'sent' && <Button disabled={saving} onClick={onRetryCancellation}>{t('calendar.retrySave')}</Button>}
-      <Button disabled={saving} onClick={onClose}>{t('calendar.cancel')}</Button><Button variant="primary" disabled={saving} onClick={onSave}>{saving ? t('calendar.saving') : t('calendar.save')}</Button>
+      {form.cancellationDelivery && form.cancellationDelivery.status !== 'sent' && <Button disabled={saving} onClick={retryCancellation}>{t('calendar.retrySave')}</Button>}
+      <Button disabled={saving} onClick={onClose}>{t('calendar.cancel')}</Button><Button variant="primary" disabled={saving} onClick={save}>{saving ? t('calendar.saving') : t('calendar.save')}</Button>
     </div>
   </>}>
     <div className="ui-form">
@@ -809,9 +870,9 @@ function EventDialog({ form, error, calendars, accounts, saving, seriesReady, on
         <div className="calendar-edit-scope" data-testid="calendar-edit-scope">
           <span className="calendar-edit-scope-label">{t('calendar.recurrenceScope')}</span>
           <div role="radiogroup" aria-label={t('calendar.recurrenceScope')} className="calendar-edit-scope-options">
-            <button type="button" role="radio" aria-checked={form.editScope === 'single'} disabled={!form.editScope} data-testid="calendar-edit-scope-single" onClick={() => onEditScopeChange('single')}>{t('calendar.deleteScopeSingle')}</button>
-            <button type="button" role="radio" aria-checked={form.editScope === 'following'} disabled={!seriesReady} data-testid="calendar-edit-scope-following" onClick={() => onEditScopeChange('following')}>{t('calendar.deleteScopeFollowing')}</button>
-            <button type="button" role="radio" aria-checked={form.editScope === 'series'} disabled={!seriesReady} data-testid="calendar-edit-scope-series" onClick={() => onEditScopeChange('series')}>{t('calendar.deleteScopeAll')}</button>
+            <button type="button" role="radio" aria-checked={form.editScope === 'single'} disabled={!form.editScope} data-testid="calendar-edit-scope-single" onClick={() => changeEditScope('single')}>{t('calendar.deleteScopeSingle')}</button>
+            <button type="button" role="radio" aria-checked={form.editScope === 'following'} disabled={seriesSnapshot === null} data-testid="calendar-edit-scope-following" onClick={() => changeEditScope('following')}>{t('calendar.deleteScopeFollowing')}</button>
+            <button type="button" role="radio" aria-checked={form.editScope === 'series'} disabled={seriesSnapshot === null} data-testid="calendar-edit-scope-series" onClick={() => changeEditScope('series')}>{t('calendar.deleteScopeAll')}</button>
           </div>
           {form.editScope === 'single' && <p className="calendar-edit-scope-hint">{t('calendar.editOccurrence')}</p>}
           {form.editScope === 'following' && <p className="calendar-edit-scope-hint">{t('calendar.editFollowing')}</p>}
@@ -870,7 +931,7 @@ function EventDialog({ form, error, calendars, accounts, saving, seriesReady, on
       <div className="calendar-description"><span className="calendar-description-label">{t('calendar.description')}</span><RichTextEditor value={form.description} onChange={(html: string) => onChange('description', html)} placeholder={t('calendar.descriptionPlaceholder')} label={t('calendar.description')} testId="calendar-event-description" /></div>
       <div className="calendar-invites ui-form"><label className="ui-check"><input type="checkbox" checked={form.sendInvites} onChange={e => onChange('sendInvites', e.target.checked)} />{t('calendar.sendInvites')}</label>
         {form.sendInvites && <><label>{t('calendar.attendees')}<input value={attendeeValue} onChange={e => onChange('attendees', e.target.value.split(',').map(email => email.trim()).filter(Boolean))} placeholder={t('calendar.attendeesPlaceholder')} /></label>
-          <label>{t('calendar.senderAccount')}<select value={calendarSenderValue(form.inviteAccountId || '', form.inviteAliasId)} onChange={e => { const sender = calendarSenders(accounts).find(item => item.value === e.target.value); onChange('inviteAccountId', sender?.accountId || ''); onChange('inviteAliasId', sender?.aliasId || ''); }}><option value="">{t('calendar.chooseSender')}</option>{calendarSenders(accounts).map(sender => <option key={sender.value} value={sender.value}>{sender.label}</option>)}</select></label>
+          <label>{t('calendar.senderAccount')}<select value={calendarSenderValue(form.inviteAccountId || '', form.inviteAliasId)} onChange={e => { const sender = senderOptions.find(item => item.value === e.target.value); onChange('inviteAccountId', sender?.accountId || ''); onChange('inviteAliasId', sender?.aliasId || ''); }}><option value="">{t('calendar.chooseSender')}</option>{senderOptions.map(sender => <option key={sender.value} value={sender.value}>{sender.label}</option>)}</select></label>
           {!accounts.length && <p>{t('calendar.noSenderAccounts')}</p>}</>}
       </div>
     </div>

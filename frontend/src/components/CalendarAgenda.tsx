@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { agendaDays, sortedDayEvents } from './calendarView.ts';
 import type { TFunction } from 'i18next';
 import type { CalendarViewEvent } from './calendarView';
@@ -36,16 +37,18 @@ export default function CalendarAgenda({ events, anchor, locale, onOpen, t, mont
   t: TFunction;
   monthly?: boolean;
 }) {
+  // Both views derive from the same event list and anchor, so a parent
+  // re-render that changes neither reuses the previous grouping and sorting.
+  const groups = useMemo(() => monthly ? agendaDays(events, anchor) : null, [anchor, events, monthly]);
+  const entries = useMemo(() => monthly ? [] : sortedDayEvents(events, anchor), [anchor, events, monthly]);
   if (monthly) {
-    const groups = agendaDays(events, anchor);
     return <div data-testid="calendar-agenda-view" className="calendar-month-agenda">
-      {groups.length ? groups.map(({ day, events: entries }) => <section key={day.toISOString()}>
+      {groups?.length ? groups.map(({ day, events: dayEvents }) => <section key={day.toISOString()}>
         <h3>{day.toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'long' })}</h3>
-        <AgendaEntries events={entries} locale={locale} onOpen={onOpen} t={t} />
+        <AgendaEntries events={dayEvents} locale={locale} onOpen={onOpen} t={t} />
       </section>) : <EmptyState title={t('calendar.emptyMonth')} />}
     </div>;
   }
-  const entries = sortedDayEvents(events, anchor);
   return <div data-testid="calendar-day-agenda">
     <h2>{anchor.toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
     <p className="calendar-agenda-count">{t('calendar.eventCount', { count: entries.length })}</p>
