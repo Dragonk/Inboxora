@@ -22,6 +22,8 @@ configuration requirements, the **known safe limitations**, and what was verifie
 
 ### Changed
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
+- `GET /api/mail/conversations` resolves the requested page of conversation ids first (entry filters, alias exclusion, cursor and `LIMIT` in a materialized CTE) and only then aggregates those rows with the message and preview joins. Previously every matching conversation was aggregated with two lateral preview joins and `COUNT(*) OVER()` before `LIMIT`, which took tens of seconds on a large mailbox. The response no longer includes `total`; the frontend does not call this endpoint, and a consumer that needs a count should request it explicitly.
+- Conversation-list cursors, the page boundary and `ORDER BY` now share one key, `COALESCE(last_message_at, created_at)` with the conversation id as tie-breaker. The cursor keeps microsecond precision and stays opaque. A conversation whose key changes between two requests can still be skipped or repeated; the cursor is a page marker, not a snapshot.
 
 ## [4.4.8] - 2026-12-08
 
