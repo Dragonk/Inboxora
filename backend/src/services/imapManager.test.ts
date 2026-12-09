@@ -31,12 +31,12 @@ vi.mock('./hostValidation.js', () => ({ resolveForConnection: vi.fn() }));
 vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy: vi.fn() }));
 
 import type { CollectedParts, EmailAccountRow } from './imapManager.js';
-import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange } from './imapManager.js';
+import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline } from './imapManager.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { EventEmitter } from 'node:events';
 import { ImapFlow as __mock_ImapFlow } from 'imapflow';
-import { query as __mock_query } from './db.js';
+import { query as __mock_query, withTransaction as __mock_withTransaction } from './db.js';
 import { resolveForConnection as __mock_resolveForConnection } from './hostValidation.js';
 import { getConnectionPolicy as __mock_getConnectionPolicy } from './connectionPolicy.js';
 import { invalidateGtdConfigCache } from '../plugins/gtd/gtdConfig.js';
@@ -49,6 +49,7 @@ const fakeImapClient = () => mockImapClient(new EventEmitter());
 // Cast mocked module exports so their vitest mock helpers type-check.
 const ImapFlow = vi.mocked(__mock_ImapFlow);
 const query = vi.mocked(__mock_query);
+const withTransaction = vi.mocked(__mock_withTransaction);
 const resolveForConnection = vi.mocked(__mock_resolveForConnection);
 const getConnectionPolicy = vi.mocked(__mock_getConnectionPolicy);
 const parseMessage = vi.mocked(__mock_parseMessage);
@@ -1302,7 +1303,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
 
     expect(client.fetch).toHaveBeenCalledTimes(1);
     expect(client.fetch).toHaveBeenCalledWith(
-      '51:*',
+      '51:150',
       expect.objectContaining({ envelope: true, bodyStructure: true }),
       { uid: true }
     );
@@ -1402,6 +1403,231 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
       hasActive.mockRestore();
       runHook.mockRestore();
     }
+  });
+});
+
+// ── syncMessages — batched page ingest (perf audit C13/C14) ─────────────────
+
+describe('syncMessages — batched page ingest', () => {
+  // Each entry is one transaction's statements in order. The mocked withTransaction
+  // hands the page code a client whose query is recorded here, so transaction
+  // boundaries are observable instead of inferred from a flat query log.
+  const transactions: string[][] = [];
+  const batchAccount = {
+    id: 'acct-batch-ingest', user_id: 'user-1', email_address: 'me@example.com',
+    gtd_enabled: false, categorization_enabled: false, imap_host: 'imap.example.com',
+  };
+  // Returned UID for every physical-copy insert; tests override individual rows.
+  const persistedUids = new Set<string>();
+
+  const parsedMessage = (uid: number, overrides: Record<string, unknown> = {}) => ({
+    deliveryAddresses: [], attributes: { emailId: null, threadId: null },
+    senderName: 'External', senderEmail: 'them@example.com',
+    uid, messageId: `<m${uid}@x>`, subject: `Message ${uid}`, fromName: 'External', fromEmail: 'them@example.com',
+    to: [], cc: [], replyTo: [], inReplyTo: null, references: null, date: new Date('2026-07-17T10:00:00Z'),
+    snippet: 'hi', isRead: true, isStarred: false, hasAttachments: false, flags: ['\\Seen'], isBulk: false, parsedHeaders: {},
+    ...overrides,
+  });
+
+  const installBaseQueryMock = (maxKnownUid: number, onInsert?: (uids: string[]) => { rows: Array<Record<string, unknown>> } | null) => {
+    query.mockReset();
+    query.mockImplementation((sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('INSERT INTO folders')) return Promise.resolve({ rows: [] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: maxKnownUid }] });
+      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
+      if (sql.includes("preferences->>'categorizationEnabled'")) return Promise.resolve({ rows: [{ val: false }] });
+      if (sql.includes('SELECT message_id, thread_id FROM messages')) return Promise.resolve({ rows: [] });
+      if (sql.includes('UPDATE messages SET thread_id')) return Promise.resolve({ rows: [] });
+      if (sql.includes('UPDATE folders SET highest_modseq')) return Promise.resolve({ rows: [] });
+      if (sql.includes('UPDATE email_accounts SET last_sync')) return Promise.resolve({ rows: [] });
+      if (sql.includes('SELECT id, (')) return Promise.resolve({ rows: [] });
+      if (sql.includes('SELECT m.*, a.user_id')) return Promise.resolve({ rows: [] });
+      if (sql.includes('INSERT INTO messages')) {
+        const uids: string[] = [];
+        for (let i = 1; i < (params?.length ?? 0); i += 29) uids.push(String(params![i]));
+        const overridden = onInsert?.(uids);
+        if (overridden) return Promise.resolve(overridden);
+        for (const uid of uids) persistedUids.add(uid);
+        return Promise.resolve({ rows: uids.map(uid => ({ id: `row-${uid}`, uid, is_new: true })) });
+      }
+      return Promise.resolve({ rows: [] });
+    });
+  };
+
+  const batchClient = (uids: number[], mailbox: Record<string, unknown> = { exists: uids.length, uidNext: (uids.at(-1) ?? 0) + 1, uidValidity: 100, highestModseq: 500n }) =>
+    mockImapClient({
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      mailbox,
+      fetch: vi.fn(async function* (range: string, _fields?: unknown, options?: { changedSince?: bigint }) {
+        if (options?.changedSince !== undefined) return; // delta flag scan: no flag changes
+        if (range.startsWith('51') || range.startsWith('101')) for (const uid of uids) yield { uid };
+      }),
+    });
+
+  beforeEach(() => {
+    transactions.length = 0;
+    persistedUids.clear();
+    query.mockReset();
+    parseMessage.mockReset();
+    withTransaction.mockImplementation(async (callback: (client: never) => Promise<unknown>) => {
+      const statements: string[] = [];
+      transactions.push(statements);
+      const client = {
+        query: async (sql: string, params?: unknown[]) => {
+          statements.push(sql);
+          return query(sql, params);
+        },
+      };
+      return callback(client as never);
+    });
+  });
+
+  afterEach(() => {
+    withTransaction.mockImplementation(async (callback: (client: never) => Promise<unknown>) => callback({ query } as never));
+  });
+
+  it('runs one transaction per FETCH page and projects conversations after it commits', async () => {
+    installBaseQueryMock(50);
+    parseMessage.mockImplementation(async message => parsedMessage(Number((message as { uid: number }).uid)) as never);
+    const client = batchClient([51, 52, 53]);
+
+    await ImapManager.prototype.syncMessages.call({}, batchAccount, client, 'Watch', 50, false, true);
+
+    const pageTx = transactions.filter(tx => tx.some(sql => sql.includes('INSERT INTO messages')));
+    expect(pageTx).toHaveLength(1);
+    // The whole page went in as ONE multi-row upsert (29 params per row).
+    const inserts = query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO messages'));
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0][1]).toHaveLength(3 * 29);
+    // The flag observation is one statement for every UID of the page.
+    const observations = pageTx[0].filter(sql => sql.includes('SELECT id, ('));
+    expect(observations).toHaveLength(1);
+    // Conversation projection opens its own transaction, strictly after the page one.
+    const pageIndex = transactions.indexOf(pageTx[0]);
+    const conversationIndexes = transactions
+      .map((tx, index) => (tx.some(sql => sql.includes('SELECT m.*, a.user_id')) ? index : -1))
+      .filter(index => index >= 0);
+    expect(conversationIndexes).toHaveLength(3);
+    expect(Math.min(...conversationIndexes)).toBeGreaterThan(pageIndex);
+  });
+
+  it('isolates a failing row with a SAVEPOINT instead of discarding the page', async () => {
+    // Bulk statement fails on the bad row, then the per-row fallback isolates it.
+    query.mockImplementation((sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO messages')) {
+        const uids: string[] = [];
+        for (let i = 1; i < (params?.length ?? 0); i += 29) uids.push(String(params![i]));
+        if (uids.includes('52')) return Promise.reject(Object.assign(new Error('duplicate key value'), { code: '23505' }));
+        for (const uid of uids) persistedUids.add(uid);
+        return Promise.resolve({ rows: uids.map(uid => ({ id: `row-${uid}`, uid, is_new: true })) });
+      }
+      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 50 }] });
+      if (sql.includes("preferences->>'categorizationEnabled'")) return Promise.resolve({ rows: [{ val: false }] });
+      return Promise.resolve({ rows: [] });
+    });
+    parseMessage.mockImplementation(async message => parsedMessage(Number((message as { uid: number }).uid)) as never);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const client = batchClient([51, 52, 53]);
+
+    try {
+      await ImapManager.prototype.syncMessages.call({}, batchAccount, client, 'Watch', 50, false, true);
+    } finally {
+      errors.mockRestore();
+    }
+
+    const statements = transactions.flat();
+    expect(statements).toContain('SAVEPOINT imap_ingest_0');
+    expect(statements).toContain('ROLLBACK TO SAVEPOINT imap_ingest_1');
+    expect(statements).toContain('RELEASE SAVEPOINT imap_ingest_0');
+    expect(statements).toContain('RELEASE SAVEPOINT imap_ingest_2');
+    // The good rows survived the bad one; the failed row was never projected.
+    expect([...persistedUids].sort()).toEqual(['51', '53']);
+    const projected = query.mock.calls.filter(([sql]) => String(sql).includes('SELECT m.*, a.user_id'));
+    expect(projected).toHaveLength(2);
+  });
+
+  it('bounds the new-mail FETCH to one page and jumps over a larger UID hole', async () => {
+    installBaseQueryMock(50);
+    parseMessage.mockResolvedValue(parsedMessage(51) as never);
+    const ranges: string[] = [];
+    const client = mockImapClient({
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      mailbox: { exists: 1, uidNext: 1000, uidValidity: 100, highestModseq: 500n },
+      fetch: vi.fn(async function* (range: string, _fields?: unknown, options?: { changedSince?: bigint }) {
+        // The delta flag scan passes changedSince; answer with one no-op flag row.
+        if (options?.changedSince !== undefined) { yield { uid: 1, flags: new Set<string>() }; return; }
+        ranges.push(range);
+      }),
+    });
+
+    await ImapManager.prototype.syncMessages.call({}, batchAccount, client, 'Watch', 50, false, true);
+
+    // Newest-page bound: maxKnown=50, limit 100, highest UID 999.
+    expect(ranges[0]).toBe('51:150');
+    // The first page sat entirely in a UID hole, so the newest page is fetched instead.
+    expect(ranges[1]).toBe('900:999');
+    expect(ranges.every(range => !range.endsWith(':*'))).toBe(true);
+  });
+
+  it('does not advance the UID watermark for a failed message', async () => {
+    persistedUids.clear();
+    query.mockImplementation((sql: string, _params?: unknown[]) => {
+      if (sql.includes('INSERT INTO messages')) return Promise.reject(Object.assign(new Error('invalid byte sequence'), { code: '22021' }));
+      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 50 }] });
+      if (sql.includes("preferences->>'categorizationEnabled'")) return Promise.resolve({ rows: [{ val: false }] });
+      return Promise.resolve({ rows: [] });
+    });
+    parseMessage.mockResolvedValue(parsedMessage(51) as never);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const client = batchClient([51], { exists: 1, uidNext: 52, uidValidity: 100, highestModseq: 500n });
+
+    try {
+      await ImapManager.prototype.syncMessages.call({}, batchAccount, client, 'Watch', 50, false, true);
+    } finally {
+      errors.mockRestore();
+    }
+
+    // No row was persisted for the failed UID, so MAX(uid) cannot move past it.
+    expect(persistedUids.size).toBe(0);
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT m.*, a.user_id'))).toBe(false);
+  });
+});
+
+// ── runWithSyncDeadline ──────────────────────────────────────────────────────
+
+describe('runWithSyncDeadline', () => {
+  it('returns the work result before the deadline without touching the client', async () => {
+    const close = vi.fn();
+    await expect(runWithSyncDeadline(Promise.resolve('ok'), { close }, 1000)).resolves.toBe('ok');
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('closes the connection and waits for the abandoned work before rejecting', async () => {
+    const order: string[] = [];
+    let settle!: () => void;
+    const work = new Promise<void>((_, reject) => {
+      settle = () => { order.push('work settled'); reject(new Error('aborted')); };
+    });
+    const client = { close: vi.fn(() => { order.push('closed'); settle(); }) };
+
+    await expect(runWithSyncDeadline(work, client, 5)).rejects.toThrow('Sync wall-clock timeout');
+    expect(client.close).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['closed', 'work settled']);
+  });
+
+  it('stays bounded when the work ignores the close', async () => {
+    const close = vi.fn();
+    const started = Date.now();
+    await expect(runWithSyncDeadline(new Promise<never>(() => {}), { close }, 5, 20))
+      .rejects.toThrow('Sync wall-clock timeout');
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -2553,7 +2779,7 @@ describe('_refreshFolderStatuses', () => {
       getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
       mailbox: { exists: 11, uidNext: 101, uidValidity: 100, highestModseq: 500n },
       status: vi.fn().mockResolvedValue({ uidNext: 101, messages: 11, unseen: 3 }),
-      fetch: vi.fn(async function* (range: string) { if (range === '101:*') yield { uid: 101 }; }),
+      fetch: vi.fn(async function* (range: string) { if (range === '101:101') yield { uid: 101 }; }),
     });
     const mgr = new ImapManager({ clients: new Set() });
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
