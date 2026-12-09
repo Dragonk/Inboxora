@@ -39,6 +39,9 @@ interface ProjectionAggregate {
   truncatedSeries: Array<string | null>;
   overloaded: boolean;
   degraded: boolean;
+  // Rows whose jobs were dropped because the caller aborted. They must never be
+  // cached or reported as a successful empty projection.
+  abortedIds: Set<string>;
 }
 
 interface ProjectionFailure {
@@ -63,6 +66,9 @@ interface ProjectionOptions {
   deadline?: number;
   userId?: unknown;
   cache?: unknown;
+  // Polled between resource jobs. Returning true means the caller went away, so
+  // queued work is settled without being projected and its result is not cached.
+  shouldAbort?: () => boolean;
 }
 
 interface ProjectionRow {
@@ -114,6 +120,7 @@ interface ProjectionJobResult {
   truncated: boolean;
   reason: string | null;
   error: string | null;
+  aborted?: boolean;
 }
 
 type PendingProjectionJob = {
@@ -126,6 +133,7 @@ type PendingProjectionJob = {
   maxIterations: number;
   resolve: (value: ProjectionJobResult) => void;
   done: boolean;
+  shouldAbort?: () => boolean;
 };
 
 type ProjectionSlot = {
@@ -136,7 +144,10 @@ type ProjectionSlot = {
   // while Node is still waiting to emit its final exit event.
   retiring: boolean;
 };
-let pending: PendingProjectionJob[] = [];
+// FIFO queue keyed by job id. A Map iterates in insertion order, so the oldest
+// job is always the first key: dequeue is O(1) amortised instead of the O(n)
+// copy that Array.shift() performs on every job.
+const pending = new Map<number, PendingProjectionJob>();
 let nextJobId = 1;
 let closing = false;
 
@@ -250,12 +261,32 @@ function settleJob(slot: ProjectionSlot, build: (job: PendingProjectionJob) => v
   return true;
 }
 
+function takePendingJob() {
+  const oldest = pending.keys().next();
+  if (oldest.done) return undefined;
+  const job = pending.get(oldest.value);
+  pending.delete(oldest.value);
+  return job;
+}
+
+function abortPendingJob(job: PendingProjectionJob) {
+  if (job.done) return;
+  job.done = true;
+  job.resolve({ id: job.row?.id ?? null, events: [], truncated: false, reason: 'aborted', error: null, aborted: true });
+}
+
 function drain() {
   if (!slots || closing) return;
   const settings = config();
   for (const slot of [...slots]) {
     if (slot.job || slot.retiring) continue;
-    const next = pending.shift();
+    let next = takePendingJob();
+    // Checked between resource jobs: a request that disconnected settles its
+    // remaining queued work immediately instead of waiting for a worker.
+    while (next && next.shouldAbort?.()) {
+      abortPendingJob(next);
+      next = takePendingJob();
+    }
     if (!next) return;
     startJob(slot, next, settings);
   }
@@ -309,7 +340,13 @@ function inlineProject(rows: ProjectionRow[], from: Date, to: Date, options: Pro
   const events = [];
   const failures: ProjectionFailure[] = [];
   const truncatedSeries = [];
-  for (const row of rows) {
+  const abortedIds = new Set<string>();
+  for (let index = 0; index < rows.length; index += 1) {
+    if (options.shouldAbort?.()) {
+      for (const remaining of rows.slice(index)) abortedIds.add(remaining.id);
+      break;
+    }
+    const row = rows[index];
     try {
       const status = projectCalendarResourceWithStatus(row, from, to, { maxIterations });
       events.push(...status.events);
@@ -329,6 +366,7 @@ function inlineProject(rows: ProjectionRow[], from: Date, to: Date, options: Pro
     truncatedSeries,
     overloaded: false,
     degraded: true,
+    abortedIds,
   };
 }
 
@@ -506,7 +544,7 @@ export function calendarProjectionCacheStats() {
 }
 
 async function dispatchProjection(rows: ProjectionRow[], from: Date, to: Date, options: ProjectionOptions, settings: ReturnType<typeof config>): Promise<ProjectionAggregate> {
-  if (!rows.length) return { events: [], failures: [], truncated: false, truncatedSeries: [], overloaded: false, degraded: false };
+  if (!rows.length) return { events: [], failures: [], truncated: false, truncatedSeries: [], overloaded: false, degraded: false, abortedIds: new Set() };
   if (options.useWorkers === false || !settings.enabled) return inlineProject(rows, from, to, { ...options, maxIterations: settings.maxIterations });
   const active = ensureSlots(settings);
   if (!active) return inlineProject(rows, from, to, options);
@@ -514,13 +552,23 @@ async function dispatchProjection(rows: ProjectionRow[], from: Date, to: Date, o
   const accepted = [];
   const overflow = [];
   for (const row of rows) {
-    if (pending.length + accepted.length >= settings.maxQueue) overflow.push(row);
+    if (pending.size + accepted.length >= settings.maxQueue) overflow.push(row);
     else accepted.push(row);
   }
 
   const jobs: Array<Promise<ProjectionJobResult>> = accepted.map(row => new Promise<ProjectionJobResult>((resolve) => {
     jobsDispatched += 1;
-    pending.push({ jobId: nextJobId++, row, from, to, maxIterations: settings.maxIterations, resolve, done: false });
+    const job: PendingProjectionJob = {
+      jobId: nextJobId++,
+      row,
+      from,
+      to,
+      maxIterations: settings.maxIterations,
+      resolve,
+      done: false,
+      shouldAbort: options.shouldAbort,
+    };
+    pending.set(job.jobId, job);
   }));
   drain();
 
@@ -528,7 +576,12 @@ async function dispatchProjection(rows: ProjectionRow[], from: Date, to: Date, o
   const events: ProjectionEvent[] = [];
   const failures: ProjectionFailure[] = overflow.map(row => ({ id: row.id, error: 'Calendar projection queue is full', reason: 'overloaded' }));
   const truncatedSeries = [];
+  const abortedIds = new Set<string>();
   for (const result of settled) {
+    if (result.aborted) {
+      if (result.id != null) abortedIds.add(result.id);
+      continue;
+    }
     if (result.events?.length) events.push(...result.events);
     if (result.truncated || result.error) {
       if (result.id != null) truncatedSeries.push(result.id);
@@ -542,6 +595,7 @@ async function dispatchProjection(rows: ProjectionRow[], from: Date, to: Date, o
     truncatedSeries,
     overloaded: overflow.length > 0,
     degraded: false,
+    abortedIds,
   };
 }
 
@@ -628,19 +682,36 @@ export async function projectCalendarResources(rows: unknown, from: Date, to: Da
     }
   }
 
-  if (cacheEnabled && missing.length) {
-    const eventsByRow = new Map();
-    for (const event of aggregate.events) {
-      const rowId = event.series_id ?? event.id;
-      if (!eventsByRow.has(rowId)) eventsByRow.set(rowId, []);
-      eventsByRow.get(rowId).push(event);
+  // Group once by owning row. Both cache branches need the same mapping, and the
+  // uncached branch used to re-filter the whole aggregate for every row, which is
+  // quadratic in events × rows.
+  const eventsByRow = new Map<string, ProjectionEvent[]>();
+  for (const event of aggregate.events) {
+    const rowId = event.series_id ?? event.id;
+    if (rowId === undefined) continue;
+    let grouped = eventsByRow.get(rowId);
+    if (!grouped) {
+      grouped = [];
+      eventsByRow.set(rowId, grouped);
     }
-    const failuresByRow = new Map(aggregate.failures.map(failure => [failure.id, failure]));
-    for (const item of missing) {
-      const failure = failuresByRow.get(item.row.id);
-      const status = failure
-        ? { events: [], truncated: true, reason: failure.reason || 'truncated', error: failure.error || null }
-        : { events: eventsByRow.get(item.row.id) || [], truncated: false, reason: null, error: null };
+    grouped.push(event);
+  }
+  const failuresByRow = new Map(aggregate.failures.map(failure => [failure.id, failure]));
+  const useCache = cacheEnabled && missing.length > 0;
+  for (const item of missing) {
+    if (aggregate.abortedIds.has(item.row.id)) {
+      // The caller disconnected, so this projection was never computed. Resolve
+      // a concurrent waiter explicitly and cache nothing: an empty success here
+      // would hide the row's events from every later request.
+      const deferredMarker = item.key ? deferred.get(item.key) : null;
+      deferredMarker?.resolve({ events: [], truncated: true, reason: 'aborted', error: null });
+      continue;
+    }
+    const failure = failuresByRow.get(item.row.id);
+    const status: ProjectionStatus = failure
+      ? { events: [], truncated: true, reason: failure.reason || 'truncated', error: failure.error || null }
+      : { events: eventsByRow.get(item.row.id) || [], truncated: false, reason: null, error: null };
+    if (useCache) {
       // The cache and any waiter keep the whole-horizon result; what this caller returns
       // is narrowed to the window it actually asked for.
       statuses.set(item.row.id, filterStatus(status, fromMs, toMs));
@@ -654,20 +725,11 @@ export async function projectCalendarResources(rows: unknown, from: Date, to: Da
           horizonEndMs: horizon ? horizon.endMs : toMs,
         });
       }
-      const deferredMarker = item.key ? deferred.get(item.key) : null;
-      if (deferredMarker) deferredMarker.resolve(status);
+    } else {
+      statuses.set(item.row.id, status);
     }
-  } else {
-    const failuresByRow = new Map(aggregate.failures.map(failure => [failure.id, failure]));
-    for (const item of missing) {
-      const failure = failuresByRow.get(item.row.id);
-      statuses.set(item.row.id, failure
-        ? { events: [], truncated: true, reason: failure.reason || 'truncated', error: failure.error || null }
-        : { events: aggregate.events.filter(event => (event.series_id ?? event.id) === item.row.id), truncated: false, reason: null, error: null });
-      const deferredMarker = item.key ? deferred.get(item.key) : null;
-      const status = statuses.get(item.row.id);
-      if (deferredMarker && status) deferredMarker.resolve(status);
-    }
+    const deferredMarker = item.key ? deferred.get(item.key) : null;
+    deferredMarker?.resolve(status);
   }
 
   for (const item of awaiting) {
@@ -706,7 +768,7 @@ export async function closeCalendarProjectionPool() {
   closing = true;
   const current = slots;
   slots = null;
-  pending = [];
+  pending.clear();
   if (current) {
     await Promise.allSettled(current.map(slot => {
       if (slot.timer) { clearTimeout(slot.timer); slot.timer = null; }
@@ -723,7 +785,7 @@ export function calendarProjectionPoolStats() {
     enabled: settings.enabled,
     workers: slots ? slots.length : 0,
     configuredWorkers: settings.workers,
-    queued: pending.length,
+    queued: pending.size,
     maxQueue: settings.maxQueue,
     jobsDispatched,
     timeoutMs: settings.timeoutMs,

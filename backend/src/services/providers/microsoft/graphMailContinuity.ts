@@ -121,27 +121,66 @@ export async function projectGraphMove(client: PoolClient, input: {
 
 /** Read current local identity, following only a recorded provider-confirmed move. */
 async function currentProjection(client: PoolClient, accountId:string,id:string):Promise<GraphLocationSnapshot|null> {
-  const result=await client.query<GraphLocationSnapshot>(
-    `SELECT m.id,m.provider_message_id,m.folder,m.synced_at::text AS synced_at FROM messages m
-      WHERE m.account_id=$1 AND m.provider_message_id=$2
+  const projections=await readGraphLocationSnapshots(client,accountId,[id]);
+  return projections.get(id)??null;
+}
+
+/**
+ * Read the current projection of a whole page in one statement.
+ *
+ * `admitGraphDeltaLocation` used to run one read per message even though the page
+ * already knows every identity it carries. The map has an entry for every requested
+ * id (`null` when no local row exists); a page-wide read is authoritative until this
+ * transaction itself writes one of the rows, which is why the caller removes an id
+ * once it has applied it.
+ */
+export async function readGraphLocationSnapshots(client:PoolClient,accountId:string,messageIds:readonly string[]):Promise<Map<string,GraphLocationSnapshot|null>> {
+  const snapshots=new Map<string,GraphLocationSnapshot|null>();
+  const ids=[...new Set(messageIds)];
+  for(const id of ids) snapshots.set(id,null);
+  if(!ids.length) return snapshots;
+  const result=await client.query<GraphLocationSnapshot & { requested_id:string }>(
+    `SELECT m.provider_message_id AS requested_id,m.id,m.provider_message_id,m.folder,m.synced_at::text AS synced_at
+       FROM messages m
+      WHERE m.account_id=$1 AND m.provider_message_id=ANY($2::text[])
      UNION
-     SELECT m.id,m.provider_message_id,m.folder,m.synced_at::text AS synced_at
-      FROM graph_mail_move_receipts r JOIN messages m ON m.id=r.message_row_id
-      WHERE r.account_id=$1 AND r.old_provider_message_id=$2 AND m.account_id=$1
-     LIMIT 2`, [accountId,id],
+     SELECT r.old_provider_message_id,m.id,m.provider_message_id,m.folder,m.synced_at::text AS synced_at
+       FROM graph_mail_move_receipts r JOIN messages m ON m.id=r.message_row_id
+      WHERE r.account_id=$1 AND m.account_id=$1 AND r.old_provider_message_id=ANY($2::text[])`,
+    [accountId,ids],
   );
-  if(result.rows.length>1) throw new Error('Ambiguous local Graph move receipt');
-  return result.rows[0]??null;
+  for(const row of result.rows){
+    const previous=snapshots.get(row.requested_id);
+    if(previous && previous.id!==row.id) throw new Error('Ambiguous local Graph move receipt');
+    snapshots.set(row.requested_id,{id:row.id,provider_message_id:row.provider_message_id,folder:row.folder,synced_at:row.synced_at});
+  }
+  return snapshots;
 }
 
 /** Apply a page location only if it is current or its pre-request snapshot is still owned. */
 export async function admitGraphDeltaLocation(client:PoolClient,input:{
   accountId:string;connectionId:string;folderPath:string;messageId:string;checks:GraphLocationChecks;
+  /**
+   * Page-wide identity read from `readGraphLocationSnapshots`. An entry that already
+   * proves the row sits where the delta says skips the per-message read; a conflicting
+   * or consumed entry falls back to the authoritative per-message projection.
+   */
+  snapshots?:Map<string,GraphLocationSnapshot|null>;
 }):Promise<boolean> {
-  const current=await currentProjection(client,input.accountId,input.messageId);
+  const preloaded=input.snapshots?.get(input.messageId);
+  let current:GraphLocationSnapshot|null;
+  if(input.snapshots?.has(input.messageId)
+    && (!preloaded || (preloaded.provider_message_id===input.messageId && preloaded.folder===input.folderPath))){
+    current=preloaded??null;
+  } else {
+    current=await currentProjection(client,input.accountId,input.messageId);
+  }
   if(!current || (current.provider_message_id===input.messageId && current.folder===input.folderPath)) return true;
   const checked=input.checks.get(input.messageId);
   if(!checked || !sameGraphLocation(checked,current)) return false;
+  // The move rewrites the row (and a duplicate of another id can follow in the same
+  // page), so the page snapshots are no longer authoritative afterwards.
+  input.snapshots?.clear();
   return (await projectGraphMove(client,{
     accountId:input.accountId,connectionId:input.connectionId,rowId:current.id,
     sourceId:current.provider_message_id,targetId:input.messageId,targetPath:input.folderPath,
