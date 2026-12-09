@@ -340,16 +340,6 @@ export default function MailApp() {
     return () => window.removeEventListener('resize', update);
   }, [titlebarHeight]);
 
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        requestMailRefresh();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, []);
-
   const [showShortcutHelp, setShowShortcutHelp] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   type PanelDragHandlers = { onMouseMove: (mv: MouseEvent) => void; onMouseUp: () => void };
@@ -655,9 +645,6 @@ export default function MailApp() {
     api.todoist.status().then(({ connected }) => {
       if (isCurrentSession()) setTodoistConnected(connected);
     }).catch(() => {});
-
-    // Preload ComposeModal chunk so first open is instant
-    import('./ComposeModal.tsx');
 
     // Load unread counts
     const refreshCounts = () => {
