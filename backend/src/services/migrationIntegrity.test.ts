@@ -111,6 +111,23 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0180_mail_search_predicate_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    for (const index of [
+      'messages_to_addresses_trgm_idx',
+      'messages_cc_addresses_trgm_idx',
+      'messages_snippet_trgm_idx',
+      'messages_body_text_trgm_idx',
+      'messages_body_fts_capped_idx',
+      'messages_body_html_stripped_trgm_idx',
+    ]) expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index}`);
+    const statements = sql.split('\n').filter(line => !line.trim().startsWith('--')).join('\n');
+    expect(statements).not.toMatch(/DROP\s|DELETE FROM|UPDATE\s+\w+|ALTER TABLE/i);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');
