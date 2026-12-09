@@ -131,7 +131,8 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     assert.equal(filtered.messages[0]?.message_count, 4);
     assert.equal(filtered.messages[0]?.unread_count, 1);
     const page2 = await listMessages({ userId, accountId, threaded: true, category: 'primary', unreadOnly: true, limit: 1, offset: 1 });
-    assert.equal(page2.total, 2);
+    assert.equal(page2.total, undefined);
+    assert.equal(page2.hasMore, false);
     assert.equal(page2.messages[0]?.thread_id, 'other-thread');
     const expanded = await children(accountId);
     assert.deepEqual(new Set(expanded.map(row => row.id)), new Set([inbox, promotions, sent, archive]));

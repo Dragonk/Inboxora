@@ -39,14 +39,14 @@ describe('listMessages — account scope', () => {
 
     const result = await listMessages({ userId: 'user-1' });
 
-    expect(result).toEqual({ messages: [], total: 0 });
+    expect(result).toEqual({ messages: [], total: 0, hasMore: false });
     expect(query).toHaveBeenCalledOnce();
   });
 
   it('returns no rows rather than another mailbox for an unavailable explicit account', async () => {
     query.mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] });
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-other' });
-    expect(result).toEqual({ messages: [], total: 0 });
+    expect(result).toEqual({ messages: [], total: 0, hasMore: false });
     expect(query).toHaveBeenCalledOnce();
   });
 
@@ -172,7 +172,54 @@ describe('listMessages — total count selection', () => {
   });
 });
 
-// Threaded mode: 3 query calls — accounts, thread CTE, thread count
+describe('listMessages — page totals and hasMore', () => {
+  it.each([
+    { label: 'fewer rows than the limit', rowCount: 1, expected: false },
+    { label: 'exactly the limit', rowCount: 2, expected: false },
+    { label: 'one row beyond the limit', rowCount: 3, expected: true },
+  ])('reports hasMore for $label on the first page', async ({ rowCount, expected }) => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [{ n: 10 }] })
+      .mockResolvedValueOnce({ rows: Array.from({ length: rowCount }, (_, index) => ({ id: `m-${index}` })) });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', limit: 2 });
+
+    expect(result.total).toBe(10);
+    expect(result.hasMore).toBe(expected);
+    expect(result.messages).toHaveLength(Math.min(rowCount, 2));
+  });
+
+  it('does not count the mailbox for a later page and derives hasMore from the extra row', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1' }, { id: 'm-2' }, { id: 'm-3' }] });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', limit: 2, offset: 2 });
+
+    expect(result.total).toBeUndefined();
+    expect(result.hasMore).toBe(true);
+    expect(result.messages.map(row => row.id)).toEqual(['m-1', 'm-2']);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(String(query.mock.calls[1][0])).not.toContain('COUNT(*)');
+    expect(query.mock.calls[1]?.[1]?.slice(-2)).toEqual([3, 2]);
+  });
+
+  it('reports hasMore false for a later page with exactly the limit rows', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'm-1' }, { id: 'm-2' }] });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', limit: 2, offset: 2 });
+
+    expect(result.total).toBeUndefined();
+    expect(result.hasMore).toBe(false);
+    expect(result.messages).toHaveLength(2);
+  });
+});
+
+
+// Threaded mode: 3 query calls at offset 0 — accounts, thread CTE, thread count
 describe('listMessages — threaded mode', () => {
   it('returns thread count as total, ignoring the cached folder count', async () => {
     query
@@ -189,6 +236,53 @@ describe('listMessages — threaded mode', () => {
     expect(String(query.mock.calls[1][0])).toContain('EXISTS (');
     expect(String(query.mock.calls[1][0])).not.toContain('LEFT JOIN contacts');
     expect(String(query.mock.calls[1][0])).not.toContain('COUNT(*)::int AS n');
+    expect(result.hasMore).toBe(false);
+  });
+
+  it('does not run the thread count for a later page and derives hasMore from the extra thread', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [{ id: 't-1' }, { id: 't-2' }, { id: 't-3' }] });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2, offset: 2 });
+
+    expect(result.total).toBeUndefined();
+    expect(result.hasMore).toBe(true);
+    expect(result.messages.map(row => row.id)).toEqual(['t-1', 't-2']);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(String(query.mock.calls[1][0])).not.toContain('counted_threads');
+    expect(query.mock.calls[1]?.[1]?.slice(-2)).toEqual([3, 2]);
+  });
+
+  it('trims the extra thread by its paged rank instead of the final row order', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [
+        { id: 't-2', page_rank: 2 },
+        { id: 't-3', page_rank: 3 },
+        { id: 't-1', page_rank: 1 },
+      ] })
+      .mockResolvedValueOnce({ rows: [{ total: 5 }] });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2 });
+
+    expect(result.total).toBe(5);
+    expect(result.hasMore).toBe(true);
+    expect(result.messages.map(row => row.id)).toEqual(['t-2', 't-1']);
+    expect(result.messages[0]).not.toHaveProperty('page_rank');
+  });
+
+  it('reports hasMore false when the thread page is exactly the limit', async () => {    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
+      .mockResolvedValueOnce({ rows: [{ id: 't-1' }, { id: 't-2' }] })
+      .mockResolvedValueOnce({ rows: [{ total: 2 }] });
+
+    const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2 });
+
+    expect(result.total).toBe(2);
+    expect(result.hasMore).toBe(false);
+    expect(result.messages).toHaveLength(2);
+    expect(query).toHaveBeenCalledTimes(3);
   });
 
   it('uses stable message-id tie-breakers for threaded representatives and pages', async () => {

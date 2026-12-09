@@ -4,6 +4,7 @@ import { MailListHeader, MailListTitle, MailRowHeading, MailRowSubject, MailRowS
 import { noteMailListLoaded, requestMailRefresh } from '../utils/mailRefresh.ts';
 import { createCoalescedTask } from '../utils/coalescedTask.ts';
 import { readMailWindow } from '../utils/mailWindow.ts';
+import type { MailListSnapshot } from '../utils/mailListCache.ts';
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
 import { MobileModuleHeader, HeaderAction } from './MobileModuleHeader.tsx';
 import MobileFloatingAction from './MobileFloatingAction.tsx';
@@ -158,6 +159,13 @@ function SwipeBackground({ side, actionView, innerRef }: SwipeBackgroundProps) {
       {!isLeft && <SwipeActionSvg icon={actionView.icon} fill={actionView.fill} />}
     </div>
   );
+}
+
+/** Server `hasMore` wins over `total`; `total` is only a fallback for older responses. */
+function pageHasMore(data: { messages: unknown[]; total?: number; hasMore?: boolean }, offset: number, limit: number): boolean {
+  if (data.hasMore !== undefined) return data.hasMore;
+  if (data.total !== undefined) return offset + data.messages.length < data.total;
+  return data.messages.length >= limit;
 }
 
 export default function MessageList() {
@@ -525,23 +533,24 @@ export default function MessageList() {
         // view fresh or restore an old thread expansion.
         const cached = api.getCachedMessages(params);
         if (cached) {
-          setMessagesTotal(cached.total);
+          if (cached.total !== undefined) setMessagesTotal(cached.total);
           setMessages(applyReadGuard(cached.messages));
           setMessagesOffset(cached.messages.length);
-          setHasMoreMessages(cached.messages.length < cached.total);
+          if (cached.hasMore !== undefined) setHasMoreMessages(cached.hasMore);
+          else if (cached.total !== undefined) setHasMoreMessages(cached.messages.length < cached.total);
         }
         const __t0 = Date.now();
         await refreshRequest.run(
           () => api.getMessages(params, { signal: controller.signal }),
-          (data: { messages: StoreMessageRow[]; total: number }) => {
+          (data: MailListSnapshot) => {
             if (cancelled || !isCurrentListScope()) return;
-            console.info(`[perf] messages load ${Date.now() - __t0}ms unified=${!selectedAccountId} count=${data.messages.length} total=${data.total}`);
+            console.info(`[perf] messages load ${Date.now() - __t0}ms unified=${!selectedAccountId} count=${data.messages.length} total=${data.total ?? '-'} hasMore=${data.hasMore}`);
             noteMailListLoaded();
             threadListGenerationRef.current += 1;
-            setMessagesTotal(data.total);
+            if (data.total !== undefined) setMessagesTotal(data.total);
             setMessages(applyReadGuard(data.messages));
             setMessagesOffset(data.messages.length);
-            setHasMoreMessages(data.messages.length < data.total);
+            setHasMoreMessages(pageHasMore(data, 0, pageSize));
 
             // If a specific non-INBOX folder opened empty, trigger an on-demand IMAP sync.
             // The backend will broadcast sync_complete → inboxora:refresh once done.
@@ -588,11 +597,13 @@ export default function MessageList() {
       // callback is stale and cannot append rows into the new scope.
       await refreshRequest.run(
         () => api.getMessages(params, { signal }),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: MailListSnapshot) => {
           if (!isCurrentListScope()) return;
           appendMessages(applyDeleteGuard(applyReadGuard(data.messages)));
           setMessagesOffset(currentOffset + data.messages.length);
-          setHasMoreMessages(currentOffset + data.messages.length < data.total);
+          // Offset pages carry no exact total; the server's hasMore is the
+          // page-boundary signal (LIMIT+1) and must not fall back to `total`.
+          setHasMoreMessages(pageHasMore(data, currentOffset, pageSize));
         },
       );
     } catch (err) {
@@ -641,11 +652,13 @@ export default function MessageList() {
           (limit, offset) => api.getMessages({ ...params, limit, offset }, { signal }),
           Number(params.limit), Number(params.offset),
         ),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: { messages: StoreMessageRow[]; total?: number; hasMore?: boolean }) => {
           if (!isCurrent()) return;
           noteMailListLoaded();
           threadListGenerationRef.current += 1;
-          setMessagesTotal(data.total);
+          // A later paginated page has no exact total; keep the last known one so
+          // the footer does not lose its page count.
+          if (data.total !== undefined) setMessagesTotal(data.total);
           let msgs = applyDeleteGuard(applyReadGuard(data.messages));
           const activeId = useStore.getState().selectedMessageId;
           if (unreadOnly && activeId && !msgs.some(message => message.id === activeId)) {
@@ -653,11 +666,8 @@ export default function MessageList() {
             if (kept) msgs = [kept, ...msgs];
           }
           setMessages(msgs);
-          if (sm === 'paginated') setHasMoreMessages(false);
-          else {
-            setMessagesOffset(data.messages.length);
-            setHasMoreMessages(data.messages.length < data.total);
-          }
+          if (sm !== 'paginated') setMessagesOffset(data.messages.length);
+          setHasMoreMessages(pageHasMore(data, Number(params.offset), Number(params.limit)));
         },
       );
       if (isCurrent() && selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) {
@@ -822,14 +832,18 @@ export default function MessageList() {
       if (selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) params.category = activeCategory;
       await refreshRequest.run(
         () => api.getMessages(params, { signal }),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: MailListSnapshot) => {
           if (!isCurrentListScope()) return;
           noteMailListLoaded();
           threadListGenerationRef.current += 1;
-          setMessagesTotal(data.total);
+          // Paginated navigation keeps the first page's exact total: later pages
+          // only carry hasMore and must not reset the footer's page count.
+          if (data.total !== undefined) setMessagesTotal(data.total);
           setMessages(applyReadGuard(data.messages));
           setMessagesOffset((pageNum - 1) * pageSize + data.messages.length);
-          setHasMoreMessages(false);
+          // Keep the page-local hasMore: the retained total may be stale (new
+          // mail arrived), and it must not disable Next on the last known page.
+          setHasMoreMessages(pageHasMore(data, (pageNum - 1) * pageSize, pageSize));
           setExpandedThreadId(null);
           if (listRef.current) listRef.current.scrollTop = 0;
         },
@@ -4026,6 +4040,10 @@ export default function MessageList() {
         {/* Pagination footer */}
         {scrollMode === 'paginated' && !loadingMessages && messagesTotal > 0 && (() => {
           const totalPages = Math.ceil(messagesTotal / pageSize) || 1;
+          // `total` is exact only for the page that reported it; a later page can
+          // prove there is another one through hasMore even when the retained
+          // total still says this is the last page.
+          const canGoNext = currentPage < totalPages || hasMoreMessages;
           const btnStyle = (disabled: boolean) => ({
             padding: '5px 14px', fontSize: 12, borderRadius: 6, cursor: disabled ? 'default' : 'pointer',
             background: disabled ? 'transparent' : 'var(--bg-tertiary)',
@@ -4051,10 +4069,10 @@ export default function MessageList() {
               </span>
               <button
                 onClick={() => loadPage(currentPage + 1)}
-                disabled={currentPage >= totalPages}
-                style={btnStyle(currentPage >= totalPages)}
-                onMouseEnter={e => { if (currentPage < totalPages) { e.currentTarget.style.borderColor = 'var(--accent)'; e.currentTarget.style.color = 'var(--accent)'; }}}
-                onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.color = currentPage >= totalPages ? 'var(--text-tertiary)' : 'var(--text-secondary)'; }}
+                disabled={!canGoNext}
+                style={btnStyle(!canGoNext)}
+                onMouseEnter={e => { if (canGoNext) { e.currentTarget.style.borderColor = 'var(--accent)'; e.currentTarget.style.color = 'var(--accent)'; }}}
+                onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.color = !canGoNext ? 'var(--text-tertiary)' : 'var(--text-secondary)'; }}
               >{t('messageList.nextPage')} →</button>
             </div>
           );

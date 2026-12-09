@@ -1,4 +1,3 @@
-import type { CollectionDeletionCapability } from './collectionDeletionModel.ts';
 import BookSelectionPanel from './accountUi/BookSelectionPanel.tsx';
 import useBookPresentation from './accountUi/useBookPresentation.ts';
 import { openSettings } from './accountUi/navigation.ts';
@@ -6,7 +5,7 @@ import MobileFloatingAction from './MobileFloatingAction.tsx';
 import { contactDateLabel, formatContactDate } from '../utils/contactDateLabels.ts';
 import { useBackLayer } from '../hooks/useBackNavigation.ts';
 import { intlLocale } from '../utils/intlLocale.ts';
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { api } from '../utils/api.ts';
@@ -27,6 +26,8 @@ import { providerFailureKey } from '../utils/providerFailure.ts';
 import { providerConnectorSummary } from '../utils/providerSyncSummary.ts';
 import { accountContactsSyncMessage, initialContactTarget, providerSyncAccount, writableContactTarget, type AccountContactsSyncResponse } from './contactsManagementModel.ts';
 import ContactsBooksManager from './ContactsBooksManager.tsx';
+import { computeContactWindow, contactOffsets } from '../utils/contactListWindow.ts';
+import { useContactsBookSources, addressBookDavModeOf, type AddressBookDavMode, type ContactsProvider } from './useContactsBookSources.ts';
 
 // Deterministic avatar color from a string
 function avatarColor(str: string): string {
@@ -57,6 +58,78 @@ function Avatar({ name, email, size = 36, hasContactPhoto }: AvatarProps) {
     </div>
   );
 }
+
+/** One contact in the list. Memoized: a keystroke or an unrelated book refresh must
+ * not re-render every loaded row, so its props are all primitives or stable callbacks. */
+interface ContactListRowProps {
+  contact: ContactRow;
+  bookName: string | undefined;
+  selected: boolean;
+  autoLabel: string;
+  onSelect: (contact: ContactRow) => void;
+  registerRow: (id: string, element: HTMLElement | null) => void;
+}
+
+const ContactListRow = memo(function ContactListRow({
+  contact: c, bookName, selected, autoLabel, onSelect, registerRow,
+}: ContactListRowProps) {
+  const contactName = c.display_name || c.primary_email || '—';
+  return (
+    <div
+      ref={element => registerRow(c.id, element)}
+      data-contact-id={c.id}
+      aria-pressed={selected}
+      role="button"
+      tabIndex={0}
+      aria-label={contactName}
+      onClick={() => onSelect(c)}
+      onKeyDown={(e: React.KeyboardEvent<HTMLElement>) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        onSelect(c);
+      }}
+      style={{
+        display: 'flex', alignItems: 'center', gap: 10,
+        padding: 'var(--layout-row-py) var(--layout-row-px)', cursor: 'pointer',
+        borderBottom: '1px solid var(--border-subtle)',
+        background: selected ? 'var(--accent-dim)' : 'transparent',
+        transition: 'background 0.1s',
+      }}
+      onMouseEnter={(e: React.MouseEvent<HTMLElement>) => { if (!selected) e.currentTarget.style.background = 'color-mix(in srgb, var(--bg-hover) 42%, transparent)'; }}
+      onMouseLeave={(e: React.MouseEvent<HTMLElement>) => { if (!selected) e.currentTarget.style.background = 'transparent'; }}
+    >
+      <Avatar
+        name={c.display_name}
+        email={c.primary_email}
+        size={36}
+        hasContactPhoto={c.has_contact_photo}
+      />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{
+          fontSize: 13, fontWeight: 600, color: 'var(--text-primary)',
+          whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+        }}>
+          {contactName}
+        </div>
+        {c.display_name && c.primary_email && (
+          <div style={{
+            fontSize: 12, color: 'var(--text-secondary)',
+            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+          }}>
+            {c.primary_email}
+          </div>
+        )}
+        {Boolean(c.organization || c.is_auto || c.address_book_id) && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
+            {Boolean(c.address_book_id) && <span style={rowTypeChip}>{bookName}</span>}
+            {c.organization && <span style={rowTypeChip}>{c.organization}</span>}
+            {Boolean(c.is_auto) && <span style={rowTypeChip}>{autoLabel}</span>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
 
 /** One editable entry of the contact form's collections. */
 type FormEmail = { value: string; type: string; primary: boolean };
@@ -110,6 +183,8 @@ function emptyContact(): ContactFormState {
 }
 
 const PAGE_SIZE = 100;
+/** Viewport assumed until the scroll container has been measured (and in jsdom). */
+const CONTACT_VIEWPORT_FALLBACK = 600;
 
 /** A contact row as the contacts API returns it. */
 /** The avatar shown for a contact or an address-chip. */
@@ -155,62 +230,20 @@ interface ContactRow {
   [key: string]: unknown;
 }
 
-/** An address book as the contacts API returns it. */
-interface AddressBookRow {
-  deletion?: CollectionDeletionCapability | null;
-  id: string;
-  name?: string | null;
-  /**
-   * The pulled collection this book belongs to, when it has one, and the server's verdict on whether the
-   * book currently accepts a write. Both come from the same capability model the calendars use, so the
-   * write-back switch is addressed and labelled the same way in both places.
-   */
-  collection_id?: string | null;
-  connection_id?: string | null;
-  provider?: 'google' | 'microsoft' | null;
-  account_id?: string | null;
-  account_email?: string | null;
-  account_name?: string | null;
-  dav_source_id?: string | null;
-  source_label?: string | null;
-  source_url?: string | null;
-  source_username?: string | null;
-  source_connection_id?: string | null;
-  contact_count?: number | null;
-  read_only?: boolean;
-  source?: string | null;
-  visible?: boolean;
-  [key: string]: unknown;
-}
+/** An address book as the contacts API returns it. Moved to the book-sources hook. */
 
 /** The address-book name dialog: null when closed, otherwise the mode and the value
  * being edited. A real dialog rather than window.prompt, so naming a book looks like
  * the rest of the app and can show the server's validation error in place. */
-/** The per-address-book DAV sharing mode. */
-type AddressBookDavMode = 'off' | 'read_only' | 'read_write';
 
 type BookDialogState =
   | { mode: 'create'; id: null; name: string }
   | { mode: 'rename'; id: string; name: string; davMode: AddressBookDavMode; davEditable: boolean };
 
-function addressBookDavModeOf(value: unknown): AddressBookDavMode {
-  return value === 'off' || value === 'read_only' || value === 'read_write' ? value : 'read_write';
-}
-
-/** The provider contact status the sync controls read (no credential is exposed). */
-interface ProviderContactsStatus {
-  configured?: boolean;
-  connected?: boolean;
-  connections?: number;
-  books?: Array<{ addressBookId: string; contactCount?: number; lastSyncedAt?: string | null; lastErrorCode?: string | null; lastErrorAt?: string | null }>;
-}
-
 
 export default function ContactsPage({ isActive = true, settingsOnly = false, settingsSection = 'accounts' }: { isActive?: boolean; settingsOnly?: boolean; settingsSection?: 'accounts' | 'resources' | 'import' }) {
   const { t } = useTranslation();
   const { showContacts, authEpoch } = useStore();
-  const bookLoadGeneration = useRef(0);
-  useEffect(() => () => { bookLoadGeneration.current++; }, [authEpoch]);
   const openBookSettings = () => { setBooksOpen(false); openSettings({ module: 'contacts', section: 'accounts' }); };
   const phone = useMobile();
   const [booksOpen, setBooksOpen] = useState(false);
@@ -228,22 +261,32 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   const [bookError, setBookError] = useState<string | null>(null);
   // The provider contact pulls: `connected` decides whether a sync action is offered,
   // and the notice reports what the last run of either provider changed.
-  const [googleContacts, setGoogleContacts] = useState<ProviderContactsStatus | null>(null);
-  const [microsoftContacts, setMicrosoftContacts] = useState<ProviderContactsStatus | null>(null);
-  const [providerSyncing, setProviderSyncing] = useState<'google' | 'microsoft' | 'dav' | null>(null);
-  const [providerNotice, setProviderNotice] = useState<{ provider: 'google' | 'microsoft' | 'dav'; message: string } | null>(null);
-  /** The CardDAV source's own state, so a DAV book shows its real last sync and offers its own action (DAV-05). */
-  const [davStatus, setDavStatus] = useState<{ connected?: boolean; lastSyncAt?: string | null; errorCode?: string | null } | null>(null);
+  const [providerSyncing, setProviderSyncing] = useState<ContactsProvider | null>(null);
+  const [providerNotice, setProviderNotice] = useState<{ provider: ContactsProvider; message: string } | null>(null);
   // What the last file import added, so the user gets a confirmation instead of a
   // silent list refresh.
   const [importNotice, setImportNotice] = useState('');
   const isMobile = useCompactLayout();
 
   const [contacts, setContacts]     = useState<ContactRow[]>([]);
-  const [addressBooks, setAddressBooks] = useState<AddressBookRow[]>([]);
+  const announceBooksChanged = useCallback(() => {
+    // The settings route broadcasts its book changes so the contacts reader refreshes.
+    if (settingsOnly) window.dispatchEvent(new Event('inboxora:contact-books-changed'));
+  }, [settingsOnly]);
+  // The address-book list and provider status live in one scoped source: a book
+  // mutation refreshes the list, a provider sync refreshes that provider's status.
+  const {
+    addressBooks, setAddressBooks, booksLoaded,
+    googleContacts, microsoftContacts, davStatus,
+    refreshBooks, refreshProviderStatus, refreshAll,
+    createBook, renameBook, setBookVisibility, setBookWriteBack, setBookDavMode, removeBook,
+  } = useContactsBookSources({
+    authEpoch,
+    includeDeletionCapabilities: settingsOnly || booksManagerOpen,
+    onBooksChanged: announceBooksChanged,
+  });
   // Display selection is intentionally independent from the write target. An empty array is
   // an explicit empty selection (zero results), never an alias for "all visible".
-  const [booksLoaded, setBooksLoaded] = useState(false);
   const bookPresentation = useBookPresentation(addressBooks, booksLoaded, !settingsOnly);
   const selectedAddressBookIds = bookPresentation.selectedIds;
   const [selectedAddressBookId, setSelectedAddressBookId] = useState('');
@@ -254,6 +297,9 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   const [loading, setLoading]       = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [search, setSearch]         = useState('');
+  // What the user typed; committed to `search` only after the debounce, so a
+  // keystroke re-renders the page but not the memoized rows.
+  const [searchInput, setSearchInput] = useState('');
   const [selected, setSelected]     = useState<ContactRow | null>(null); // full contact object
   const [editing, setEditing]       = useState(false);
   const [form, setForm]             = useState(emptyContact());
@@ -265,6 +311,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   // Mobile: 'list' shows the contact list, 'detail' shows contact/form panel
   const [mobilePanel, setMobilePanel] = useState('list');
   const searchTimer                 = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const bookRefreshTimer            = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const rowRefs                     = useRef(new Map<string, HTMLElement>());
   const selectedRowIdRef            = useRef<string | null>(null);
   const mobileBackButtonRef         = useRef<HTMLButtonElement | null>(null);
@@ -272,6 +319,13 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   const importVCardRef              = useRef<HTMLInputElement | null>(null);
   const contactSelectionRequestRef  = useRef(0);
   const listResizeRef               = useRef<(() => void) | null>(null);
+  // Windowing: only rows that can intersect the viewport are mounted. Measured
+  // heights of rows that were on screen refine the estimate for the rest.
+  const listResizeObserverRef       = useRef<ResizeObserver | null>(null);
+  const rowHeightsObserverRef       = useRef<ResizeObserver | null>(null);
+  const [rowHeights, setRowHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [listViewport, setListViewport] = useState(0);
+  const [listScrollTop, setListScrollTop] = useState(0);
 
   // The contact list resizes with the same shared width the mail list uses, so
   // widening it in Contacts also widens the mail list (and the calendar panels).
@@ -334,7 +388,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       setSelected(null); if (isMobile) setMobilePanel('list');
     }
   }, [selectedBookKey, editing, showNew, selected, isMobile]);
-  useEffect(() => { setBooksLoaded(false); setBooksOpen(false); setSelected(null); }, [authEpoch]);
+  useEffect(() => { setBooksOpen(false); setSelected(null); }, [authEpoch]);
 
   useEffect(() => { contactsRef.current = contacts; }, [contacts]);
   // A previous book's import confirmation must not follow the user to the next one:
@@ -342,28 +396,66 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   useEffect(() => { setImportNotice(''); }, [selectedAddressBookId]);
   useEffect(() => { totalRef.current = total; }, [total]);
 
-  const loadAddressBooks = useCallback(async () => {
-    if (useStore.getState().authEpoch !== authEpoch) return;
-    const generation = ++bookLoadGeneration.current;
-    const [books, google, microsoft, dav] = await Promise.all([
-      api.addressBooks.list({ includeDeletionCapabilities: settingsOnly || booksManagerOpen }),
-      // A server without a provider adapter must not break the address books.
-      api.googleContacts.status().catch(() => null),
-      api.microsoftContacts.status().catch(() => null),
-      // DAV-05: a CardDAV book needs its own state and action too, not only the provider ones.
-      api.carddav.status().catch(() => null),
-    ]);
-    if (generation !== bookLoadGeneration.current || useStore.getState().authEpoch !== authEpoch) return;
-    // Older servers and test fixtures may not expose address books yet. Contacts
-    // must remain usable while the client and API roll out independently.
-    const nextBooks: AddressBookRow[] = Array.isArray(books.addressBooks) ? books.addressBooks as AddressBookRow[] : [];
-    setAddressBooks(nextBooks);
-    setBooksLoaded(true);
-    setGoogleContacts(google ?? null);
-    setMicrosoftContacts(microsoft ?? null);
-    setDavStatus(dav ?? null);
-    if (settingsOnly) window.dispatchEvent(new Event('inboxora:contact-books-changed'));
-  }, [settingsOnly, booksManagerOpen, authEpoch]);
+  // The scroll container is kept in state through a stable callback ref so the
+  // viewport is measured when it mounts (and again when the layout switches).
+  const setListScrollElement = useCallback((element: HTMLDivElement | null) => {
+    listResizeObserverRef.current?.disconnect();
+    listResizeObserverRef.current = null;
+    if (!element) return;
+    const measure = () => setListViewport(element.clientHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    listResizeObserverRef.current = observer;
+  }, []);
+
+  const listOffsets = useMemo(
+    () => contactOffsets(contacts, rowHeights),
+    [contacts, rowHeights],
+  );
+  const contactWindow = useMemo(
+    () => computeContactWindow({
+      offsets: listOffsets,
+      scrollTop: listScrollTop,
+      viewportHeight: listViewport || CONTACT_VIEWPORT_FALLBACK,
+    }),
+    [listOffsets, listScrollTop, listViewport],
+  );
+  // Rows are variable height, so measured heights refine the estimate. Only the
+  // mounted rows are observed, and a measurement only re-renders when it differs.
+  const { start: windowStart, end: windowEnd } = contactWindow;
+  useLayoutEffect(() => {
+    rowHeightsObserverRef.current?.disconnect();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(entries => {
+      setRowHeights(previous => {
+        let next: Map<string, number> | null = null;
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.contactId;
+          const height = Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+          if (!id || height <= 0 || previous.get(id) === height) continue;
+          next ??= new Map(previous);
+          next.set(id, height);
+        }
+        return next ?? previous;
+      });
+    });
+    rowHeightsObserverRef.current = observer;
+    for (const element of rowRefs.current.values()) observer.observe(element);
+    return () => observer.disconnect();
+  }, [windowStart, windowEnd, contacts]);
+
+  const bookNameById = useMemo(() => {
+    const names = new Map<string, string | undefined>();
+    for (const book of addressBooks) names.set(book.id, book.name ?? undefined);
+    return names;
+  }, [addressBooks]);
+
+  const registerRow = useCallback((id: string, element: HTMLElement | null) => {
+    if (element) rowRefs.current.set(id, element);
+    else rowRefs.current.delete(id);
+  }, []);
 
   const load = useCallback(async (q = '') => {
     if (settingsOnly || !bookPresentation.ready || useStore.getState().authEpoch !== authEpoch) return;
@@ -387,29 +479,34 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
 
   useEffect(() => {
     if (settingsOnly) return;
-    const refreshBooks = () => {
-      void loadAddressBooks().catch(err => setListError(toAppError(err).message));
-      void load(searchRef.current);
+    const onBooksChanged = () => {
+      clearTimeout(bookRefreshTimer.current);
+      bookRefreshTimer.current = setTimeout(() => {
+        void refreshBooks().catch(err => setListError(toAppError(err).message));
+        void load(searchRef.current);
+      }, 150);
     };
-    window.addEventListener('inboxora:contact-books-changed', refreshBooks);
-    return () => window.removeEventListener('inboxora:contact-books-changed', refreshBooks);
-  }, [settingsOnly, loadAddressBooks, load]);
+    window.addEventListener('inboxora:contact-books-changed', onBooksChanged);
+    return () => { window.removeEventListener('inboxora:contact-books-changed', onBooksChanged); clearTimeout(bookRefreshTimer.current); };
+  }, [settingsOnly, refreshBooks, load]);
 
   useEffect(() => {
     clearTimeout(searchTimer.current);
     load(searchRef.current);
     return () => { listRequestRef.current += 1; clearTimeout(searchTimer.current); };
   }, [load]);
-  useEffect(() => { loadAddressBooks().catch(err => setListError(toAppError(err).message)); }, [loadAddressBooks]);
+  useEffect(() => { refreshAll().catch(err => setListError(toAppError(err).message)); }, [refreshAll]);
 
   const onSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
-    setSearch(val);
+    // The input is local: a keystroke must not re-render every loaded row.
+    // Only the debounced query is committed to the list.
+    setSearchInput(val);
     searchRef.current = val;
     listRequestRef.current += 1;
     loadingMoreRef.current = true;
     clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => load(val), 300);
+    searchTimer.current = setTimeout(() => { setSearch(val); void load(val); }, 300);
   };
 
   // Both naming flows go through one dialog. Creating and renaming differ only in which
@@ -423,14 +520,12 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     setBookSaving(true); setBookError(null);
     try {
       if (bookDialog.mode === 'create') {
-        const book = await api.addressBooks.create(name);
-        await loadAddressBooks();
+        const book = await createBook(name);
         setSelectedAddressBookId(book.id);
       } else {
         // The renamed book stays selected, so the list does not jump to another book.
         // The DAV mode only accompanies a local book; an imported one keeps its policy.
-        await api.addressBooks.update(bookDialog.id, bookDialog.davEditable ? { name, davMode: bookDialog.davMode } : { name });
-        await loadAddressBooks();
+        await renameBook(bookDialog.id, bookDialog.davEditable ? { name, davMode: bookDialog.davMode } : { name });
       }
       setBookDialog(null);
     } catch (err) { setBookError(toAppError(err).message); }
@@ -441,8 +536,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     const book = addressBooks.find(item => item.id === selectedAddressBookId);
     if (!book) return;
     try {
-      await api.addressBooks.update(book.id, { visible: !book.visible });
-      await loadAddressBooks();
+      await setBookVisibility(book.id, !book.visible);
     } catch (err) { setListError(toAppError(err).message); }
   };
 
@@ -458,8 +552,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     if (!book?.collection_id) return;
     setWritingBack(true);
     try {
-      await api.setCollectionWriteBack(String(book.collection_id), book.read_only !== false);
-      await loadAddressBooks();
+      await setBookWriteBack(String(book.collection_id), book.read_only !== false);
     } catch (err) { setListError(toAppError(err).message); }
     finally { setWritingBack(false); }
   };
@@ -478,10 +571,9 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     setDeletingBook(true);
     setBookDeleteError(null);
     try {
-      await api.addressBooks.remove(book.id);
+      await removeBook(book.id);
       setSelectedAddressBookId('');
       setBooksManagerOpen(false);
-      await loadAddressBooks();
       await load(searchRef.current);
     } catch (err) { setBookDeleteError(toAppError(err).message); }
     finally { setDeletingBook(false); }
@@ -493,8 +585,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     if (!book) return;
     setDavBusy(true);
     try {
-      await api.addressBooks.update(book.id, { davMode: mode });
-      await loadAddressBooks();
+      await setBookDavMode(book.id, mode);
     } catch (err) { setListError(toAppError(err).message); }
     finally { setDavBusy(false); }
   };
@@ -533,7 +624,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
             ? result.error
             : t('admin.integrations.carddav.lastSync', { when: new Date().toLocaleString() }),
         });
-        await loadAddressBooks();
+        await Promise.all([refreshBooks(), refreshProviderStatus(['dav'])]);
         if (!current()) return;
         await load(searchRef.current);
         return;
@@ -546,7 +637,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       if (result.state === 'success') {
         window.dispatchEvent(new CustomEvent('inboxora:provider-sync-completed', { detail: { accountId } }));
       }
-      await loadAddressBooks();
+      await Promise.all([refreshBooks(), refreshProviderStatus([provider])]);
       if (!current()) return;
       await load(searchRef.current);
     } catch (err) {
@@ -562,8 +653,8 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     try {
       const result = await api.addressBooks.importVCard(selectedAddressBookId, await file.text()) as { imported?: number };
       setImportNotice(t('contacts.addressBooks.importDone', { count: result?.imported ?? 0 }));
-      await load(search);
-      await loadAddressBooks();
+      await load(searchRef.current);
+      await refreshBooks();
     } catch (err) { setListError(toAppError(err).message); }
     finally { event.target.value = ''; }
   };
@@ -574,14 +665,17 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     try {
       const result = await api.addressBooks.importGoogleCsv(selectedAddressBookId, await file.text()) as { imported?: number };
       setImportNotice(t('contacts.addressBooks.importDone', { count: result?.imported ?? 0 }));
-      await load(search);
-      await loadAddressBooks();
+      await load(searchRef.current);
+      await refreshBooks();
     } catch (err) { setListError(toAppError(err).message); }
     finally { event.target.value = ''; }
   };
 
   const handleListScroll = useCallback((e: React.UIEvent<HTMLElement>) => {
     const el = e.currentTarget;
+    // The window follows the scroll position; setting the same value is a no-op.
+    setListScrollTop(el.scrollTop);
+    setListViewport(el.clientHeight);
     if (el.scrollHeight - el.scrollTop - el.clientHeight > 200) return;
     if (loadingMoreRef.current || contactsRef.current.length >= totalRef.current) return;
     loadingMoreRef.current = true;
@@ -603,7 +697,8 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       });
   }, [contactBookFilter]);
 
-  const selectContact = async (c: { id: string }) => {
+  // Stable identity keeps the memoized rows from re-rendering when the page does.
+  const selectContact = useCallback(async (c: { id: string }) => {
     setError(null);
     if (isMobile) selectedRowIdRef.current = c.id;
     const requestId = ++contactSelectionRequestRef.current;
@@ -620,7 +715,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       if (requestId !== contactSelectionRequestRef.current) return;
       setError(toAppError(err).message);
     }
-  };
+  }, [isMobile]);
 
   const startNew = () => {
     const target = initialContactTarget(addressBooks, selectedAddressBookId);
@@ -740,7 +835,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       // Reload list and re-fetch the saved contact before touching UI state,
       // so that any error here is still shown inside the open form.
       if (!current()) return;
-      await load(search);
+      await load(searchRef.current);
       if (!current()) return;
       const updated = await api.getContact(saved.id);
       if (!current()) return;
@@ -762,7 +857,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       setSelected(null);
       setConfirmDelete(false);
       if (isMobile) setMobilePanel('list');
-      await load(search);
+      await load(searchRef.current);
     } catch (err) {
       setError(toAppError(err).message);
     } finally {
@@ -932,9 +1027,9 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     microsoftSummary={microsoftSummary}
     dav={{ configured: true, connected: davStatus?.connected === true }}
     onDavChanged={async () => {
-      // DAV-01: connecting or synchronising a DAV source changes the books, so the list on screen is reloaded
-      // rather than left showing the state from before the action.
-      await loadAddressBooks();
+      // A DAV change updates the books; the manager refreshes the provider and DAV
+      // sources itself, so this page only reloads what it owns.
+      await refreshBooks();
       await load(searchRef.current);
     }}
     onImportGoogleCsv={() => importInputRef.current?.click()}
@@ -994,7 +1089,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   </BookEditorSurface>;
   const searchControl = <div className="contacts-search">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.4-4.4" /></svg>
-    <input type="search" value={search} onChange={onSearchChange} aria-label={t('contacts.search')} placeholder={t('contacts.search')} style={{ ...sharedInputStyle, paddingLeft: 30 }} />
+    <input type="search" value={searchInput} onChange={onSearchChange} aria-label={t('contacts.search')} placeholder={t('contacts.search')} style={{ ...sharedInputStyle, paddingLeft: 30 }} />
   </div>;
 
   // Shared list panel content (used by both mobile and desktop)
@@ -1003,6 +1098,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       {listError && contacts.length > 0 && <ErrorBanner msg={listError} />}
       {/* List */}
       <div
+        ref={setListScrollElement}
         data-testid="contacts-list-scroll"
         style={{
           flex: 1, overflowY: 'auto', boxSizing: 'border-box',
@@ -1020,68 +1116,20 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
             {listError || (search ? t('contacts.noResults') : t('contacts.empty'))}
           </div>
         )}
-        {contacts.map(c => {
-          const contactName = c.display_name || c.primary_email || '—';
-          return (
-          <div
-            key={c.id}
-            ref={element => {
-              if (element) rowRefs.current.set(c.id, element);
-              else rowRefs.current.delete(c.id);
-            }}
-            data-contact-id={c.id}
-            aria-pressed={selected?.id === c.id}
-            role="button"
-            tabIndex={0}
-            aria-label={contactName}
-            onClick={() => selectContact(c)}
-            onKeyDown={ (e: React.KeyboardEvent<HTMLElement>) => {
-              if (e.key !== 'Enter' && e.key !== ' ') return;
-              e.preventDefault();
-              selectContact(c);
-            }}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 10,
-              padding: 'var(--layout-row-py) var(--layout-row-px)', cursor: 'pointer',
-              borderBottom: '1px solid var(--border-subtle)',
-              background: selected?.id === c.id ? 'var(--accent-dim)' : 'transparent',
-              transition: 'background 0.1s',
-            }}
-            onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => { if (selected?.id !== c.id) e.currentTarget.style.background = 'color-mix(in srgb, var(--bg-hover) 42%, transparent)'; }}
-            onMouseLeave={ (e: React.MouseEvent<HTMLElement>) => { if (selected?.id !== c.id) e.currentTarget.style.background = 'transparent'; }}
-          >
-            <Avatar
-              name={c.display_name}
-              email={c.primary_email}
-              size={36}
-              hasContactPhoto={c.has_contact_photo}
-            />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{
-                fontSize: 13, fontWeight: 600, color: 'var(--text-primary)',
-                whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-              }}>
-                {contactName}
-              </div>
-              {c.display_name && c.primary_email && (
-                <div style={{
-                  fontSize: 12, color: 'var(--text-secondary)',
-                  whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                }}>
-                  {c.primary_email}
-                </div>
-              )}
-            {Boolean(c.organization || c.is_auto || c.address_book_id) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 5, flexWrap: 'wrap' }}>
-                {Boolean(c.address_book_id) && <span style={rowTypeChip}>{addressBooks.find(book => book.id === c.address_book_id)?.name}</span>}
-                {c.organization && <span style={rowTypeChip}>{c.organization}</span>}
-                {Boolean(c.is_auto) && <span style={rowTypeChip}>{t('contacts.auto')}</span>}
-              </div>
-            )}
-            </div>
-          </div>
-          );
-        })}
+        {/* Spacers keep the scrollbar length while only the visible rows are mounted. */}
+        {contactWindow.paddingTop > 0 && <div aria-hidden="true" style={{ height: contactWindow.paddingTop }} />}
+        {contacts.slice(contactWindow.start, contactWindow.end).map(contact => (
+          <ContactListRow
+            key={contact.id}
+            contact={contact}
+            bookName={typeof contact.address_book_id === 'string' ? bookNameById.get(contact.address_book_id) : undefined}
+            selected={selected?.id === contact.id}
+            autoLabel={t('contacts.auto')}
+            onSelect={selectContact}
+            registerRow={registerRow}
+          />
+        ))}
+        {contactWindow.paddingBottom > 0 && <div aria-hidden="true" style={{ height: contactWindow.paddingBottom }} />}
         {loadingMore && (
           <div style={{ padding: '10px 14px', textAlign: 'center', fontSize: 12, color: 'var(--text-tertiary)' }}>
             {t('common.loading')}

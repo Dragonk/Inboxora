@@ -7,6 +7,35 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Mail list paging without a per-page count
+
+The message list no longer runs an exact `COUNT(*)` over the mailbox on every
+request. The list query fetches one row beyond the page (`LIMIT n+1`) and
+returns `hasMore`; the exact `total` is computed only for the first page. In
+the threaded view the page query fetches one extra thread and the thread count
+runs only for the first page. Later pages omit `total` from
+`GET /api/mail/messages`, and the web client keeps the last known value, so the
+message/thread header and the paginated footer do not reset. Infinite scroll
+and background window refreshes follow `hasMore` instead of a possibly stale
+total. No migration or configuration change is involved.
+
+### Known safe limitations
+
+- `total` is absent on pages after the first; a consumer must keep the previous
+  value rather than treating the absence as zero.
+- Threaded `hasMore` comes from the extra paged thread and trimming uses that
+  thread's paged rank, so a page stays exact when several threads share the same
+  newest date; the representative rows keep their existing `(date, id)` order.
+
+### Validation
+
+- Backend: `messageService.test.ts` covers first-page totals, later pages
+  without the COUNT and the fewer / exactly-limit / limit+1 boundaries in flat
+  and threaded modes; `mail.messages.test.ts` covers the route JSON. Focused
+  Vitest files, `tsc --noEmit` and ESLint pass.
+- Frontend: `mailWindow.test.ts`, `mailListCache.test.ts`,
+  `mailListCacheApi.test.ts` and `MessageList.loadMore.test.ts` pass;
+  `tsc --noEmit` and ESLint pass.
 ## Worker backlog indexes and deferred-rule retention
 
 Five background workers had queries that no index matched, so each tick could
@@ -648,6 +677,54 @@ migration or version change is part of this.
   reverse walk (including a later growth pass).
 - Frontend typecheck, ESLint on the touched files, the full unit suite (4061 tests) and the
   production build pass.
+## Batched IMAP ingest and bounded new-mail fetch
+
+IMAP sync and backfill now write each FETCH page in **one database transaction**
+instead of one transaction per message. Every message still runs under its own
+`SAVEPOINT`, so a malformed row is rolled back alone and the rest of the page is
+kept. Within the page, thread-id resolution and categorization are computed once
+(the same lookups were previously repeated per message, and the thread id twice),
+the upsert returns its row id through `RETURNING` instead of a follow-up `SELECT`,
+and the conversation projection still runs in its own transaction after the page
+commits.
+
+The new-mail phase also fetches a **bounded UID page** (100 UIDs) per tick
+instead of `maxKnownUid+1:*`; if the page falls entirely inside a UID hole, the
+newest page is fetched instead so a hole cannot stall the sync. Remaining mail is
+caught up on later ticks or by backfill. The 55-second sync deadline now closes
+the connection and waits for the abandoned sync to unwind before the mailbox lock
+is released, so a half-open connection's late FETCH responses can no longer be
+attributed to a later command.
+
+### Operator impact
+
+- No configuration change and no migration.
+- On a measured 20-message page the ingest path issued 148 statements in 40
+  transactions before and 93 statements in 21 transactions after. The remaining
+  per-message transactions are the conversation projections, which stay
+  independent by design.
+
+### Known safe limitations
+
+- If more than one page of new UIDs arrives between ticks, UIDs older than the
+  page are left to backfill / the bounded full scan, exactly like the existing
+  bounded full scan. UID holes are normal IMAP and are not treated as mail.
+- A message whose ingest fails is not persisted (its UID stays a hole, as
+  before) and is recovered by a later backfill or reindex.
+- After a deadline hit the IMAP connection is closed and re-established on the
+  next tick.
+
+### Validation
+
+- Unit tests with a fake IMAP client prove one transaction per FETCH page,
+  SAVEPOINT isolation of a failing row, conversation projection after the page
+  transaction, the bounded UID range with the hole jump, and that a failed
+  message never raises the UID watermark.
+- `imapManager.flags.integration.test.ts` (real PostgreSQL) proves a multi-row
+  upsert applies each row's own flags and that a row-level failure rolls back
+  only that row.
+- Backend `tsc --noEmit`, ESLint, the full backend suite, and the IMAP
+  integration suites against a throwaway PostgreSQL 16 pass.
 ## Mail search predicate indexes (migration 0180)
 
 `0180_mail_search_predicate_indexes.sql` runs after `0179` and adds six GIN

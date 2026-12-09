@@ -846,7 +846,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
       VALUES($1,$2,'Other mailbox','other@example.test','imap.example.test')`, [other,USER_ID]);
     await pool.query("INSERT INTO messages(account_id,uid,folder,subject,message_id,is_read) VALUES($1,1,'INBOX','Other account reply','<other@example.test>',false)", [other]);
     await pool.query('UPDATE email_accounts SET enabled=false WHERE id=$1', [ACCOUNT_ID]);
-    expect(await listMessages({ userId: USER_ID, accountId: ACCOUNT_ID })).toEqual({ messages: [], total: 0 });
+    expect(await listMessages({ userId: USER_ID, accountId: ACCOUNT_ID })).toEqual({ messages: [], total: 0, hasMore: false });
     expect((await listMessages({ userId: USER_ID })).total).toBe(1);
   });
 

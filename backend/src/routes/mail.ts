@@ -216,7 +216,7 @@ router.get('/messages', async (req, res) => {
   const VALID_CATEGORIES = new Set(['primary', 'newsletter', 'promotion', 'automated', 'social']);
   const safeCategory = category !== undefined && VALID_CATEGORIES.has(category) ? category : undefined;
 
-  const { messages, total, threaded: isThreaded, resolvedAccountId } = await listMessages({
+  const { messages, total, hasMore, threaded: isThreaded, resolvedAccountId } = await listMessages({
     userId: sessionUserId(req),
     accountId,
     folder,
@@ -230,7 +230,7 @@ router.get('/messages', async (req, res) => {
   // resolveAccountScope's inferred return narrows resolvedAccountId to `null`, which makes
   // the correlated destructured bindings look unreachable; carry the real runtime type forward.
   const activeAccountId: string | null | undefined = resolvedAccountId;
-  console.info(`[perf] GET /api/mail/messages scope=${accountId || 'unified'} folder=${folder} ${Date.now() - __t0}ms total=${total}`);
+  console.info(`[perf] GET /api/mail/messages scope=${accountId || 'unified'} folder=${folder} ${Date.now() - __t0}ms total=${total ?? '-'} hasMore=${hasMore}`);
   if (activeAccountId && messages.length) {
     imapManager.prefetchFolderBodies(activeAccountId, messages.map(r => String(r.id)))
       .catch(err => console.warn('Folder body prefetch error:', err.message));
@@ -245,7 +245,7 @@ router.get('/messages', async (req, res) => {
     if (ghosts > 0) recordSyncSignal('ghost_rows_served', { accountId: activeAccountId, magnitude: ghosts });
   }
 
-  res.json({ messages, total, ...(isThreaded ? { threaded: true } : {}) });
+  res.json({ messages, total, hasMore, ...(isThreaded ? { threaded: true } : {}) });
 });
 
 router.get('/messages/:id', async (req, res) => {
