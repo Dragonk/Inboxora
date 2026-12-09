@@ -6,7 +6,7 @@ import { prefetchVisibleBodies, readNativePrefetchBody } from './mailBodyPrefetc
 import { ImapFlow } from 'imapflow';
 import type { FolderMappings } from '../utils/mailUtils.js';
 import type { MailboxObject } from 'imapflow';
-import { query, withTransaction } from './db.js';
+import { query, withTransaction, type DbClient } from './db.js';
 import type { PoolClient } from 'pg';
 import { deferMailFlagReadback, enqueueMailFlagIntent } from './mailFlagState.js';
 import { classifyImapFlagFailure } from './providers/imapFlagMutation.js';
@@ -118,6 +118,49 @@ function raceTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
     promise,
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms)),
   ]);
+}
+
+/**
+ * Bound one sync tick against a half-open connection. A plain Promise.race would
+ * return control while the abandoned FETCH iterator is still consuming responses:
+ * the mailbox lock is released under it, and a later command on the same
+ * connection can be answered with the abandoned FETCH's data. On timeout this
+ * destroys the connection (imapflow aborts in-flight commands on close) and waits
+ * for the abandoned work to unwind before the caller continues. The drain is
+ * itself bounded so a stuck promise cannot hold the tick forever; the closed
+ * connection already makes response misattribution impossible.
+ */
+export async function runWithSyncDeadline<T>(
+  work: Promise<T>,
+  client: { close(): unknown },
+  ms: number,
+  drainMs = 5000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Sync wall-clock timeout (${Math.round(ms / 1000)}s)`));
+        }, ms);
+      }),
+    ]);
+  } catch (error) {
+    if (!timedOut) throw error;
+    try { client.close(); } catch { /* already closed */ }
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      work.catch(() => {}),
+      new Promise<void>(resolve => { drainTimer = setTimeout(resolve, drainMs); }),
+    ]);
+    if (drainTimer) clearTimeout(drainTimer);
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // Max concurrent connection ESTABLISHMENTS per provider host (#384). Every IMAP connect (persistent,
@@ -393,6 +436,12 @@ const FLAG_SCAN_TIMED_OUT = Symbol('flagScanTimedOut');
 // very old mail. Servers that honor changedSince (PurelyMail, Gmail) return only what changed
 // regardless of the window.
 const DELTA_SCAN_UID_WINDOW = 5000;
+
+// How many UIDs the new-mail (UID-watermark) phase may fetch in one tick. The phase
+// used to fetch `${maxKnownUid + 1}:*` unbounded, so a long absence or a huge UID gap
+// turned one tick into an arbitrarily large FETCH. The rest is caught up on later
+// ticks (the watermark advances with every persisted row) or by backfill.
+const NEW_MAIL_FETCH_LIMIT = 100;
 
 // How long (ms) user must be idle before background IMAP jobs (snippet indexer, folder
 // body prefetch) resume after a live body fetch. Keeps click-time fetches snappy by
@@ -1042,36 +1091,52 @@ function parseReferences(refHeader: unknown): string[] {
 
 // Compute the legacy thread_id for IMAP list compatibility. Conversation v2 owns
 // semantic grouping; never merge independent messages by normalized subject alone.
+// Resolved for a whole FETCH page at once: one query for every message's candidate
+// Message-IDs instead of one query per message.
+export async function computeThreadIds(
+  accountId: string,
+  messages: Array<{ messageId: unknown; inReplyTo: unknown; references: unknown }>,
+): Promise<Array<string | null>> {
+  const normalized = messages.map(({ messageId, inReplyTo, references }) => {
+    const normalizedMessageId = sanitizeStr(messageId).trim();
+    if (!normalizedMessageId) return null;
+    const refIds = parseReferences(references)
+      .map(value => value.trim())
+      .filter(Boolean);
+    const normalizedReply =
+      typeof inReplyTo === 'string'
+        ? inReplyTo.trim()
+        : String(inReplyTo ?? '').trim();
+    const reply =
+      normalizedReply && !refIds.includes(normalizedReply)
+        ? [normalizedReply]
+        : [];
+    return { messageId: normalizedMessageId, candidates: [...refIds, ...reply] };
+  });
+  const wanted = new Set<string>();
+  for (const entry of normalized) for (const candidate of entry?.candidates ?? []) wanted.add(candidate);
+  const found = new Map<string, string>();
+  if (wanted.size) {
+    const rows = await query<{ message_id: string; thread_id: string }>(
+      `SELECT message_id, thread_id FROM messages
+         WHERE account_id = $1 AND message_id = ANY($2::text[]) AND thread_id IS NOT NULL`,
+      [accountId, [...wanted]]
+    );
+    for (const row of rows.rows) found.set(row.message_id, row.thread_id);
+  }
+  return normalized.map(entry => {
+    if (!entry) return null;
+    if (!entry.candidates.length) return entry.messageId;
+    for (const candidate of entry.candidates) {
+      const threadId = found.get(candidate);
+      if (threadId !== undefined) return threadId;
+    }
+    return entry.candidates[0];
+  });
+}
+
 async function computeThreadId(accountId: string, messageId: string, inReplyTo: unknown, references: unknown) {
-  const normalizedMessageId = messageId.trim();
-  if (!normalizedMessageId) return null;
-  const refIds = parseReferences(references)
-    .map(value => value.trim())
-    .filter(Boolean);
-  const normalizedReply =
-    typeof inReplyTo === 'string'
-      ? inReplyTo.trim()
-      : String(inReplyTo ?? '').trim();
-  const reply =
-    normalizedReply && !refIds.includes(normalizedReply)
-      ? [normalizedReply]
-      : [];
-  const candidates = [...refIds, ...reply];
-  if (!candidates.length) return normalizedMessageId;
-  const rows = await query(
-    `SELECT message_id, thread_id FROM messages
-       WHERE account_id = $1 AND message_id = ANY($2::text[]) AND thread_id IS NOT NULL`,
-    [accountId, candidates]
-  );
-  const found = new Map();
-  for (const row of rows.rows) {
-    found.set(row.message_id, row.thread_id);
-  }
-  for (const candidate of candidates) {
-    const threadId = found.get(candidate);
-    if (threadId !== undefined) return threadId;
-  }
-  return candidates[0];
+  return (await computeThreadIds(accountId, [{ messageId, inReplyTo, references }]))[0];
 }
 
 // Ensure OAuth token is fresh before connecting
@@ -1588,28 +1653,38 @@ function imapFlagProtectedSql(flag: 'Seen' | 'Flagged'): string {
 
 class MailFlagObservationError extends Error {}
 
+function isRowDataError(error: unknown): boolean {
+  return /^(22|23)/.test(toAppError(error).code ?? '');
+}
+
 // Lock before inspecting guards, so a concurrent user intent cannot create a
 // protected observation after we decided no readback was needed. Persist the
 // obligation in the same transaction as ingest, before its cursor can advance.
+// One statement for every UID of the batch, ordered by row id so concurrent
+// batches take the same locks in the same order.
+async function observeImapFlags(client: PoolClient, accountId: string, folder: string, uids: unknown[]): Promise<void> {
+  const observed = await client.query<{ id: string; protected: boolean }>(`
+    SELECT id, (${imapFlagProtectedSql('Seen')} OR ${imapFlagProtectedSql('Flagged')}) AS protected
+    FROM messages WHERE account_id = $1 AND folder = $2 AND uid = ANY($3::bigint[])
+    ORDER BY id FOR UPDATE`, [accountId, folder, uids]);
+  for (const row of observed.rows) {
+    if (row.protected) await deferMailFlagReadback(row.id, client);
+  }
+}
+
 async function withImapFlagObservation<T>(accountId: string, folder: string, uids: unknown[],
   apply: (client: PoolClient) => Promise<T>): Promise<T> {
   let rowDataFailure: unknown;
   try {
     return await withTransaction(async client => {
-      const observed = await client.query<{ id: string; protected: boolean }>(`
-        SELECT id, (${imapFlagProtectedSql('Seen')} OR ${imapFlagProtectedSql('Flagged')}) AS protected
-        FROM messages WHERE account_id = $1 AND folder = $2 AND uid = ANY($3::bigint[])
-        ORDER BY id FOR UPDATE`, [accountId, folder, uids]);
-      for (const row of observed.rows) {
-        if (row.protected) await deferMailFlagReadback(row.id, client);
-      }
+      await observeImapFlags(client, accountId, folder, uids);
       try {
         return await apply(client);
       } catch (error) {
         // A malformed single row rolls back its observation as well. Preserve
         // the existing per-message isolation for data/constraint failures, but
         // never downgrade lock, readback, connection or commit failures.
-        if (/^(22|23)/.test(toAppError(error).code ?? '')) rowDataFailure = error;
+        if (isRowDataError(error)) rowDataFailure = error;
         throw error;
       }
     });
@@ -1617,6 +1692,328 @@ async function withImapFlagObservation<T>(accountId: string, folder: string, uid
     if (cause === rowDataFailure) throw cause;
     throw new MailFlagObservationError('Could not persist IMAP flag observation', { cause });
   }
+}
+
+// ── batched ingest ───────────────────────────────────────────────────────────
+// One FETCH page is persisted in ONE transaction instead of one transaction per
+// message. Every message still runs under its own SAVEPOINT, so a malformed row
+// is rolled back alone rather than discarding the rest of the page. Conversation
+// projection is deliberately NOT part of this transaction: persistConversationCopyForRow
+// opens its own serializable transaction and must run after the page commits.
+
+/** One parsed message with its per-message metadata resolved once. */
+export interface PreparedIngestMessage {
+  msg: RawMessageInput;
+  parsed: IngestedParsedMessage;
+  opts: { sanitizeHtml: string | null; textBody: string | null; attachments: unknown[] };
+  msgId: string;
+  inReplyTo: string;
+  references: string;
+  threadId: string | null;
+  category: string | null;
+  /** Notification shape for an unread message (id filled in once the row is persisted). */
+  unread?: IngestUnreadMessage | null;
+}
+
+/** The outcome of one prepared message inside a page: a row, or an isolated failure. */
+export interface IngestOutcome {
+  prepared: PreparedIngestMessage;
+  row?: { id: string; is_new?: boolean };
+  error?: unknown;
+}
+
+const MESSAGES_UPSERT_COLUMNS = 29;
+
+// Shared physical-copy upsert. EXCLUDED.flags is the incoming flag set (for one
+// row it is exactly $17, and it stays per-row when many rows share a statement);
+// the protected-flag CASEs keep a locally pending read/star from being clobbered
+// by a stale server observation. The ON CONFLICT target is the physical triple.
+const MESSAGES_INSERT_SQL = `INSERT INTO messages (
+      account_id, uid, folder, message_id, subject,
+      from_name, from_email, to_addresses, cc_addresses,
+      reply_to, in_reply_to,
+      date, snippet, is_read, is_starred, has_attachments, flags,
+      body_html, body_text, attachments,
+      thread_references, thread_id, is_bulk, category,
+      list_unsubscribe, list_unsubscribe_post, delivery_addresses,
+      sender_name, sender_email
+    )`;
+
+const MESSAGES_UPSERT_CONFLICT_SQL = `ON CONFLICT (account_id, uid, folder) DO UPDATE
+    SET message_id = COALESCE(NULLIF(EXCLUDED.message_id, ''), messages.message_id),
+        subject = CASE
+          WHEN EXCLUDED.subject IS NOT NULL
+               AND EXCLUDED.subject != ''
+               AND EXCLUDED.subject != '(no subject)'
+          THEN EXCLUDED.subject
+          ELSE messages.subject
+        END,
+        from_name = COALESCE(NULLIF(EXCLUDED.from_name, ''), messages.from_name),
+        from_email = COALESCE(NULLIF(EXCLUDED.from_email, ''), messages.from_email),
+        to_addresses = CASE
+          WHEN EXCLUDED.to_addresses::text IS NOT NULL AND EXCLUDED.to_addresses::text <> '[]'
+          THEN EXCLUDED.to_addresses
+          ELSE messages.to_addresses
+        END,
+        cc_addresses = CASE
+          WHEN EXCLUDED.cc_addresses::text IS NOT NULL AND EXCLUDED.cc_addresses::text <> '[]'
+          THEN EXCLUDED.cc_addresses
+          ELSE messages.cc_addresses
+        END,
+        reply_to = COALESCE(NULLIF(messages.reply_to::text, '[]'), EXCLUDED.reply_to::text)::jsonb,
+        in_reply_to = COALESCE(messages.in_reply_to, EXCLUDED.in_reply_to),
+        snippet = CASE WHEN EXCLUDED.snippet != '' THEN EXCLUDED.snippet
+                       ELSE messages.snippet END,
+        is_read = CASE
+          WHEN ${imapFlagProtectedSql('Seen')}
+          THEN messages.is_read
+          ELSE EXCLUDED.is_read
+        END,
+        is_starred = CASE
+          WHEN ${imapFlagProtectedSql('Flagged')}
+          THEN messages.is_starred
+          ELSE EXCLUDED.is_starred
+        END,
+        flags = EXCLUDED.flags,
+        body_html = COALESCE(messages.body_html, EXCLUDED.body_html),
+        body_text = COALESCE(messages.body_text, EXCLUDED.body_text),
+        attachments = COALESCE(messages.attachments::text, EXCLUDED.attachments::text)::jsonb,
+        thread_references = COALESCE(messages.thread_references, EXCLUDED.thread_references),
+        -- #378: heal a row that was self-rooted (thread_id = its own Message-ID, e.g. a
+        -- sent copy orphaned by an older upsert) by adopting the real conversation root
+        -- the sync just computed. Genuine thread roots keep their value (EXCLUDED equals it).
+        thread_id = CASE
+          WHEN messages.thread_id = messages.message_id
+               AND EXCLUDED.thread_id IS NOT NULL
+               AND EXCLUDED.thread_id <> messages.message_id
+          THEN EXCLUDED.thread_id
+          ELSE COALESCE(messages.thread_id, EXCLUDED.thread_id)
+        END,
+        is_bulk = COALESCE(messages.is_bulk, EXCLUDED.is_bulk),
+        category = COALESCE(messages.category, EXCLUDED.category),
+        list_unsubscribe = COALESCE(messages.list_unsubscribe, EXCLUDED.list_unsubscribe),
+        list_unsubscribe_post = COALESCE(messages.list_unsubscribe_post, EXCLUDED.list_unsubscribe_post),
+        delivery_addresses = COALESCE(messages.delivery_addresses, EXCLUDED.delivery_addresses),
+        sender_name = COALESCE(EXCLUDED.sender_name, messages.sender_name),
+        sender_email = COALESCE(EXCLUDED.sender_email, messages.sender_email)`;
+
+function messagesUpsertSql(rowCount: number): string {
+  const rows: string[] = [];
+  for (let row = 0; row < rowCount; row++) {
+    const placeholders: string[] = [];
+    for (let column = 0; column < MESSAGES_UPSERT_COLUMNS; column++) {
+      placeholders.push(`$${row * MESSAGES_UPSERT_COLUMNS + column + 1}`);
+    }
+    rows.push(`(${placeholders.join(',')})`);
+  }
+  return `${MESSAGES_INSERT_SQL} VALUES ${rows.join(',')} ${MESSAGES_UPSERT_CONFLICT_SQL}
+    RETURNING id, uid, (xmax = 0) as is_new`;
+}
+
+function messagesUpsertParams(account: EmailAccountRow, folder: string, entry: PreparedIngestMessage): unknown[] {
+  const { parsed, opts } = entry;
+  return [
+    account.id, parsed.uid, folder,
+    entry.msgId, sanitizeStr(parsed.subject),
+    sanitizeStr(parsed.fromName), sanitizeStr(parsed.fromEmail),
+    JSON.stringify(parsed.to), JSON.stringify(parsed.cc),
+    JSON.stringify(parsed.replyTo || []), entry.inReplyTo,
+    safeDate(parsed.date), sanitizeStr(parsed.snippet),
+    parsed.isRead, parsed.isStarred,
+    parsed.hasAttachments, JSON.stringify(parsed.flags),
+    sanitizeStr(opts.sanitizeHtml ?? ''), sanitizeStr(opts.textBody ?? ''), JSON.stringify(opts.attachments || []),
+    entry.references, entry.threadId, parsed.isBulk ?? null, entry.category,
+    sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe'] ?? '') ?? ''),
+    sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe-post'] ?? '') ?? ''),
+    JSON.stringify(parsed.deliveryAddresses || []),
+    sanitizeStr(parsed.senderName), sanitizeStr(parsed.senderEmail),
+  ];
+}
+
+// Propagate a resolved thread_id to earlier messages that used this message as a
+// provisional thread root (out-of-order delivery / sync). Runs inside the caller's
+// transaction; callers isolate a failure so it never discards a persisted row.
+async function propagateThreadId(client: DbClient, accountId: string, entry: PreparedIngestMessage): Promise<void> {
+  if (!entry.threadId || entry.threadId === entry.msgId) return;
+  await client.query(
+    `UPDATE messages SET thread_id = $1
+     WHERE account_id = $2 AND thread_id = $3 AND message_id != $3`,
+    [entry.threadId, accountId, entry.msgId]
+  );
+}
+
+// Resolve the category inputs once for a page: the user preference and social
+// domain set are cached per user, but reading them per message still repeated the
+// same lookups. A lookup failure must not lose mail, so it only disables
+// categorization for this page (logged, as the old per-message catch did).
+async function categorizationContext(account: EmailAccountRow): Promise<Set<string> | null> {
+  try {
+    if (!(account.categorization_enabled || await getGlobalCategorizationEnabled(account.user_id))) return null;
+    return await loadSocialDomains(account.user_id);
+  } catch (caught) {
+    console.warn(`Categorization unavailable for ${logAccount(account)}:`, toAppError(caught).message);
+    return null;
+  }
+}
+
+/**
+ * Parse one FETCH page and resolve its thread ids and categories.
+ * `withBody` mirrors the caller's prefetch decision; per-message parse failures
+ * are logged and counted, never allowed to fail the rest of the page.
+ */
+async function prepareIngestPage(
+  account: EmailAccountRow,
+  folder: string,
+  messages: RawMessageInput[],
+  { withBody, errorLabel = 'Message sync parse error' }: { withBody: boolean; errorLabel?: string },
+): Promise<{ prepared: PreparedIngestMessage[]; failed: number }> {
+  // No explicit annotation: keeping parseMessage's richer inferred type lets the
+  // caller build the unread notification shape without casts.
+  const entries: Array<{ msg: RawMessageInput; parsed: ReturnType<typeof parseMessage> extends Promise<infer P> ? P : never; opts: PreparedIngestMessage['opts'] }> = [];
+  let failed = 0;
+  for (const msg of messages) {
+    try {
+      const parsed = await parseMessage(msg);
+      const folderMappings = account.folder_mappings;
+      let sentFolderPath: string | undefined;
+      if (folderMappings && folderMappings.sent !== null) sentFolderPath = folderMappings.sent;
+      enrichParsedMetadata(parsed, {
+        accountEmail: account.email_address,
+        accountName: account.name,
+        senderName: account.sender_name,
+        folderPath: folder,
+        sentFolderPath,
+      });
+      if (!parsed.uid) {
+        failed++;
+        console.warn(`Message sync skipped: IMAP FETCH returned no UID for ${account.email_address}/${folder}`);
+        continue;
+      }
+      let sanitizeHtml: string | null = null; let textBody: string | null = null; let attachments: unknown[] = [];
+      if (withBody) {
+        const body = extractBodyFromMsg(msg);
+        sanitizeHtml = body.html ? sanitizeEmail(body.html) : null;
+        textBody = body.text;
+        attachments = body.attachments;
+      }
+      entries.push({ msg, parsed, opts: { sanitizeHtml, textBody, attachments } });
+    } catch (caught) {
+      failed++;
+      console.error(`${errorLabel}:`, toAppError(caught).message);
+    }
+  }
+  const threadIds = await computeThreadIds(account.id, entries.map(({ parsed }) => ({
+    messageId: parsed.messageId, inReplyTo: parsed.inReplyTo, references: parsed.references,
+  })));
+  const socialDomains = await categorizationContext(account);
+  return {
+    failed,
+    prepared: entries.map((entry, index) => {
+      let category: string | null = null;
+      if (socialDomains) {
+        try {
+          category = classifyMessage(entry.parsed.parsedHeaders, entry.parsed.fromEmail, socialDomains);
+          if (category === 'primary') category = null;
+        } catch { /* non-fatal — leave category NULL */ }
+      }
+      return {
+        ...entry,
+        msgId: sanitizeStr(entry.parsed.messageId).trim(),
+        inReplyTo: sanitizeStr(entry.parsed.inReplyTo),
+        references: sanitizeStr(entry.parsed.references),
+        threadId: threadIds[index],
+        category,
+        unread: entry.parsed.isRead ? null : {
+          ...entry.parsed,
+          id: '',
+          uid: Number(entry.parsed.uid),
+          accountId: account.id,
+          folder,
+        },
+      };
+    }),
+  };
+}
+
+/**
+ * Persist one prepared page in one transaction (SAVEPOINT per message) and return
+ * each message's row or isolated failure. Throws MailFlagObservationError for
+ * lock/readback/connection/commit failures, exactly like withImapFlagObservation.
+ */
+export async function ingestPreparedMessages(account: EmailAccountRow, folder: string, prepared: PreparedIngestMessage[]): Promise<IngestOutcome[]> {
+  if (!prepared.length) return [];
+  const outcomes = new Map<number, IngestOutcome>();
+  try {
+    await withTransaction(async client => {
+      await observeImapFlags(client, account.id, folder, prepared.map(entry => entry.parsed.uid));
+      let pending = prepared.map((_, index) => index);
+      const uids = prepared.map(entry => String(entry.parsed.uid));
+      // Fast path: one multi-row upsert for the page. A row-level failure falls
+      // back to the SAVEPOINT loop so it is isolated instead of discarding the page.
+      if (prepared.length > 1 && new Set(uids).size === uids.length
+        && prepared.length * MESSAGES_UPSERT_COLUMNS <= 30000) {
+        await client.query('SAVEPOINT imap_ingest_bulk');
+        try {
+          const params: unknown[] = [];
+          for (const entry of prepared) params.push(...messagesUpsertParams(account, folder, entry));
+          const result = await client.query<{ id: string; uid: string; is_new?: boolean }>(
+            messagesUpsertSql(prepared.length), params);
+          await client.query('RELEASE SAVEPOINT imap_ingest_bulk');
+          const byUid = new Map(result.rows.map(row => [String(row.uid), row]));
+          pending = pending.filter(index => {
+            const row = byUid.get(uids[index]);
+            if (!row) return true;
+            outcomes.set(index, { prepared: prepared[index], row });
+            return false;
+          });
+        } catch (error) {
+          await client.query('ROLLBACK TO SAVEPOINT imap_ingest_bulk');
+          const code = toAppError(error).code ?? '';
+          // 21000 (e.g. a duplicate UID inside one statement) only exists because
+          // the page was one statement; retry row by row like any malformed row.
+          if (!isRowDataError(error) && code !== '21000') throw error;
+        }
+      }
+      for (const index of pending) {
+        const entry = prepared[index];
+        const savepoint = `imap_ingest_${index}`;
+        await client.query(`SAVEPOINT ${savepoint}`);
+        try {
+          const result = await client.query<{ id: string; is_new?: boolean }>(
+            messagesUpsertSql(1), messagesUpsertParams(account, folder, entry));
+          outcomes.set(index, { prepared: entry, row: result.rows[0] });
+          await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch (error) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          if (!isRowDataError(error)) throw error;
+          outcomes.set(index, { prepared: entry, error });
+        }
+      }
+      // Legacy thread_id propagation after the upserts, each isolated so a bad
+      // row cannot roll back the rest of the page.
+      for (const [index, outcome] of outcomes) {
+        if (!outcome.row) continue;
+        const entry = prepared[index];
+        // Nothing to propagate (no resolved parent thread, or it is this message).
+        if (!entry.threadId || entry.threadId === entry.msgId) continue;
+        const savepoint = `imap_thread_${index}`;
+        await client.query(`SAVEPOINT ${savepoint}`);
+        try {
+          await propagateThreadId(client, account.id, entry);
+          await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch (error) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          if (!isRowDataError(error)) throw error;
+          console.warn(`Thread propagation skipped for ${logAccount(account)}/${folder} uid ${String(entry.parsed.uid)}:`, toAppError(error).message);
+        }
+      }
+    });
+  } catch (error) {
+    throw error instanceof MailFlagObservationError
+      ? error
+      : new MailFlagObservationError('Could not persist IMAP flag observation', { cause: error });
+  }
+  return prepared.map((entry, index) => outcomes.get(index) ?? { prepared: entry });
 }
 
 export class ImapManager {
@@ -2624,12 +3021,13 @@ export class ImapManager {
         syncResult = await this._syncInboxWithFreshLogin(syncAccount);
       } else {
         // Wall-clock timeout guards against half-open TCP sockets that never trigger commandTimeout.
-        syncResult = await Promise.race([
+        // The deadline closes the connection and waits for the sync to unwind before the mailbox
+        // lock can be handed to another command (see runWithSyncDeadline).
+        syncResult = await runWithSyncDeadline(
           this.syncMessages(syncAccount, activeClient, 'INBOX', 20, false, true),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Sync wall-clock timeout (55s)')), 55000)
-          ),
-        ]);
+          activeClient,
+          55000,
+        );
       }
       // Mark a successful sync tick — the health check uses this to spot a connected
       // account whose syncs have silently stalled (stale/half-open connection).
@@ -3329,92 +3727,53 @@ export class ImapManager {
         // A fetched (account, folder, UID) is always a physical copy. Message-ID is logical
         // identity only and is resolved by Conversation Engine persistence after this insert.
 
-        // Insert/update a single fetched message and track it as new if appropriate.
-        // Called from both Phase 1 and Phase 2; ON CONFLICT handles deduplication so
-        // a message processed in both phases is never double-counted.
-        const processMsg = async (msg: RawMessageInput): Promise<void> => {
-          try {
-            const parsed = await parseMessage(msg);
-            const folderMappings = account.folder_mappings;
-            let sentFolderPath: string | undefined;
-            if (folderMappings && folderMappings.sent !== null) {
-              sentFolderPath = folderMappings.sent;
+        // Ingest one FETCH page: parse/prepare every message first (thread ids and
+        // categories are resolved once for the page), persist the page in ONE
+        // transaction, then run the per-message follow-ups. Conversation projection
+        // stays outside the page transaction because persistConversationCopyForRow
+        // opens its own serializable transaction.
+        const ingestPage = async (page: RawMessageInput[]): Promise<void> => {
+          if (!page.length) return;
+          const { prepared } = await prepareIngestPage(account, folder, page, {
+            withBody: Boolean(prefetchBody && provider.fetchBody),
+          });
+          if (!prepared.length) return;
+          const outcomes = await ingestPreparedMessages(account, folder, prepared);
+          for (const outcome of outcomes) {
+            const row = outcome.row;
+            if (!row) {
+              if (outcome.error) console.error('Message sync parse error:', toAppError(outcome.error).message);
+              continue;
             }
-            enrichParsedMetadata(parsed, {
-              accountEmail: account.email_address,
-              accountName: account.name,
-              senderName: account.sender_name,
-              folderPath: folder,
-              sentFolderPath,
-            });
-            if (!parsed.uid) {
-              console.warn(`Message sync skipped: IMAP FETCH returned no UID for ${account.email}/${folder}`);
-              return;
-            }
-            let safeHtml: string | null = null; let text: string | null = null; let atts: unknown[] = [];
-            if (prefetchBody && provider.fetchBody) {
-              const body = extractBodyFromMsg(msg);
-              safeHtml = body.html ? sanitizeEmail(body.html) : null;
-              text = body.text;
-              atts = body.attachments;
-            }
-            const msgId = sanitizeStr(parsed.messageId).trim();
-            const inReplyTo = sanitizeStr(parsed.inReplyTo);
-            const refs = sanitizeStr(parsed.references);
-            const threadId = await computeThreadId(account.id, msgId, inReplyTo, refs);
-
-            let msgCategory = null;
-            if (account.categorization_enabled || await getGlobalCategorizationEnabled(account.user_id)) {
-              try {
-                const socialDomains = await loadSocialDomains(account.user_id);
-                msgCategory = classifyMessage(parsed.parsedHeaders, parsed.fromEmail, socialDomains);
-                if (msgCategory === 'primary') msgCategory = null;
-              } catch { /* non-fatal — leave category NULL */ }
-            }
-
-            const upserter = typeof this.upsertIngestedMessage === 'function'
-              ? this.upsertIngestedMessage.bind(this)
-              : upsertIngestedMessageRow;
-            const result = await upserter(account, folder, parsed, {
-              sanitizeHtml: safeHtml, textBody: text, attachments: atts,
-            });
-            await persistConversationCopyForRow(result.rows[0].id, account, msg);
-            await persistInboundCalendarInvitationFromMessage({ client, message: msg, messageId: result.rows[0].id })
+            const parsed = outcome.prepared.parsed;
+            // Own transaction, deliberately after the page committed.
+            await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+            await persistInboundCalendarInvitationFromMessage({ client, message: outcome.prepared.msg, messageId: row.id })
               .catch(error => console.warn('Inbound calendar invitation persistence failed: ' + error.message));
-            if (result.rows[0]?.is_new) {
+            if (row.is_new) {
               insertedCount++;
               // Inbox-ingest candidate: any newly-inserted INBOX row, read OR unread (read state
               // is not a gate here — the plugin decides). The unread-only push below still drives
               // notifications. Gated on wantsInboxIngest so a mailbox with no ingest plugin builds
               // nothing extra.
               if (wantsInboxIngest) {
-                newInboxIds.push(result.rows[0].id);
+                newInboxIds.push(row.id);
               }
-              if (!parsed.isRead) {
-                newMessages.push({ ...parsed, id: result.rows[0].id, accountId: account.id, folder });
+              if (outcome.prepared.unread) {
+                newMessages.push({ ...outcome.prepared.unread, id: row.id });
               }
               // Antispam auto-classification (hybrid rules + per-user Naive Bayes).
               // Fire-and-forget: never blocks the sync loop; failures only log.
               // Backfill defers the auto-move (deferAutoMove) so a reindex of a
               // whole mailbox cannot fan out dozens of concurrent IMAP moves.
-              void manager.classifySpamForIngest(result.rows[0].id, {
-                deferAutoMove: false,
-                headers: parsed.parsedHeaders ?? null,
-              });
+              // Bare-`{}` unit-test contexts do not carry the manager method.
+              if (typeof manager.classifySpamForIngest === 'function') {
+                void manager.classifySpamForIngest(row.id, {
+                  deferAutoMove: false,
+                  headers: parsed.parsedHeaders ?? null,
+                });
+              }
             }
-            // Propagate resolved thread_id to any earlier messages that used this
-            // message as a provisional thread root (out-of-order delivery / sync).
-            if (threadId && threadId !== msgId) {
-              await query<{ total: number }>(
-                `UPDATE messages SET thread_id = $1
-                 WHERE account_id = $2 AND thread_id = $3 AND message_id != $3`,
-                [threadId, account.id, msgId]
-              );
-            }
-          } catch (caught) {
-            if (caught instanceof MailFlagObservationError) throw caught;
-            const parseErr = toAppError(caught);
-            console.error('Message sync parse error:', parseErr.message);
           }
         };
 
@@ -3431,13 +3790,29 @@ export class ImapManager {
         });
 
         // ── New-mail phase — UID-watermark safety net for a populated local cache. Fetches only
-        // UIDs above the highest we already have — usually just the newest message, then a no-op
-        // upsert. When no local UID exists, the full plan above owns metadata ingestion instead.
+        // UIDs above the highest we already have, bounded to NEW_MAIL_FETCH_LIMIT UIDs per tick so
+        // a long absence or a huge UID gap cannot turn one tick into an unbounded FETCH. The rest
+        // is caught up on later ticks as the watermark advances, or by backfill. When no local UID
+        // exists, the full plan above owns metadata ingestion instead.
         if (maxKnownUid > 0) {
+          const pageStart = maxKnownUid + 1;
+          // `*` is the highest UID, not a count, and UID holes are normal: derive the page
+          // end from UIDNEXT when the server reported it. A stale mailbox view only
+          // under-estimates it, and the next tick (or an IDLE-triggered sync) retries.
+          const highestUid = mailboxUidNext != null ? mailboxUidNext - 1 : null;
+          const pageEnd = Math.max(pageStart, highestUid == null
+            ? pageStart + NEW_MAIL_FETCH_LIMIT - 1
+            : Math.min(highestUid, pageStart + NEW_MAIL_FETCH_LIMIT - 1));
           try {
-            for await (const msg of client.fetch(`${maxKnownUid + 1}:*`, fetchQuery, { uid: true })) {
-              await processMsg(msg);
+            const page: RawMessageInput[] = [];
+            for await (const msg of client.fetch(`${pageStart}:${pageEnd}`, fetchQuery, { uid: true })) page.push(msg);
+            if (!page.length && highestUid != null && highestUid > pageEnd) {
+              // The whole page sat inside a UID hole (a long run of deleted mail). Fetch the
+              // newest page instead so a hole can never stall new-mail sync forever.
+              const newestStart = Math.max(pageStart, highestUid - NEW_MAIL_FETCH_LIMIT + 1);
+              for await (const msg of client.fetch(`${newestStart}:${highestUid}`, fetchQuery, { uid: true })) page.push(msg);
             }
+            await ingestPage(page);
           } catch (err) {
             if (!extractImapError(err).toLowerCase().includes('invalid messageset')) throw err;
             // UID range became stale due to concurrent expunge between SELECT and FETCH.
@@ -3628,9 +4003,9 @@ export class ImapManager {
             ? `${liveExists - limit + 1}:${liveExists}` : '1:*';
           try {
             const scan = (async () => {
-              for await (const msg of client.fetch(phase2Range, fetchQuery)) {
-                await processMsg(msg);
-              }
+              const page: RawMessageInput[] = [];
+              for await (const msg of client.fetch(phase2Range, fetchQuery)) page.push(msg);
+              await ingestPage(page);
             })();
             scan.catch(() => {}); // see the delta branch — swallow a post-timeout late rejection
             const outcome = await Promise.race([
@@ -3931,157 +4306,35 @@ export class ImapManager {
             }, providerCapabilitiesFromClient(bf));
             if (bodyParts.length > 0) bfQuery.bodyParts = bodyParts;
 
-            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) {
-              try {
-                const parsed = await parseMessage(msg);
-                const folderMappings = account.folder_mappings;
-                let sentFolderPath: string | undefined;
-                if (folderMappings && folderMappings.sent !== null) {
-                  sentFolderPath = folderMappings.sent;
-                }
-                enrichParsedMetadata(parsed, {
-                  accountEmail: account.email_address,
-                  accountName: account.name,
-                  senderName: account.sender_name,
-                  folderPath: folder,
-                  sentFolderPath,
-                });
-                if (!parsed.uid) {
-                  hadMessageErrors = true;
-                  console.warn(`Backfill skipped: IMAP FETCH returned no UID for ${account.email}/${folder}`);
-                  continue;
-                }
-                let safeHtml: string | null = null; let bodyText: string | null = null; let atts: unknown[] = [];
-
-                if (bodyParts.length > 0) {
-                  const body = extractBodyFromMsg(msg);
-                  safeHtml = body.html ? sanitizeEmail(body.html) : null;
-                  bodyText = body.text;
-                  atts = body.attachments;
-                }
-
-                const bfMsgId    = sanitizeStr(parsed.messageId).trim();
-                const bfReplyTo  = sanitizeStr(parsed.inReplyTo);
-                const bfRefs     = sanitizeStr(parsed.references);
-                const bfThreadId = await computeThreadId(account.id, bfMsgId, bfReplyTo, bfRefs);
-
-                let bfCategory = null;
-                if (account.categorization_enabled || await getGlobalCategorizationEnabled(account.user_id)) {
-                  try {
-                    const socialDomains = await loadSocialDomains(account.user_id);
-                    bfCategory = classifyMessage(parsed.parsedHeaders, parsed.fromEmail, socialDomains);
-                    if (bfCategory === 'primary') bfCategory = null;
-                  } catch { /* non-fatal */ }
-                }
-
-                await withImapFlagObservation(account.id, folder, [parsed.uid], tx => tx.query(`
-                  INSERT INTO messages (
-                    account_id, uid, folder, message_id, subject,
-                    from_name, from_email, to_addresses, cc_addresses,
-                    reply_to, in_reply_to,
-                    date, snippet, is_read, is_starred, has_attachments, flags,
-                    body_html, body_text, attachments,
-                    thread_references, thread_id, is_bulk, category,
-                    list_unsubscribe, list_unsubscribe_post, delivery_addresses,
-                    sender_name, sender_email
-                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
-                  ON CONFLICT (account_id, uid, folder) DO UPDATE
-                  SET message_id = COALESCE(NULLIF(EXCLUDED.message_id, ''), messages.message_id),
-                      subject = CASE
-                        WHEN EXCLUDED.subject IS NOT NULL
-                             AND EXCLUDED.subject != ''
-                             AND EXCLUDED.subject != '(no subject)'
-                        THEN EXCLUDED.subject
-                        ELSE messages.subject
-                      END,
-                      from_name = COALESCE(NULLIF(EXCLUDED.from_name, ''), messages.from_name),
-                      from_email = COALESCE(NULLIF(EXCLUDED.from_email, ''), messages.from_email),
-                      to_addresses = CASE
-                        WHEN EXCLUDED.to_addresses::text IS NOT NULL AND EXCLUDED.to_addresses::text <> '[]'
-                        THEN EXCLUDED.to_addresses
-                        ELSE messages.to_addresses
-                      END,
-                      cc_addresses = CASE
-                        WHEN EXCLUDED.cc_addresses::text IS NOT NULL AND EXCLUDED.cc_addresses::text <> '[]'
-                        THEN EXCLUDED.cc_addresses
-                        ELSE messages.cc_addresses
-                      END,
-                      reply_to = COALESCE(NULLIF(messages.reply_to::text, '[]'), EXCLUDED.reply_to::text)::jsonb,
-                      in_reply_to = COALESCE(messages.in_reply_to, EXCLUDED.in_reply_to),
-                      snippet = CASE WHEN EXCLUDED.snippet != '' THEN EXCLUDED.snippet
-                                     ELSE messages.snippet END,
-                      is_read = CASE
-                        WHEN ${imapFlagProtectedSql('Seen')}
-                        THEN messages.is_read
-                        ELSE EXCLUDED.is_read
-                      END,
-                      is_starred = CASE
-                        WHEN ${imapFlagProtectedSql('Flagged')}
-                        THEN messages.is_starred
-                        ELSE EXCLUDED.is_starred
-                      END,
-                      flags = EXCLUDED.flags,
-                      body_html = COALESCE(messages.body_html, EXCLUDED.body_html),
-                      body_text = COALESCE(messages.body_text, EXCLUDED.body_text),
-                      attachments = COALESCE(messages.attachments::text, EXCLUDED.attachments::text)::jsonb,
-                      thread_references = COALESCE(messages.thread_references, EXCLUDED.thread_references),
-                      -- #378: heal a self-rooted (orphaned) row by adopting the real conversation root.
-                      thread_id = CASE
-                        WHEN messages.thread_id = messages.message_id
-                             AND EXCLUDED.thread_id IS NOT NULL
-                             AND EXCLUDED.thread_id <> messages.message_id
-                        THEN EXCLUDED.thread_id
-                        ELSE COALESCE(messages.thread_id, EXCLUDED.thread_id)
-                      END,
-                      is_bulk = COALESCE(messages.is_bulk, EXCLUDED.is_bulk),
-                      category = COALESCE(messages.category, EXCLUDED.category),
-                      list_unsubscribe = COALESCE(messages.list_unsubscribe, EXCLUDED.list_unsubscribe),
-                      list_unsubscribe_post = COALESCE(messages.list_unsubscribe_post, EXCLUDED.list_unsubscribe_post),
-                      delivery_addresses = COALESCE(messages.delivery_addresses, EXCLUDED.delivery_addresses),
-                      sender_name = COALESCE(EXCLUDED.sender_name, messages.sender_name),
-                      sender_email = COALESCE(EXCLUDED.sender_email, messages.sender_email)
-                `, [
-                  account.id, parsed.uid, folder,
-                  bfMsgId, sanitizeStr(parsed.subject),
-                  sanitizeStr(parsed.fromName), sanitizeStr(parsed.fromEmail),
-                  JSON.stringify(parsed.to), JSON.stringify(parsed.cc),
-                  JSON.stringify(parsed.replyTo || []), bfReplyTo,
-                  safeDate(parsed.date), sanitizeStr(parsed.snippet),
-                  parsed.isRead, parsed.isStarred,
-                  parsed.hasAttachments, JSON.stringify(parsed.flags),
-                  sanitizeStr(safeHtml), sanitizeStr(bodyText), JSON.stringify(atts || []),
-                  bfRefs, bfThreadId, parsed.isBulk ?? null, bfCategory,
-                  sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe'] ?? null)),
-                  sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe-post'] ?? null)),
-                  JSON.stringify(parsed.deliveryAddresses || []),
-                  sanitizeStr(parsed.senderName), sanitizeStr(parsed.senderEmail),
-                ]));
-                backfilledRows++;
-                const inserted = await query<{ id: string }>(`SELECT id FROM messages WHERE account_id = $1 AND uid = $2 AND folder = $3`, [account.id, parsed.uid, folder]);
-                if (inserted.rows[0]) {
-                  await persistConversationCopyForRow(inserted.rows[0].id, account, msg);
-                  await persistInboundCalendarInvitationFromMessage({ client: bfClient, message: msg, messageId: inserted.rows[0].id })
-                    .catch(error => console.warn('Inbound calendar invitation persistence failed: ' + error.message));
-                  // Tag only: backfill classifies a whole mailbox at once, so the
-                  // auto-move is deferred (no per-message IMAP storm); a deliberate
-                  // catch-up pass or live ingest performs the actual move.
-                  void manager.classifySpamForIngest(inserted.rows[0].id, {
-                    deferAutoMove: true,
-                    headers: parsed.parsedHeaders ?? null,
-                  });
-                }
-                if (bfThreadId && bfThreadId !== bfMsgId) {
-                  await query(
-                    `UPDATE messages SET thread_id = $1
-                     WHERE account_id = $2 AND thread_id = $3 AND message_id != $3`,
-                    [bfThreadId, account.id, bfMsgId]
-                  );
-                }
-              } catch (caught) {
+            // One page per FETCH batch: parse/prepare every message, persist the page in
+            // one transaction (SAVEPOINT per message), then run the per-message follow-ups
+            // after it commits. Conversation projection opens its own transaction.
+            const fetched: RawMessageInput[] = [];
+            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) fetched.push(msg);
+            const { prepared, failed } = await prepareIngestPage(account, folder, fetched, {
+              withBody: bodyParts.length > 0,
+              errorLabel: 'Backfill parse error',
+            });
+            if (failed > 0) hadMessageErrors = true;
+            const outcomes = await ingestPreparedMessages(account, folder, prepared);
+            for (const outcome of outcomes) {
+              const row = outcome.row;
+              if (!row) {
                 hadMessageErrors = true;
-                const parseErr = toAppError(caught);
-                console.error('Backfill parse error:', parseErr.message);
+                if (outcome.error) console.error('Backfill parse error:', toAppError(outcome.error).message);
+                continue;
               }
+              backfilledRows++;
+              await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+              await persistInboundCalendarInvitationFromMessage({ client: bfClient, message: outcome.prepared.msg, messageId: row.id })
+                .catch(error => console.warn('Inbound calendar invitation persistence failed: ' + error.message));
+              // Tag only: backfill classifies a whole mailbox at once, so the
+              // auto-move is deferred (no per-message IMAP storm); a deliberate
+              // catch-up pass or live ingest performs the actual move.
+              void manager.classifySpamForIngest(row.id, {
+                deferAutoMove: true,
+                headers: outcome.prepared.parsed.parsedHeaders ?? null,
+              });
             }
           } finally {
             lock.release();
@@ -6671,114 +6924,33 @@ export async function upsertIngestedMessageRow(
   parsed: IngestedParsedMessage,
   opts: { sanitizeHtml: string | null; textBody: string | null; attachments: unknown[] },
 ): Promise<{ rows: Array<{ id: string; is_new?: boolean }> }> {
-  const msgId = sanitizeStr(parsed.messageId).trim();
-  const inReplyTo = sanitizeStr(parsed.inReplyTo);
-  const refs = sanitizeStr(parsed.references);
-  const threadId = await computeThreadId(account.id, msgId, inReplyTo, refs);
-
+  const [threadId] = await computeThreadIds(account.id, [
+    { messageId: parsed.messageId, inReplyTo: parsed.inReplyTo, references: parsed.references },
+  ]);
+  const socialDomains = await categorizationContext(account);
   let msgCategory: string | null = null;
-  if (account.categorization_enabled || await getGlobalCategorizationEnabled(account.user_id)) {
+  if (socialDomains) {
     try {
-      const socialDomains = await loadSocialDomains(account.user_id);
       msgCategory = classifyMessage(parsed.parsedHeaders, parsed.fromEmail as string | null ?? null, socialDomains);
       if (msgCategory === 'primary') msgCategory = null;
     } catch { /* non-fatal — leave category NULL */ }
   }
-
-  const result = await withImapFlagObservation(account.id, folder, [parsed.uid], tx => tx.query<{ id: string; is_new?: boolean }>(`
-    INSERT INTO messages (
-      account_id, uid, folder, message_id, subject,
-      from_name, from_email, to_addresses, cc_addresses,
-      reply_to, in_reply_to,
-      date, snippet, is_read, is_starred, has_attachments, flags,
-      body_html, body_text, attachments,
-      thread_references, thread_id, is_bulk, category,
-      list_unsubscribe, list_unsubscribe_post, delivery_addresses,
-      sender_name, sender_email
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
-    ON CONFLICT (account_id, uid, folder) DO UPDATE
-    SET message_id = COALESCE(NULLIF(EXCLUDED.message_id, ''), messages.message_id),
-        subject = CASE
-          WHEN EXCLUDED.subject IS NOT NULL
-               AND EXCLUDED.subject != ''
-               AND EXCLUDED.subject != '(no subject)'
-          THEN EXCLUDED.subject
-          ELSE messages.subject
-        END,
-        from_name = COALESCE(NULLIF(EXCLUDED.from_name, ''), messages.from_name),
-        from_email = COALESCE(NULLIF(EXCLUDED.from_email, ''), messages.from_email),
-        to_addresses = CASE
-          WHEN EXCLUDED.to_addresses::text IS NOT NULL AND EXCLUDED.to_addresses::text <> '[]'
-          THEN EXCLUDED.to_addresses
-          ELSE messages.to_addresses
-        END,
-        cc_addresses = CASE
-          WHEN EXCLUDED.cc_addresses::text IS NOT NULL AND EXCLUDED.cc_addresses::text <> '[]'
-          THEN EXCLUDED.cc_addresses
-          ELSE messages.cc_addresses
-        END,
-        reply_to = COALESCE(NULLIF(messages.reply_to::text, '[]'), EXCLUDED.reply_to::text)::jsonb,
-        in_reply_to = COALESCE(messages.in_reply_to, EXCLUDED.in_reply_to),
-        snippet = CASE WHEN EXCLUDED.snippet != '' THEN EXCLUDED.snippet
-                       ELSE messages.snippet END,
-        is_read = CASE
-          WHEN ${imapFlagProtectedSql('Seen')}
-          THEN messages.is_read
-          ELSE EXCLUDED.is_read
-        END,
-        is_starred = CASE
-          WHEN ${imapFlagProtectedSql('Flagged')}
-          THEN messages.is_starred
-          ELSE EXCLUDED.is_starred
-        END,
-        flags = $17,
-        body_html = COALESCE(messages.body_html, EXCLUDED.body_html),
-        body_text = COALESCE(messages.body_text, EXCLUDED.body_text),
-        attachments = COALESCE(messages.attachments::text, EXCLUDED.attachments::text)::jsonb,
-        thread_references = COALESCE(messages.thread_references, EXCLUDED.thread_references),
-        -- #378: heal a row that was self-rooted (thread_id = its own Message-ID, e.g. a
-        -- sent copy orphaned by an older upsert) by adopting the real conversation root
-        -- the sync just computed. Genuine thread roots keep their value (EXCLUDED equals it).
-        thread_id = CASE
-          WHEN messages.thread_id = messages.message_id
-               AND EXCLUDED.thread_id IS NOT NULL
-               AND EXCLUDED.thread_id <> messages.message_id
-          THEN EXCLUDED.thread_id
-          ELSE COALESCE(messages.thread_id, EXCLUDED.thread_id)
-        END,
-        is_bulk = COALESCE(messages.is_bulk, EXCLUDED.is_bulk),
-        category = COALESCE(messages.category, EXCLUDED.category),
-        list_unsubscribe = COALESCE(messages.list_unsubscribe, EXCLUDED.list_unsubscribe),
-        list_unsubscribe_post = COALESCE(messages.list_unsubscribe_post, EXCLUDED.list_unsubscribe_post),
-        delivery_addresses = COALESCE(messages.delivery_addresses, EXCLUDED.delivery_addresses),
-        sender_name = COALESCE(EXCLUDED.sender_name, messages.sender_name),
-        sender_email = COALESCE(EXCLUDED.sender_email, messages.sender_email)
-    RETURNING id, (xmax = 0) as is_new
-  `, [
-    account.id, parsed.uid, folder,
-    msgId, sanitizeStr(parsed.subject),
-    sanitizeStr(parsed.fromName), sanitizeStr(parsed.fromEmail),
-    JSON.stringify(parsed.to), JSON.stringify(parsed.cc),
-    JSON.stringify(parsed.replyTo || []), inReplyTo,
-    safeDate(parsed.date), sanitizeStr(parsed.snippet),
-    parsed.isRead, parsed.isStarred,
-    parsed.hasAttachments, JSON.stringify(parsed.flags),
-    sanitizeStr(opts.sanitizeHtml ?? ''), sanitizeStr(opts.textBody ?? ''), JSON.stringify(opts.attachments || []),
-    refs, threadId, parsed.isBulk ?? null, msgCategory,
-    sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe'] ?? '') ?? ''),
-    sanitizeStr(decodeMimeWords(parsed.parsedHeaders?.['list-unsubscribe-post'] ?? '') ?? ''),
-    JSON.stringify(parsed.deliveryAddresses || []),
-    sanitizeStr(parsed.senderName), sanitizeStr(parsed.senderEmail),
-  ]));
-
+  const entry: PreparedIngestMessage = {
+    msg: {},
+    parsed,
+    opts,
+    msgId: sanitizeStr(parsed.messageId).trim(),
+    inReplyTo: sanitizeStr(parsed.inReplyTo),
+    references: sanitizeStr(parsed.references),
+    threadId,
+    category: msgCategory,
+  };
+  const result = await withImapFlagObservation(account.id, folder, [parsed.uid], async tx => {
+    const inserted = await tx.query<{ id: string; is_new?: boolean }>(messagesUpsertSql(1), messagesUpsertParams(account, folder, entry));
+    return { rows: inserted.rows };
+  });
   // Propagate resolved thread_id to any earlier messages that used this
   // message as a provisional thread root (out-of-order delivery / sync).
-  if (threadId && threadId !== msgId) {
-    await query<{ total: number }>(
-      `UPDATE messages SET thread_id = $1
-       WHERE account_id = $2 AND thread_id = $3 AND message_id != $3`,
-      [threadId, account.id, msgId]
-    );
-  }
+  await propagateThreadId({ query }, account.id, entry);
   return result;
 }
