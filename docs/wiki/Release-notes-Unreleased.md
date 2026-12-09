@@ -990,3 +990,41 @@ path runs instead.
   loop on a real PostgreSQL 16 database; the Graph integration suites (46
   tests) pass.
 >>>>>>> 58d23d9b (perf(graph): batch page ingest and conversation projection)
+
+## Frontend store subscriptions and mail-list render boundaries
+
+The mail workspace used to subscribe to the **whole** Zustand store in
+`App`, `MailApp`, `Sidebar`, `MessageList`, `CommandPalette`,
+`NotificationToasts`, the WebSocket hook and `ConversationMessage`. Every
+`set()` - a toast, a sync counter, a sidebar width - therefore re-rendered all
+of them, and because the component tree had no memo boundaries that cascaded
+into every visible list row and open message. Each of those sites now selects
+only the fields it reads, so a change re-renders the components that use that
+field and nothing else.
+
+`MailApp`, `MessageList`, `Sidebar`, `CommandPalette` and the mail-list row
+components (`ThreadRow`, `ThreadChildRow`, `MessageRow`) are wrapped in
+`React.memo`. Row handlers are passed as stable callbacks backed by refs that
+always hold the latest implementation, so a parent render that does not change
+a row's data no longer invalidates every row. In `MessageList`, the folder
+search results, the GTD tab unread badges, the archive view key and the bulk
+selection sets are memoized instead of being recomputed on every render.
+
+### Impact
+
+- No behaviour change: the same values are read and the same handlers run.
+- Typing in the search box, opening a message or receiving a notification no
+  longer re-renders unaffected rows or sibling panels.
+- Known safe limitation: the list still renders every message of the loaded
+  page; this change only removes wasted re-renders. Windowing/virtualization of
+  the mail list is a separate follow-up.
+
+### Validation
+
+- New render-count tests in `MessageList.performance.test.tsx`: an unrelated
+  store field (`rightSidebarWidth`) produces no `MessageList` commit and no row
+  render; a field the shell reads (`notifications`) re-renders the shell but not
+  the memoized rows; toggling a row prop still re-renders rows (positive
+  control).
+- `npx tsc --noEmit`, ESLint on the touched files and the full frontend suite
+  (4064 tests) pass; the production build succeeds.

@@ -32,7 +32,12 @@ function McpLandingHome() {
 }
 
 export default function App() {
-  const { user, setUser, loadPreferences, isLocked, setLocked, authEpoch } = useStore();
+  const user = useStore((s) => s.user);
+  const setUser = useStore((s) => s.setUser);
+  const loadPreferences = useStore((s) => s.loadPreferences);
+  const isLocked = useStore((s) => s.isLocked);
+  const setLocked = useStore((s) => s.setLocked);
+  const authEpoch = useStore((s) => s.authEpoch);
   const [checking, setChecking] = useState(true);
   // Captured once: the confirmation component clears the query string on mount.
   const [recoveryEmailToken] = useState(() => new URLSearchParams(window.location.search).get('recovery_email_token'));

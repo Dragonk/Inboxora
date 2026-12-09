@@ -195,7 +195,12 @@ interface ConversationMessageProps {
 export default function ConversationMessage({ conversationId, message, selectedCopyId, selectedAccountId, accounts, expanded, onToggle, body, status, onLoadBody, onRemoteImages, onReply, onActionComplete, onSetRead, onSetStarred, onInitialBodyLayout }: ConversationMessageProps) {
   const { t } = useTranslation();
   const isMobile = useMobile();
-  const { replyDefault, aiActions, setShowAdmin, setAdminTab, blockRemoteImages, imageWhitelist } = useStore();
+  const replyDefault = useStore((s) => s.replyDefault);
+  const aiActions = useStore((s) => s.aiActions);
+  const setShowAdmin = useStore((s) => s.setShowAdmin);
+  const setAdminTab = useStore((s) => s.setAdminTab);
+  const blockRemoteImages = useStore((s) => s.blockRemoteImages);
+  const imageWhitelist = useStore((s) => s.imageWhitelist);
   const copy = conversationCopyView(preferredAccountCopy(message, selectedAccountId, selectedCopyId));
   const messageSubject = text(message.subject);
   const messageDate = timestamp(message.messageDate);

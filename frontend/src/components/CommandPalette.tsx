@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
@@ -81,10 +81,17 @@ function buildActions({ t, openCompose, setSelectedAccount, setShowAdmin, setAdm
   return actions;
 }
 
-export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
+function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const { t } = useTranslation();
   const isMobile = useMobile();
-  const { openCompose, setSelectedAccount, setShowAdmin, setAdminTab, theme, setTheme, accounts, selectedAccountId } = useStore();
+  const openCompose = useStore((s) => s.openCompose);
+  const setSelectedAccount = useStore((s) => s.setSelectedAccount);
+  const setShowAdmin = useStore((s) => s.setShowAdmin);
+  const setAdminTab = useStore((s) => s.setAdminTab);
+  const theme = useStore((s) => s.theme);
+  const setTheme = useStore((s) => s.setTheme);
+  const accounts = useStore((s) => s.accounts);
+  const selectedAccountId = useStore((s) => s.selectedAccountId);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const [listScrolled, setListScrolled] = useState(false);
@@ -243,3 +250,5 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
     </div>
   );
 }
+
+export default memo(CommandPalette);
