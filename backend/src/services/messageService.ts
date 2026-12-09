@@ -13,7 +13,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
     accountIds: scopedAccountIds,
     resolvedAccountId,
   } = resolveAccountScope(accountsResult.rows, accountId);
-  if (!scopedAccountIds.length) return { messages: [], total: 0 };
+  if (!scopedAccountIds.length) return { messages: [], total: 0, hasMore: false };
 
   let whereConditions = ['m.is_deleted = false', visiblePhysicalMessageSql];
   const values = [];
@@ -84,12 +84,12 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
   const safeOffset = Math.max(Number(offset) || 0, 0);
 
   const isThreaded = threaded === 'true' || threaded === true;
-  let total: number | null = null;
-  if (!isThreaded) {
+  let total: number | undefined;
+  if (!isThreaded && safeOffset === 0) {
     // The cached folder counters count only the legacy primary `folder`, while the membership predicate above can
-    // add a message to another projected label. Count from the same predicate so pagination and the returned total
-    // describe the same set (MAIL-02); this is intentionally scoped to the query, not a destructive rewrite of the
-    // existing counters.
+    // add a message to another projected label. Count from the same set-based predicate so pagination and the
+    // returned total describe the same set (MAIL-02); this is intentionally scoped to the query, not a destructive
+    // rewrite of the existing counters. Later pages derive hasMore from the extra row instead of paying this.
     const countValues = [...values];
     const r = await query<{ n: number }>(
       `SELECT COUNT(*)::int AS n FROM messages m WHERE ${setWhere}`,
@@ -112,9 +112,13 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
     // Expansion and its badge count physical messages across all folders. RFC
     // Message-ID is a conversation hint, never proof of provider object identity.
     // Filtered unread_count still describes this folder/category/unread view.
+    // paged_threads asks for one thread beyond the page: every thread yields
+    // exactly one representative row (rn = 1), so the extra row is the hasMore
+    // signal without a second aggregate over the whole mailbox.
     const threadResult = await query(`
       WITH paged_threads AS (
-        SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket
+        SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket,
+               ROW_NUMBER() OVER (ORDER BY MAX(m.date) DESC, m.account_id, ${effectiveThreadExpr}) AS page_rank
         FROM messages m
         WHERE ${setWhere}
         GROUP BY m.account_id, ${effectiveThreadExpr}
@@ -124,7 +128,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
       physical_messages AS MATERIALIZED (
         SELECT m.id, m.uid, ${displayFolderExpr} AS folder, m.message_id,
                ${threadIdentityExpr} AS thread_id,
-               m.thread_key,
+               m.thread_key, pt.page_rank,
                m.subject, m.from_name, m.from_email,
                m.to_addresses, m.cc_addresses, m.draft_bcc_addresses, m.draft_uid_validity::text AS draft_uid_validity, m.draft_alias_id, m.draft_in_reply_to, m.draft_references, m.draft_composition, m.reply_to, m.in_reply_to,
                m.date, m.snippet, m.is_read, m.is_starred,
@@ -189,33 +193,64 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
              category, spam_verdict, spam_score_ml, spam_score_blended, list_unsubscribe, list_unsubscribe_post, delivery_addresses,
              message_count, display_message_count, unread_count,
              thread_has_contact_photo AS has_contact_photo,
-             latest_from_email, latest_from_name
+             latest_from_email, latest_from_name, page_rank
       FROM ranked
       WHERE rn = 1
       ORDER BY date DESC NULLS LAST, id DESC
-    `, [...filterValues, threadAccountParam, safeLimit, safeOffset]);
+    `, [...filterValues, threadAccountParam, safeLimit + 1, safeOffset]);
 
-    const threadCountResult = await query(`
-      SELECT COUNT(*)::int AS total
-      FROM (
-        SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket
-        FROM messages m
-        WHERE ${setWhere}
-        GROUP BY m.account_id, ${effectiveThreadExpr}
-      ) counted_threads
-    `, filterValues);
+    // The exact thread COUNT feeds the header and the paginated footer, which only
+    // need it on the first page; every later page knows from the extra paged thread
+    // whether another page exists. Re-running the grouped aggregate per offset page
+    // cost ~1.5 s on a 300k-message mailbox without changing what the user sees.
+    let threadTotal: number | undefined;
+    if (safeOffset === 0) {
+      const threadCountResult = await query<{ total: number }>(`
+        SELECT COUNT(*)::int AS total
+        FROM (
+          SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket
+          FROM messages m
+          WHERE ${setWhere}
+          GROUP BY m.account_id, ${effectiveThreadExpr}
+        ) counted_threads
+      `, filterValues);
+      threadTotal = threadCountResult.rows[0]?.total ?? 0;
+    }
 
+    // paged_threads asks for one thread beyond the page, so the extra rank is the
+    // hasMore signal. Trimming by `page_rank` (paged_threads' own order) rather
+    // than by the final row order keeps a page exact when several threads share
+    // the same newest date and the representative ORDER BY (date, id) breaks the
+    // tie differently.
+    const pageEnd = safeOffset + safeLimit;
+    const threadRows = threadResult.rows as Array<Record<string, unknown> & { page_rank?: number | string }>;
+    const rowsHaveRank = threadRows.length > 0 && threadRows.every(row => row.page_rank !== undefined);
+    const hasMore = rowsHaveRank
+      ? threadRows.some(row => Number(row.page_rank) > pageEnd)
+      : threadRows.length > safeLimit;
+    const messages = rowsHaveRank
+      ? threadRows
+        .filter(row => Number(row.page_rank) <= pageEnd)
+        .map(row => {
+          const copy = { ...row };
+          delete copy.page_rank;
+          return copy;
+        })
+      : threadRows.slice(0, safeLimit);
     return {
-      messages: threadResult.rows,
-      total: threadCountResult.rows[0]?.total ?? 0,
+      messages,
+      total: threadTotal,
+      hasMore,
       threaded: true,
       resolvedAccountId,
     };
   }
 
+  // The exact total is only needed for the first page (header and paginated
+  // footer); it was computed above with the set-based membership predicate.
   const limitParam  = p;
   const offsetParam = p + 1;
-  values.push(safeLimit, safeOffset);
+  values.push(safeLimit + 1, safeOffset);
 
   // Select the page before fetching wide message metadata or contact photos.
   // Label membership must not make a 50-row view hydrate an entire inbox.
@@ -246,9 +281,11 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
     ORDER BY m.date DESC NULLS LAST, m.id DESC
   `, values);
 
+  const hasMore = result.rows.length > safeLimit;
   return {
-    messages: result.rows,
-    total: total ?? 0,
+    messages: hasMore ? result.rows.slice(0, safeLimit) : result.rows,
+    total,
+    hasMore,
     resolvedAccountId,
   };
 }

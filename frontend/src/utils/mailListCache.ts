@@ -1,6 +1,6 @@
 import type { StoreMessageRow } from '../store/index.ts';
 
-export interface MailListSnapshot { messages: StoreMessageRow[]; total: number }
+export interface MailListSnapshot { messages: StoreMessageRow[]; total?: number; hasMore?: boolean }
 type Params = Record<string, string | number | boolean | null | undefined>;
 type Ticket = { key: string; epoch: number; revision: number; request: number; accountId: string | null };
 
@@ -62,9 +62,17 @@ export function createMailListCache({ maxEntries = 8, maxRows = 1000, maxAgeMs =
       if (!ticket || ticket.epoch !== epoch || ticket.revision !== revision || latest.get(ticket.key)?.request !== ticket.request) return;
       latest.delete(ticket.key);
       if (!value || value.messages.length > maxRows) return;
+      // A later page (or a partial response) has no exact total; keep the last
+      // known one for this scope instead of erasing it from the cached snapshot.
+      const previous = entries.get(ticket.key)?.value;
+      const merged = previous === undefined ? value : {
+        ...value,
+        total: value.total ?? previous.total,
+        hasMore: value.hasMore ?? previous.hasMore,
+      };
       remove(ticket.key);
-      entries.set(ticket.key, { value, at: now(), accountId: ticket.accountId });
-      rowCount += value.messages.length;
+      entries.set(ticket.key, { value: merged, at: now(), accountId: ticket.accountId });
+      rowCount += merged.messages.length;
       while (entries.size > maxEntries || rowCount > maxRows) {
         const oldest = entries.keys().next().value;
         if (oldest === undefined) break;

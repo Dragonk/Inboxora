@@ -59,7 +59,9 @@ test('remote collection deletion is explicitly confirmed and never detaches the 
 
 test('only the collection management view requests live deletion capabilities', async () => {
   const contacts = await read('ContactsPage.tsx');
-  assert.match(contacts, /api.addressBooks.list\(\{ includeDeletionCapabilities: settingsOnly \|\| booksManagerOpen \}\)/);
+  const bookSources = await read('useContactsBookSources.ts');
+  assert.match(contacts, /includeDeletionCapabilities: settingsOnly \|\| booksManagerOpen/);
+  assert.match(bookSources, /api.addressBooks.list\(\{ includeDeletionCapabilities \}\)/);
   const calendars = await read('CalendarSettingsManager.tsx');
   assert.match(calendars, /api.calendar.listCalendars\(\{ includeDeletionCapabilities: true \}\)/);
   assert.match(calendars, /intent.response.state === 'outcome_unknown'/);
