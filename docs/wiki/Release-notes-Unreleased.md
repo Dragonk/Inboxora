@@ -663,3 +663,43 @@ and are reset on restart.
 - Unit tests cover transaction-client timing (elapsed milliseconds recorded only
   after settlement) and full pool-wait aggregation/reset.
 - `tsc --noEmit` and ESLint on the touched files pass; the backend suite passes.
+## Microsoft Graph page ingest batching
+
+A Microsoft Graph mail delta page used to do its bookkeeping one message at a
+time: a location read, a SAVEPOINT, the upsert, the header update, a legacy
+binding lookup and a pending-removal delete for every message (roughly seven
+statements each, about 1400 for a 200-message page). The page now reads each of
+those once: one location read for every identity on the page (including the
+move-receipt projection), one read of the compatibility UIDs of the folder, one
+upsert per message with the header hydration folded in, one legacy-binding
+candidate join and one pending-removal delete. UID collisions are resolved from
+the folder read before the insert, so the ordinary insert needs no SAVEPOINT.
+The projection of a page into the conversation engine also runs in one
+SERIALIZABLE transaction under the existing per-account serialize key, with a
+SAVEPOINT per row, instead of one serialized transaction and commit per message;
+a row that fails is rolled back alone and recorded by the same failure
+bookkeeping, and if the page transaction itself cannot commit the single-row
+path runs instead.
+
+### Impact
+
+- No identity, threading or visibility rule changed: the same rows are written
+  with the same provider identity, flags, UID selection, legacy bindings and
+  tombstone ordering as before.
+- No migration or configuration change. Existing Graph accounts pick the
+  batching up on their next sync.
+
+### Validation
+
+- `graphMailSync.pageBatching.test.ts` counts the statements of a 200-message
+  page with a fake client (205, against roughly 1400 before) and pins one
+  location read, one UID read, one binding join, one pending-removal delete and
+  no SAVEPOINT on the ordinary path.
+- `conversationRowIngest.batch.test.ts` proves one transaction per page under
+  the per-account key, a SAVEPOINT per row with the failed row rolled back
+  alone, and the single-row fallback when the page transaction cannot commit.
+- `graphMailSync.integration.test.ts` compares the final messages, logical
+  messages and conversation copies of the batched page against the old per-row
+  loop on a real PostgreSQL 16 database; the Graph integration suites (46
+  tests) pass.
+>>>>>>> 58d23d9b (perf(graph): batch page ingest and conversation projection)
