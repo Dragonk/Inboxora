@@ -76,6 +76,15 @@ describe('bounded navigation snapshots', () => {
     assert.equal(cache.get(params, 1), value);
     time = 10; assert.equal(cache.get(params, 1), undefined);
   });
+  it('keeps a previously known total when a later snapshot for the scope has none', () => {
+    const cache = createMailListCache();
+    cache.finish(cache.begin(params, 1), { messages: [{ id: 'first', account_id: 'a' }], total: 42, hasMore: true });
+    cache.finish(cache.begin(params, 1), { messages: [{ id: 'second', account_id: 'a' }], hasMore: false });
+    const cached = cache.get(params, 1);
+    assert.equal(cached?.total, 42);
+    assert.equal(cached?.hasMore, false);
+    assert.deepEqual(cached?.messages.map(row => row.id), ['second']);
+  });
 });
 
 describe('account-scoped invalidation fences', () => {
