@@ -663,6 +663,68 @@ and are reset on restart.
 - Unit tests cover transaction-client timing (elapsed milliseconds recorded only
   after settlement) and full pool-wait aggregation/reset.
 - `tsc --noEmit` and ESLint on the touched files pass; the backend suite passes.
+
+## Mail flag worker throughput and counter maintenance
+
+The durable worker that confirms read/star changes used to process one global
+FIFO: 25 intents every 15 seconds, one at a time, and every confirmed intent
+recounted the whole folder and emitted three WebSocket broadcasts per message.
+A 500-message bulk action therefore left 475 intents queued and starved every
+other account, while connected clients received hundreds of redundant events.
+
+Dispatch is now bounded but parallel: 6 intents at once globally, with at most
+2 per IMAP account (the account's two pooled connections) and 4 per Graph/Gmail
+account, and due intents are picked round-robin across accounts so one bulk
+action cannot take every slot. The per-account advisory-lock ordering and the
+journal-before-network rule are unchanged: an intent is still persisted and
+claimed before any provider call, and the provider call still happens outside
+the final transaction.
+
+Folder unread counters are updated by a signed delta inside the transaction
+that confirms the intent rather than by a full recount afterwards. Star-only
+changes do not touch unread counts at all. To keep the cached counter honest, a
+touched folder is recounted from the `messages` table at most once per five
+minutes (immediately when a delta had to be clamped at zero), and any corrected
+drift is reported as `mail_flag_unread_reconciled`; a clamp is reported as
+`mail_flag_unread_clamp` with the dropped amount. Both appear in the existing
+diagnostics sync signals.
+
+Notifications are coalesced per account over 250 ms: one `message_flags` event
+carrying every changed message, one `sync_complete`, one `folders_synced` and
+one plugin section invalidation per batch. Sibling readback obligations are
+inserted with one set-based statement instead of one round trip per copy, and
+the Graph immutable-id preference is read once per connection per batch.
+
+### Operator impact
+
+- No configuration change and no migration. The worker keeps its 15-second
+  cadence and 25-intent tick; the work inside a tick is what is parallel now.
+- Provider load stays bounded by the same per-account limits as before (the
+  IMAP pool of two connections is not exceeded), while other accounts get their
+  turn in every tick.
+- Connected clients receive far fewer WebSocket events for bulk actions. The
+  payload of `message_flags` is unchanged (an array of changes).
+
+### Known limitations
+
+- The folder unread count is a cache. A delta can still be clamped if the cache
+  was already below the true value; the clamp is reported and triggers a
+  recount, but the count is repaired on that path rather than instantly for
+  every folder.
+- The periodic reconciliation only covers folders touched by a flag change.
+  Drift introduced by other code paths remains the responsibility of their own
+  sync/recount logic.
+
+### Validation
+
+- `mailFlagState.integration.test.ts` covers star-only changes not touching
+  unread counts, a 12-message bulk read producing one broadcast batch per
+  account with an exact final count, a delta clamped at zero with its
+  diagnostic, and reconciliation restoring a drifted count.
+- `mailFlagState.test.ts` covers the per-account caps (2 IMAP, 4 HTTP), the
+  global bound, stop handling and error propagation.
+- `tsc --noEmit` and ESLint on the touched files pass; the focused PostgreSQL
+  suites (`mailFlagState`, `imapManager.flags`, Graph and Gmail sync) pass.
 ## Microsoft Graph page ingest batching
 
 A Microsoft Graph mail delta page used to do its bookkeeping one message at a
