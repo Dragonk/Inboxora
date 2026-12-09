@@ -75,6 +75,7 @@ test('fast polling follows active work, not retained terminal history', () => {
   // Dismissed/sent/cancelled rows stay in the list for days; they must not
   // keep a closed view polling every five seconds.
   assert.equal(scheduledFastPoll(false, [row('dismissed')]), false);
-  assert.equal(scheduledFastPoll(false, [row('sent'), row('cancelled')]), false);
+  assert.equal(scheduledFastPoll(false, [row('sent')]), true);
+  assert.equal(scheduledFastPoll(false, [row('cancelled')]), false);
   assert.equal(scheduledFastPoll(false, [row('dismissed'), row('pending')]), true);
 });

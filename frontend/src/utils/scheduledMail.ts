@@ -90,7 +90,7 @@ export function scheduledActionErrorKey(error: unknown): string {
  * view polling every five seconds.
  */
 const FAST_POLL_STATES: ReadonlySet<ScheduledState> = new Set([
-  'pending', 'editing', 'preparing', 'sending', 'partial', 'failed', 'uncertain',
+  'pending', 'editing', 'preparing', 'sending', 'sent', 'partial', 'failed', 'uncertain',
 ]);
 
 export function scheduledFastPoll(

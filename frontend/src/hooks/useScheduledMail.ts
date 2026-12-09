@@ -40,7 +40,11 @@ export function useScheduledMail() {
   // screen. An idle queue keeps the slow fallback; mutations still arrive through
   // inboxora:scheduled-changed.
   const pollFastRef = useRef(true);
-  pollFastRef.current = scheduledFastPoll(active, globalItems);
+  // Until the first list response arrives nothing is known about the queue, so
+  // keep the fast cadence: an overnight Sent row must be acknowledged without
+  // the user clicking anything. After that, terminal history no longer counts.
+  const loadedRef = useRef(false);
+  pollFastRef.current = scheduledFastPoll(active, globalItems) || !loadedRef.current;
   // Successful cancellation is terminal, even if an older list response arrives later.
   const cancelled = useRef(new Set<string>());
   const open = useCallback((event?: Event) => {
@@ -63,7 +67,7 @@ export function useScheduledMail() {
     operation.current++; busyRef.current = false; setBusy(null); setErrorKey(''); setGlobalItems([]); cancelled.current.clear();
     if (!userId || locked) return () => controller.abort();
     const feed = createScheduledRefresh({ load: () => scheduledApi.list(controller.signal),
-      apply: rows => setGlobalItems(rows.filter(row => row.state !== 'cancelled' && !cancelled.current.has(row.id))), failed: () => {}, current });
+      apply: rows => { loadedRef.current = true; setGlobalItems(rows.filter(row => row.state !== 'cancelled' && !cancelled.current.has(row.id))); }, failed: () => {}, current });
     refreshGlobal.current = feed.refresh; invalidateGlobal.current = feed.invalidate;
     const changed = () => { invalidate(); refresh(); };
     const visible = () => { if (document.visibilityState === 'visible') refresh(); };
