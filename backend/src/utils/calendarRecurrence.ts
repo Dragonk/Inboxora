@@ -25,7 +25,11 @@ function wallClockMs(time: ICAL.Time): number {
   return Date.UTC(year, time.month - 1, time.day, time.hour || 0, time.minute || 0, time.second || 0);
 }
 
-export function calendarResources(raw: string): string[] {
+// Group a calendar document into one component per UID (a series and its
+// exceptions travel together, with the VTIMEZONE context they reference).
+// Returning components lets a caller that will parse them anyway reuse this
+// parse instead of serializing and parsing each group a second time.
+export function calendarResourceComponents(raw: string): ICAL.Component[] {
   const root = new ICAL.Component(ICAL.parse(raw));
   if (root.name !== 'vcalendar' || !/^END:VCALENDAR\s*$/im.test(raw)) throw new Error('Invalid calendar document');
   const groups = new Map<string | symbol, ICAL.Component[]>();
@@ -42,8 +46,12 @@ export function calendarResources(raw: string): string[] {
     calendar.addPropertyWithValue('version', '2.0');
     for (const zone of root.getAllSubcomponents('vtimezone')) calendar.addSubcomponent(new ICAL.Component(structuredClone(zone.toJSON())));
     for (const event of events) calendar.addSubcomponent(new ICAL.Component(structuredClone(event.toJSON())));
-    return calendar.toString();
+    return calendar;
   });
+}
+
+export function calendarResources(raw: string): string[] {
+  return calendarResourceComponents(raw).map(component => component.toString());
 }
 
 function dateOf(time: ICAL.Time, property: ICAL.Property | null | undefined, zoneFor?: ZoneResolver): Date | null {

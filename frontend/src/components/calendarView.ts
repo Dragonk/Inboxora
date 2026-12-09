@@ -94,9 +94,12 @@ export function centeredScrollLeft({ columnStart, columnWidth, viewportWidth, co
 
 export function agendaDays(events: CalendarViewEvent[] | null | undefined, anchor: Date): Array<{ day: Date; events: CalendarViewEvent[] }> {
   const { start, end } = monthRange(anchor);
+  // One parse-and-bucket pass for the whole month instead of filtering and
+  // re-sorting the full event list again for every day.
+  const resolve = createDayEventsResolver(events);
   const days: Array<{ day: Date; events: CalendarViewEvent[] }> = [];
   for (const day = new Date(start); day < end; day.setDate(day.getDate() + 1)) {
-    const entries = sortedDayEvents(events, day);
+    const entries = resolve(day);
     if (entries.length) days.push({ day: new Date(day), events: entries });
   }
   return days;

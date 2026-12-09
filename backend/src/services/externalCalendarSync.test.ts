@@ -1,4 +1,5 @@
 import { outlookCalendar } from '../test/fixtures/outlookCalendar.js';
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import type { DbQueryResult, DbRow } from './db.js';
@@ -97,8 +98,40 @@ describe('external calendar imports', () => {
     expect(query.mock.calls[2][1]).toEqual(['user-1', 'Holiday calendar', null, 'ical_url', 'source:source-1']);
     const eventInsert = queryCallContaining('INSERT INTO calendar_events');
     const staleDelete = queryCallContaining('DELETE FROM calendar_events');
-    expect(eventInsert[1]).toContain('event-1');
+    expect(eventInsert[0]).toContain('FROM unnest');
+    expect(eventInsert[1][2]).toEqual(['event-1']);
     expect(staleDelete[1]).toEqual(['calendar-1', ['event-1']]);
+  });
+
+  it('applies a multi-event snapshot as one set-based upsert with the same final rows', async () => {
+    const twoEvents = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:first\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nSUMMARY:First\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:second\r\nDTSTART:20260902T090000Z\r\nDTEND:20260902T100000Z\r\nSUMMARY:Second\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
+    configureQuery();
+    safeFetch.mockResolvedValue(successfulResponse(twoEvents));
+
+    expect(await syncCalendarSource('user-1', 'source-1')).toEqual({ ok: true, eventCount: 2 });
+
+    // One statement carries the whole snapshot instead of one round trip per event.
+    const inserts = query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO calendar_events'));
+    expect(inserts).toHaveLength(1);
+    const [sql, params] = queryCallContaining('INSERT INTO calendar_events');
+    expect(sql).toContain('FROM unnest($3::text[]');
+    const rows = (params[2] as string[]).map((uid, index) => ({
+      uid,
+      raw: (params[3] as string[])[index],
+      etag: (params[4] as string[])[index],
+      summary: (params[5] as string[])[index],
+      startsAt: (params[6] as Date[])[index],
+      endsAt: (params[7] as Date[])[index],
+      allDay: (params[8] as boolean[])[index],
+    }));
+    // The staged rows are exactly what the old per-event loop wrote for each event.
+    expect(rows.map(row => row.uid)).toEqual(['first', 'second']);
+    expect(rows.map(row => row.summary)).toEqual(['First', 'Second']);
+    expect(rows.map(row => row.etag)).toEqual(rows.map(row => createHash('sha256').update(String(row.raw)).digest('hex')));
+    expect(rows.map(row => row.startsAt.toISOString())).toEqual(['2026-09-01T09:00:00.000Z', '2026-09-02T09:00:00.000Z']);
+    expect(rows.map(row => row.endsAt.toISOString())).toEqual(['2026-09-01T10:00:00.000Z', '2026-09-02T10:00:00.000Z']);
+    expect(rows.map(row => row.allDay)).toEqual([false, false]);
+    expect(queryCallContaining('DELETE FROM calendar_events')[1]).toEqual(['calendar-1', ['first', 'second']]);
   });
 
   it('links the external collection to its source connection so write-back has something to enable', async () => {
@@ -134,9 +167,9 @@ describe('external calendar imports', () => {
     expect(await syncCalendarSource('user-1', 'source-1')).toEqual({ ok: true, eventCount: 1 });
     const inserted = queryCallContaining('INSERT INTO calendar_events');
     const startsAt = inserted[1][6];
-    expect(startsAt).toBeInstanceOf(Date);
-    if (!(startsAt instanceof Date)) throw new Error('Expected an event start date');
-    expect(startsAt.toISOString()).toBe('2026-09-10T07:00:00.000Z');
+    expect(startsAt).toEqual([expect.any(Date)]);
+    if (!Array.isArray(startsAt) || !(startsAt[0] instanceof Date)) throw new Error('Expected an event start date');
+    expect(startsAt[0].toISOString()).toBe('2026-09-10T07:00:00.000Z');
     expect(query.mock.calls.some(([sql]) => /UPDATE calendars|INSERT INTO calendars/.test(sql))).toBe(false);
   });
   it('imports a recurring VEVENT without discarding its VCALENDAR context or non-event siblings', async () => {
@@ -148,7 +181,9 @@ describe('external calendar imports', () => {
 
     expect(result).toEqual({ ok: true, eventCount: 1 });
     const eventInsert = queryCallContaining('INSERT INTO calendar_events');
-    const storedRaw = eventInsert[1][3];
+    const storedRaws = eventInsert[1][3];
+    if (!Array.isArray(storedRaws) || typeof storedRaws[0] !== 'string') throw new Error('Expected stored calendar resources');
+    const storedRaw = storedRaws[0];
     expect(storedRaw).toContain('BEGIN:VTIMEZONE');
     expect(storedRaw).toContain('RRULE:FREQ=WEEKLY;COUNT=4');
     expect(storedRaw).toContain('ATTENDEE;CN=Sam:mailto:sam@example.test');
@@ -170,7 +205,7 @@ describe('external calendar imports', () => {
 
     expect(result).toEqual({ ok: true, eventCount: 1 });
     const eventInsert = queryCallContaining('INSERT INTO calendar_events');
-    expect(eventInsert[1][3]).toContain('UID:cr-only\r');
+    expect((eventInsert[1][3] as string[])[0]).toContain('UID:cr-only\r');
   });
 
   it('imports an all-day DATE event without DTEND as a one-day event', async () => {
@@ -180,7 +215,10 @@ describe('external calendar imports', () => {
     const result = await syncCalendarSource('user-1', 'source-1');
     expect(result).toEqual({ ok: true, eventCount: 1 });
     const eventInsert = queryCallContaining('INSERT INTO calendar_events');
-    expect(eventInsert[1]).toEqual(expect.arrayContaining(['all-day-no-end', true, new Date('2026-09-01T00:00:00.000Z'), new Date('2026-09-02T00:00:00.000Z')]));
+    expect(eventInsert[1][2]).toEqual(['all-day-no-end']);
+    expect(eventInsert[1][6]).toEqual([new Date('2026-09-01T00:00:00.000Z')]);
+    expect(eventInsert[1][7]).toEqual([new Date('2026-09-02T00:00:00.000Z')]);
+    expect(eventInsert[1][8]).toEqual([true]);
   });
 
   it('keeps the prior projection when a non-empty ICS response has no supported events', async () => {
@@ -245,7 +283,9 @@ it('persists the full visible metadata on external synchronization', async () =>
   safeFetch.mockResolvedValue(successfulResponse(outlookCalendar('09', 'DESCRIPTION:Agenda\r\nLOCATION:Office\r\nURL:https://example.test/join\r\nORGANIZER:mailto:team@example.test\r\nATTENDEE:mailto:jane@example.test\r\n')));
   expect((await syncCalendarSource('user-1', 'source-1')).ok).toBe(true);
   const insert = queryCallContaining('INSERT INTO calendar_events');
-  expect(insert[1].slice(-5)).toEqual(['Agenda', 'Office', 'https://example.test/join', 'team@example.test', '["jane@example.test"]']);
+  expect(insert[1].slice(-5)).toEqual([
+    ['Agenda'], ['Office'], ['https://example.test/join'], ['team@example.test'], [JSON.stringify(['jane@example.test'])],
+  ]);
   expect(insert[0]).toContain('description = EXCLUDED.description');
 });
 

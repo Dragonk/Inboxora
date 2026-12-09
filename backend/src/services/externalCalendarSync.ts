@@ -1,4 +1,4 @@
-import { calendarResources } from '../utils/calendarRecurrence.js';
+import { calendarResourceComponents } from '../utils/calendarRecurrence.js';
 import { requireCompleteMultistatus, decodeDavCharRefs } from '../utils/davXml.js';
 // Pull-only external CalDAV/iCalendar import. Remote data is never modified and
 // failures are recorded per source so one unavailable server cannot block others.
@@ -48,7 +48,11 @@ const stopped = new Set<string>();
 const toArray = <T>(value: T | T[] | null | undefined): T[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
 const textOf = (value: unknown): string => typeof value === 'string' ? value : String((value as Record<string, unknown> | null | undefined)?.['#text'] ?? '');
 
-function calendarPayloads(raw: unknown): string[] {
+/** One calendar resource, with the component it was grouped from when one exists. */
+type CalendarComponent = ReturnType<typeof calendarResourceComponents>[number];
+type CalendarPayload = { raw: string; component: CalendarComponent | null };
+
+function calendarPayloads(raw: unknown): CalendarPayload[] {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new Error('Remote calendar did not contain any VEVENT components');
   }
@@ -59,9 +63,11 @@ function calendarPayloads(raw: unknown): string[] {
   // unrelated components (VTODO/VJOURNAL/VFREEBUSY) out of the event resource.
   const timeZoneBlocks = raw.match(new RegExp(`BEGIN:VTIMEZONE${lineBreak}[\\s\\S]*?END:VTIMEZONE`, 'gi')) || [];
   const context = timeZoneBlocks.length ? `${timeZoneBlocks.join('\r\n')}\r\n` : '';
-  try { return calendarResources(raw); } catch {
+  try {
+    return calendarResourceComponents(raw).map(component => ({ raw: component.toString(), component }));
+  } catch {
     if (!eventBlocks.length) throw new Error('Remote calendar contains an unsupported event');
-    return eventBlocks.map((block) => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\n${context}${block}\r\nEND:VCALENDAR\r\n`);
+    return eventBlocks.map((block) => ({ raw: `BEGIN:VCALENDAR\r\nVERSION:2.0\r\n${context}${block}\r\nEND:VCALENDAR\r\n`, component: null }));
   }
 }
 function propsOf(response: { propstat?: Record<string, unknown> | Array<Record<string, unknown>> }): Record<string, unknown> {
@@ -95,7 +101,7 @@ async function remoteFetch(source: ExternalCalendarSource, options: ExternalFetc
   return response.text();
 }
 
-async function fetchEvents(source: ExternalCalendarSource, policy: ExternalCalendarPolicy, signal: AbortSignal | null | undefined, secretSink?: string[]): Promise<{ payloads: string[]; sourceDocument: string | null }> {
+async function fetchEvents(source: ExternalCalendarSource, policy: ExternalCalendarPolicy, signal: AbortSignal | null | undefined, secretSink?: string[]): Promise<{ payloads: CalendarPayload[]; sourceDocument: string | null }> {
   if (source.kind === 'ical_url') {
     const sourceDocument = await remoteFetch(source, { headers: { Accept: 'text/calendar' } }, policy, signal, secretSink);
     return { payloads: calendarPayloads(sourceDocument), sourceDocument };
@@ -104,14 +110,14 @@ async function fetchEvents(source: ExternalCalendarSource, policy: ExternalCalen
   const rawXml = await remoteFetch(source, { method: 'REPORT', headers: { 'Content-Type': 'application/xml; charset=utf-8', Depth: '1' }, body }, policy, signal, secretSink);
   const xml = parser.parse(rawXml);
   requireCompleteMultistatus(rawXml, xml);
-  const payloads = [];
+  const payloads: CalendarPayload[] = [];
   const collectionUrl = normalizeDavCollectionUrl(String(decrypt(source.url) ?? ''));
   for (const response of toArray(xml?.multistatus?.response)) {
     const href = resolveDavHref(textOf(response.href), collectionUrl);
     if (!href.startsWith(collectionUrl) || href === collectionUrl) throw new Error('DAV calendar resource is outside the requested collection');
     const data = decodeDavCharRefs(textOf(propsOf(response)['calendar-data']));
     if (!textOf(response.href).trim() || !data.trim()) throw new Error('DAV server returned an incomplete calendar resource');
-    payloads.push(data);
+    payloads.push({ raw: data, component: null });
   }
   return { payloads, sourceDocument: null };
 }
@@ -185,8 +191,10 @@ async function syncSource(source: ExternalCalendarSource): Promise<{ ok: boolean
     }
     const { payloads, sourceDocument } = fetched;
     throwIfRemoved(state);
-    const parsedEvents = payloads.map((raw, index) => ({ raw, index, event: parseCalendarEvent(raw) }));
-    const events = parsedEvents.filter(({ event }) => event).map(({ event }) => event);
+    // The grouping parse is handed back to the normalizer instead of being
+    // serialized and parsed a second time for every event.
+    const parsedEvents = payloads.map((payload, index) => ({ raw: payload.raw, index, event: parseCalendarEvent(payload.raw, payload.component) }));
+    const events = parsedEvents.flatMap(({ event }) => event ? [event] : []);
     const skipped = parsedEvents.filter(({ event }) => !event).map(({ raw, index }) => {
       const uid = raw.match(/(?:^|\r\n|\n|\r)UID(?:;[^:]*)?:([^\r\n]*)/i)?.[1]?.trim() || `event-${index + 1}`;
       return { uid, reason: 'unsupported or malformed VEVENT' };
@@ -216,22 +224,42 @@ async function syncSource(source: ExternalCalendarSource): Promise<{ ok: boolean
           [source.id, sourceDocument],
         );
       }
-      const seen = [];
-      for (const event of events) {
-        if (!event) continue;
-        throwIfRemoved(state);
-        seen.push(event.uid);
-        const etag = crypto.createHash('sha256').update(event.raw).digest('hex');
+      const seen = events.map(event => event.uid);
+      throwIfRemoved(state);
+      // One statement cannot touch the same conflict target twice; the old
+      // loop kept the last event for a repeated UID, so stage exactly that one.
+      const staged = [...new Map(events.map(event => [event.uid, event])).values()];
+      // One set-based statement for the whole snapshot: the old loop paid a
+      // round trip and three trigger firings per event. Rows whose values are
+      // unchanged are still excluded by the same IS DISTINCT FROM predicate.
+      if (staged.length) {
         await client.query(
           `INSERT INTO calendar_events (calendar_id, user_id, uid, raw_ical, etag, summary, starts_at, ends_at, all_day, timezone, description, location, url, organizer, attendees)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)
+           SELECT $1, $2, e.uid, e.raw_ical, e.etag, e.summary, e.starts_at, e.ends_at, e.all_day, e.timezone, e.description, e.location, e.url, e.organizer, e.attendees::jsonb
+             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::timestamptz[], $8::timestamptz[], $9::boolean[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[], $15::text[])
+               AS e(uid, raw_ical, etag, summary, starts_at, ends_at, all_day, timezone, description, location, url, organizer, attendees)
            ON CONFLICT (calendar_id, uid, recurrence_id) DO UPDATE SET raw_ical = EXCLUDED.raw_ical,
              etag = EXCLUDED.etag, summary = EXCLUDED.summary, starts_at = EXCLUDED.starts_at, ends_at = EXCLUDED.ends_at,
              all_day = EXCLUDED.all_day, timezone = EXCLUDED.timezone, description = EXCLUDED.description,
              location = EXCLUDED.location, url = EXCLUDED.url, organizer = EXCLUDED.organizer, attendees = EXCLUDED.attendees, updated_at = NOW()
            WHERE (calendar_events.raw_ical, calendar_events.etag, calendar_events.summary, calendar_events.starts_at, calendar_events.ends_at, calendar_events.all_day, calendar_events.timezone, calendar_events.description, calendar_events.location, calendar_events.url, calendar_events.organizer, calendar_events.attendees)
              IS DISTINCT FROM (EXCLUDED.raw_ical, EXCLUDED.etag, EXCLUDED.summary, EXCLUDED.starts_at, EXCLUDED.ends_at, EXCLUDED.all_day, EXCLUDED.timezone, EXCLUDED.description, EXCLUDED.location, EXCLUDED.url, EXCLUDED.organizer, EXCLUDED.attendees)`,
-          [calendarId, source.user_id, event.uid, event.raw, etag, event.summary, event.startsAt, event.endsAt, event.allDay, event.timeZone, event.description, event.location, event.url, event.organizer, JSON.stringify(event.attendees)],
+          [
+            calendarId, source.user_id,
+            staged.map(event => event.uid),
+            staged.map(event => event.raw),
+            staged.map(event => crypto.createHash('sha256').update(event.raw).digest('hex')),
+            staged.map(event => event.summary),
+            staged.map(event => event.startsAt),
+            staged.map(event => event.endsAt),
+            staged.map(event => event.allDay),
+            staged.map(event => event.timeZone),
+            staged.map(event => event.description),
+            staged.map(event => event.location),
+            staged.map(event => event.url),
+            staged.map(event => event.organizer),
+            staged.map(event => JSON.stringify(event.attendees)),
+          ],
         );
       }
       throwIfRemoved(state);

@@ -104,6 +104,19 @@ describe('calendar page cancellation and render contract', () => {
     assert.match(source, /useMemo\(\(\) => createDayEventsResolver\(visibleEvents\), \[visibleEvents\]\)/);
     assert.doesNotMatch(source, /sortedDayEvents\(events, day\)/);
   });
+
+  it('contains dialog drafts and memoizes the grid inputs', () => {
+    // Keystrokes in the editor update its own draft; the page and both grids are
+    // memoized against stable inputs, so they are not dragged along.
+    assert.match(source, /const \[form, setForm\] = useState\(initialForm\)/);
+    assert.match(source, /const patch = await onSave\(form\)/);
+    assert.match(source, /const CalendarGrid = memo\(function CalendarGrid/);
+    assert.match(source, /const TimeGrid = memo\(function TimeGrid/);
+    assert.match(source, /const visibleEvents = useMemo\(/);
+    assert.match(source, /\[events, visibleCalendarIds\]\);/, 'the visibility filter is memoized');
+    assert.match(source, /const days = useMemo\(/);
+    assert.match(source, /const dayLayouts = useMemo\(\(\) => days\.map\(day =>/);
+  });
 });
 
 describe('backend partial-result contract', () => {
