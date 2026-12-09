@@ -192,26 +192,38 @@ type CardavContact = ReturnType<typeof contactFromVCard>;
 type CardavBook = { url: string; displayName: string };
 type CardavCredentials = { username: string; password: string; allowPrivate: boolean };
 
-/**
- * Whether a duplicate found in another book may be merged into by this pull (DAV-03).
- *
- * A local book is the user's own and another DAV book belongs to the same source, so the vCard's descriptive
- * fields can be applied to either. A Google or Microsoft contact is synchronized with its provider, and this pull
- * has no way to push the change back, so writing to it here would be an overwrite the other source then undoes.
- */
-function mergesIntoSource(ownerSource: string | null): boolean {
-  return ownerSource !== 'google' && ownerSource !== 'microsoft';
+function assertValidContactDates(contact: CardavContact): void {
+  if (contact.invalidDates.length || contact.invalidDateLabels.length) {
+    throw new Error('Remote CardDAV vCard contains an invalid contact date');
+  }
 }
 
-async function upsertCardavContact(client: PoolClient, bookId: string, userId: string, c: CardavContact): Promise<string | null> {
-  const etag = crypto.createHash('md5').update(c.vcard).digest('hex');
-  const inserted = await client.query<{ id: string }>(`
+/**
+ * Upsert every parsed card of one book in a single statement.
+ *
+ * The former loop issued one INSERT (plus a fallback SELECT when the
+ * IS DISTINCT FROM predicate suppressed the update) per card. Rows are staged
+ * through `unnest`, so the conflict handling and the no-op predicate are
+ * exactly the same, but the book pays one round trip and its triggers fire once
+ * per actually-changed row. Returns the local id of every card, including rows
+ * the predicate left untouched (read back with one query).
+ */
+async function upsertCardavContacts(client: PoolClient, bookId: string, userId: string, contacts: readonly CardavContact[]): Promise<Map<string, string>> {
+  const ids = new Map<string, string>();
+  if (!contacts.length) return ids;
+  const upserted = await client.query<{ id: string; uid: string }>(`
     INSERT INTO contacts (
       address_book_id, user_id, uid, vcard, etag,
       display_name, first_name, last_name, primary_email,
       emails, phones, organization, notes, birthday, anniversary, contact_dates, photo_data,
       title, role, nickname, urls, instant_messages, categories, addresses, is_auto
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,false)
+    )
+    SELECT $1, $2, c.uid, c.vcard, c.etag,
+      c.display_name, c.first_name, c.last_name, c.primary_email,
+      c.emails::jsonb, c.phones::jsonb, c.organization, c.notes, c.birthday::date, c.anniversary::date, c.contact_dates::jsonb, c.photo_data,
+      c.title, c.role, c.nickname, c.urls::jsonb, c.instant_messages::jsonb, c.categories::jsonb, c.addresses::jsonb, false
+    FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[], $15::text[], $16::text[], $17::text[], $18::text[], $19::text[], $20::text[], $21::text[], $22::text[], $23::text[], $24::text[])
+      AS c(uid, vcard, etag, display_name, first_name, last_name, primary_email, emails, phones, organization, notes, birthday, anniversary, contact_dates, photo_data, title, role, nickname, urls, instant_messages, categories, addresses)
     ON CONFLICT (address_book_id, uid) DO UPDATE SET
       vcard = EXCLUDED.vcard, etag = EXCLUDED.etag,
       display_name = EXCLUDED.display_name, first_name = EXCLUDED.first_name,
@@ -226,45 +238,68 @@ async function upsertCardavContact(client: PoolClient, bookId: string, userId: s
       photo_data = EXCLUDED.photo_data, updated_at = NOW()
     WHERE (contacts.vcard, contacts.etag, contacts.display_name, contacts.first_name, contacts.last_name, contacts.primary_email, contacts.emails, contacts.phones, contacts.organization, contacts.notes, contacts.birthday, contacts.anniversary, contacts.contact_dates, contacts.title, contacts.role, contacts.nickname, contacts.urls, contacts.instant_messages, contacts.categories, contacts.addresses, contacts.photo_data)
       IS DISTINCT FROM (EXCLUDED.vcard, EXCLUDED.etag, EXCLUDED.display_name, EXCLUDED.first_name, EXCLUDED.last_name, EXCLUDED.primary_email, EXCLUDED.emails, EXCLUDED.phones, EXCLUDED.organization, EXCLUDED.notes, EXCLUDED.birthday, EXCLUDED.anniversary, EXCLUDED.contact_dates, EXCLUDED.title, EXCLUDED.role, EXCLUDED.nickname, EXCLUDED.urls, EXCLUDED.instant_messages, EXCLUDED.categories, EXCLUDED.addresses, EXCLUDED.photo_data)
-    RETURNING id
+    RETURNING id, uid
   `, [
-    bookId, userId, c.uid, c.vcard, etag,
-    c.displayName, c.firstName, c.lastName, c.primaryEmail,
-    JSON.stringify(c.emails), JSON.stringify(c.phones),
-    c.organization, c.notes, c.birthday, c.anniversary, JSON.stringify(c.contactDates), c.photoData,
-    c.title, c.role, c.nickname, JSON.stringify(c.urls), JSON.stringify(c.instantMessages), JSON.stringify(c.categories), JSON.stringify(c.addresses),
+    bookId, userId,
+    contacts.map(c => c.uid), contacts.map(c => c.vcard), contacts.map(c => crypto.createHash('md5').update(c.vcard).digest('hex')),
+    contacts.map(c => c.displayName), contacts.map(c => c.firstName), contacts.map(c => c.lastName), contacts.map(c => c.primaryEmail),
+    contacts.map(c => JSON.stringify(c.emails)), contacts.map(c => JSON.stringify(c.phones)),
+    contacts.map(c => c.organization), contacts.map(c => c.notes), contacts.map(c => c.birthday), contacts.map(c => c.anniversary),
+    contacts.map(c => JSON.stringify(c.contactDates)), contacts.map(c => c.photoData),
+    contacts.map(c => c.title), contacts.map(c => c.role), contacts.map(c => c.nickname),
+    contacts.map(c => JSON.stringify(c.urls)), contacts.map(c => JSON.stringify(c.instantMessages)), contacts.map(c => JSON.stringify(c.categories)), contacts.map(c => JSON.stringify(c.addresses)),
   ]);
-  if (inserted.rows[0]) return inserted.rows[0].id;
-  const unchanged = await client.query<{ id: string }>(
-    'SELECT id FROM contacts WHERE address_book_id = $1 AND user_id = $2 AND uid = $3', [bookId, userId, c.uid]);
-  return unchanged.rows[0]?.id ?? null;
+  for (const row of upserted.rows) ids.set(row.uid, row.id);
+  const missing = contacts.map(c => c.uid).filter(uid => !ids.has(uid));
+  if (missing.length) {
+    // The ON CONFLICT predicate suppressed these updates; the rows already
+    // exist with exactly the staged values, so only their ids are needed.
+    const existing = await client.query<{ id: string; uid: string }>(
+      'SELECT id, uid FROM contacts WHERE address_book_id = $1 AND user_id = $2 AND uid = ANY($3::text[])',
+      [bookId, userId, missing],
+    );
+    for (const row of existing.rows) ids.set(row.uid, row.id);
+  }
+  return ids;
 }
 
 /**
- * Record where one card lives at its source, and the version it was read at (DAV-04).
+ * Record where one snapshot's cards live at their source, and the version they
+ * were read at (DAV-04), in one statement.
  *
  * The CardDAV write-back resolves a contact through this table; without the row it had to scan the whole address
  * book for the UID and could not present the ETag the source issued. The UID is the object identity — the same
  * value the writer looks up — so the row is keyed by it and re-written on every pull.
  */
-async function upsertCardavLink(client: PoolClient, input: {
+async function upsertCardavLinks(client: PoolClient, input: {
   userId: string;
   collectionId: string;
   collectionRemoteId: string;
-  uid: string;
-  localId: string;
-  href: string;
-  etag: string | null;
+  rows: Array<{ localId: string; uid: string; href: string; etag: string | null }>;
 }): Promise<void> {
+  if (!input.rows.length) return;
   await client.query(
     `INSERT INTO remote_object_links
        (user_id, collection_id, object_type, local_id, collection_remote_id, object_remote_id, remote_href, remote_version, status)
-     VALUES ($1,$2,'contact',$3,$4,$5,$6,$7,'active')
+     SELECT $1, $2, 'contact', l.local_id, $3, l.uid, l.href, l.etag, 'active'
+       FROM unnest($4::uuid[], $5::text[], $6::text[], $7::text[]) AS l(local_id, uid, href, etag)
      ON CONFLICT (collection_id, object_remote_id) DO UPDATE SET
        local_id = EXCLUDED.local_id, remote_href = EXCLUDED.remote_href,
        remote_version = EXCLUDED.remote_version, status = 'active', updated_at = NOW()`,
-    [input.userId, input.collectionId, input.localId, input.collectionRemoteId, input.uid, input.href, input.etag],
+    [input.userId, input.collectionId, input.collectionRemoteId,
+      input.rows.map(row => row.localId), input.rows.map(row => row.uid), input.rows.map(row => row.href), input.rows.map(row => row.etag)],
   );
+}
+
+/**
+ * Whether a duplicate found in another book may be merged into by this pull (DAV-03).
+ *
+ * A local book is the user's own and another DAV book belongs to the same source, so the vCard's descriptive
+ * fields can be applied to either. A Google or Microsoft contact is synchronized with its provider, and this pull
+ * has no way to push the change back, so writing to it here would be an overwrite the other source then undoes.
+ */
+function mergesIntoSource(ownerSource: string | null): boolean {
+  return ownerSource !== 'google' && ownerSource !== 'microsoft';
 }
 
 // Enrich an existing contact (in another book) with the vCard's descriptive
@@ -285,12 +320,17 @@ async function mergeIntoExisting(client: PoolClient, id: string, c: CardavContac
       JSON.stringify(c.urls), JSON.stringify(c.instantMessages), JSON.stringify(c.categories), JSON.stringify(c.addresses), c.vcard, etag]);
 }
 
+type StoredCardLink = {
+  uid: string;
+  local_id: string | null;
+  href: string | null;
+  remote_version: string | null;
+  contact_etag: string | null;
+  primary_email: string | null;
+};
+
 async function syncBook(userId: string, book: CardavBook, dupMode: string, creds: CardavCredentials, integrationId: string, sourceConnectionId: string, lease: CardavSourceLease, generation: string, missingBookIds: readonly string[] = []) {
   const rawCards = await fetchAddressBookCards({ ...book, ...creds });
-  const cards = rawCards.map(rc => contactFromVCard(rc.vcard, rc.href, rc.etag));
-  if (cards.some(card => card.invalidDates.length || card.invalidDateLabels.length)) {
-    throw new Error('Remote CardDAV vCard contains an invalid contact date');
-  }
   const discoveredAccess = await discoverDavWriteAccess({ ...book, ...creds });
   return withDavSourceProjection(userId, 'addressbook', integrationId, generation, async client => {
     await assertCardavSourceLease((sql, params) => client.query<{ ok: unknown }>(sql, params), userId, integrationId, lease);
@@ -307,6 +347,23 @@ async function syncBook(userId: string, book: CardavBook, dupMode: string, creds
         discoveredAccess: discoveredAccess ?? 'read_only',
         integrationId,
       }, client);
+
+    // The stored identity and version per card href, so a card whose content
+    // and remote ETag are unchanged is recognized before its vCard is parsed.
+    // Reading it inside the fenced transaction keeps it authoritative: the
+    // lease and the projection fence still guard every row written below.
+    const storedByHref = new Map<string, StoredCardLink>();
+    if (collectionId) {
+      const stored = await client.query<StoredCardLink>(
+        `SELECT l.object_remote_id AS uid, l.local_id, l.remote_href AS href, l.remote_version,
+                c.etag AS contact_etag, c.primary_email
+           FROM remote_object_links l
+           LEFT JOIN contacts c ON c.id = l.local_id AND c.address_book_id = $2 AND c.user_id = $3
+          WHERE l.collection_id = $1 AND l.object_type = 'contact' AND l.status = 'active'`,
+        [collectionId, bookId, userId],
+      );
+      for (const row of stored.rows) if (row.href) storedByHref.set(row.href, row);
+    }
 
     // Emails present in the user's OTHER books, for cross-book duplicate handling. The owning book's source comes
     // with it, because a contact that belongs to another provider must not be written by this pull (DAV-03).
@@ -327,7 +384,36 @@ async function syncBook(userId: string, book: CardavBook, dupMode: string, creds
     const seenInBook = new Set<string>();
     const toUpsert: CardavContact[] = [];
     const toMerge: Array<{ id: string; contact: CardavContact }> = []; // { id, contact }
-    for (const c of cards) {
+    const unchangedUids: string[] = [];
+    for (const rc of rawCards) {
+      const stored = collectionId ? storedByHref.get(rc.href) : undefined;
+      const duplicateStoredEmail = Boolean(stored?.primary_email) && seenInBook.has(String(stored?.primary_email));
+      if (stored?.primary_email) seenInBook.add(stored.primary_email);
+      // Same content and same source version as the row already stored: its
+      // parsed projection is already the stored one, so parsing it again can
+      // only reproduce it. Duplicate-email bookkeeping above still matches the
+      // old pass; a stored duplicate email falls through to the old mutate path.
+      if (stored?.local_id && !duplicateStoredEmail
+        && stored.contact_etag === crypto.createHash('md5').update(rc.vcard).digest('hex')
+        && (stored.remote_version ?? null) === (rc.etag ?? null)) {
+        const email = stored.primary_email;
+        if (email && dupMode !== 'separate' && otherEmail.has(email)) {
+          if (dupMode === 'skip') continue;
+          const owner = otherEmail.get(email);
+          // A merge overwrites the other book's contact, which is not
+          // idempotent if it changed since, so it still needs the parsed card.
+          if (owner && mergesIntoSource(owner.source)) {
+            const contact = contactFromVCard(rc.vcard, rc.href, rc.etag);
+            assertValidContactDates(contact);
+            toMerge.push({ id: owner.id, contact });
+            continue;
+          }
+        }
+        unchangedUids.push(stored.uid);
+        continue;
+      }
+      const c = contactFromVCard(rc.vcard, rc.href, rc.etag);
+      assertValidContactDates(c);
       // Avoid violating this book's (address_book_id, primary_email) uniqueness when
       // two cards in the same book share an email — keep the email on the first only.
       if (c.primaryEmail && seenInBook.has(c.primaryEmail)) c.primaryEmail = null;
@@ -348,7 +434,11 @@ async function syncBook(userId: string, book: CardavBook, dupMode: string, creds
       toUpsert.push(c);
     }
 
-    const presentUids = toUpsert.map(c => c.uid);
+    const presentUids = [...toUpsert.map(c => c.uid), ...unchangedUids];
+    // One statement cannot touch the same conflict target twice. The old loop
+    // wrote repeated UIDs one after another, so the last card won; stage
+    // exactly that one for each UID.
+    const staged = [...new Map(toUpsert.map(c => [c.uid, c])).values()];
     // DAV-04: the whole pull is applied in **one transaction**. The delete of rows the snapshot no longer lists
     // must happen before the upserts (a uid or email freed this round cannot then collide with an incoming card),
     // but it must not be visible without them either: a failure halfway used to leave the book missing rows until
@@ -358,17 +448,20 @@ async function syncBook(userId: string, book: CardavBook, dupMode: string, creds
       `DELETE FROM contacts WHERE address_book_id = $1 AND uid <> ALL($2::text[])`,
       [bookId, presentUids.length ? presentUids : ['']],
     );
-    for (const c of toUpsert) {
-      const localId = await upsertCardavContact(client, bookId, userId, c);
-      // DAV-04: the card's own address at the source and the version it was read at are recorded with it, so a
-      // write-back resolves the resource from a stored identity instead of scanning the book for the UID and
-      // hoping to find it. Without the collection link there is nothing to anchor them to, so they are skipped
-      // rather than written against an unknown collection.
-      if (collectionId && localId) {
-        await upsertCardavLink(client, {
-          userId, collectionId, collectionRemoteId: book.url, uid: c.uid, localId, href: c.href, etag: c.etag,
-        });
-      }
+    const localIds = await upsertCardavContacts(client, bookId, userId, staged);
+    if (collectionId) {
+      // DAV-04: each card's address at the source and the version it was read
+      // at are recorded with it, in one statement, so a write-back resolves the
+      // resource from a stored identity instead of scanning the book for the UID.
+      await upsertCardavLinks(client, {
+        userId,
+        collectionId,
+        collectionRemoteId: book.url,
+        rows: staged.flatMap(c => {
+          const localId = localIds.get(c.uid);
+          return localId ? [{ localId, uid: c.uid, href: c.href, etag: c.etag }] : [];
+        }),
+      });
     }
     for (const m of toMerge) await mergeIntoExisting(client, m.id, m.contact);
     if (collectionId) {

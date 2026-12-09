@@ -191,7 +191,9 @@ function parseDuration(value: string): number | null {
   return milliseconds > 0 ? milliseconds : null;
 }
 
-export function parseCalendarEvent(raw: unknown): ParsedICalendarEvent | null {
+// `parsedRoot` lets a caller that already parsed the document (for grouping,
+// for example) reuse that parse instead of paying for another one here.
+export function parseCalendarEvent(raw: unknown, parsedRoot: ICAL.Component | null = null): ParsedICalendarEvent | null {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 1024 * 1024) return null;
   const lines = unfoldICalendarLines(raw);
   const componentLines = lines.map((line) => line.toUpperCase());
@@ -201,13 +203,17 @@ export function parseCalendarEvent(raw: unknown): ParsedICalendarEvent | null {
   const end = componentLines.indexOf('END:VEVENT');
   if (starts.length > 1 && starts.length === ends.length) {
     try {
-      const root = new ICAL.Component(ICAL.parse(raw));
+      // The caller's component is never mutated: this branch removes exception
+      // components before normalizing the master.
+      const root = parsedRoot
+        ? new ICAL.Component(structuredClone(parsedRoot.toJSON()))
+        : new ICAL.Component(ICAL.parse(raw));
       const events = root.getAllSubcomponents('vevent');
       const uid = events[0]?.getFirstPropertyValue('uid');
       if (!uid || events.some(event => event.getFirstPropertyValue('uid') !== uid) || events.filter(event => !event.hasProperty('recurrence-id')).length > 1) return null;
       const master = events.find(event => !event.hasProperty('recurrence-id')) || events[0];
       for (const event of events) if (event !== master) root.removeSubcomponent(event);
-      const parsed = parseCalendarEvent(root.toString());
+      const parsed = parseCalendarEvent(root.toString(), root);
       return parsed && { ...parsed, raw };
     } catch { return null; }
   }
@@ -221,7 +227,7 @@ export function parseCalendarEvent(raw: unknown): ParsedICalendarEvent | null {
   }).map(propertyFromLine);
   if (rawProperties.some((property) => !property)) return null;
   const properties = rawProperties.filter((property): property is ICalProperty => property !== null);
-  const zoneFor = calendarZoneResolver(raw);
+  const zoneFor = calendarZoneResolver(raw, parsedRoot);
   // Recurrence, alarms, attendees and other standard properties remain in the
   // raw object for round-trip interoperability. The normalized row is the
   // base-event projection. Recurrence information is retained in the resource.

@@ -787,6 +787,51 @@ amplification on `messages`; the build took about 9 minutes for 300k messages.
 - `migrationIntegrity.test.ts` pins `0180` after `0179`, the `-- no-transaction`
   marker and the concurrent index statements.
 
+## DAV sync and calendar feed performance
+
+Three hot paths from the performance audit are now bounded or set-based. No sync
+semantics change: the same rows, conflicts, skipped events and ownership checks apply.
+
+- **Secret calendar feeds** expose a rolling window instead of every event ever
+  imported: one year in the past and two years in the future, plus every recurring
+  series (a series that started before the window can still have occurrences inside
+  it). A conditional request is answered from a validator built from the calendars'
+  sync versions and the window, so a `304` costs one aggregate read and never
+  selects or serializes an event. For a cache miss, the ICS body is unchanged for
+  events inside the window.
+- **External calendar sync** reuses the components already parsed for UID grouping
+  instead of serializing and parsing each event again, and writes the snapshot with
+  one `INSERT ... SELECT FROM unnest(...)` instead of one upsert per event (each of
+  which fired three triggers). The conflict clause and the "only write changed
+  values" predicate are the same; unsupported events are still skipped
+  individually and reported with the same warning.
+- **CardDAV sync** compares each card's stored content hash and remote ETag before
+  parsing it, so an unchanged card costs no vCard parse and no contact or link
+  write. Contacts and `remote_object_links` are written with one set-based
+  statement each, and the local ids are read back in one query. Source ownership,
+  the per-source lease and the projection fence still guard the same single
+  transaction.
+
+### Known safe limitations
+
+- The feed validator includes the window, so it changes at UTC midnight and a
+  client may re-download a feed once per day even when no calendar changed.
+- An unchanged CardDAV card is trusted from its stored hash and ETag; it is not
+  re-parsed on every pass. A card that duplicates another book's email is still
+  parsed when a merge would rewrite that other book's contact.
+- Events outside the feed window are no longer served by the subscription; a
+  client that needs older history should use the calendar UI.
+
+### Validation
+
+- The exact set-based SQL statements were run against a freshly migrated
+  PostgreSQL 16 database: repeated runs are no-ops, changed rows update, and the
+  feed window keeps recurring series while dropping old one-off events.
+- `carddavSync.test.ts`, `externalCalendarSync.test.ts` and `calendarFeed.test.ts`
+  were extended for the unchanged-card skip, the multi-row batch payloads and the
+  serialization-free `304`.
+- Full backend suite: 4725 passed, 827 skipped. `tsc --noEmit` and ESLint
+  (`--max-warnings 0`) pass.
 ## Performance diagnostics include transactions and pool waits
 
 The in-memory performance baseline used by the diagnostics report previously

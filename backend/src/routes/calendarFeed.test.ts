@@ -2,11 +2,15 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { listeningPort } from '../test/net.js';
 import type { Server } from 'node:http';
 import type { DbQueryResult, DbRow, query as queryContract } from '../services/db.js';
-import { createHash } from 'crypto';
 
 const { query } = vi.hoisted(() => ({ query: vi.fn<typeof queryContract>() }));
 vi.mock('../services/db.js', () => ({ query }));
 vi.mock('../middleware/auth.js', () => ({ requireAuth: (req: { headers: Record<string, string>; session?: { userId?: string } }, _res: unknown, next: () => void) => { req.session = { userId: 'owner-1' }; next(); } }));
+// Spy on the serializer while keeping its real output: a 304 must not call it.
+vi.mock('../services/calendarFeed.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../services/calendarFeed.js')>();
+  return { ...actual, serializeCalendarFeed: vi.fn(actual.serializeCalendarFeed) };
+});
 
 type CalendarFeedEventRow = DbRow & {
   calendar_ids?: string[];
@@ -66,6 +70,28 @@ function queryRows<T extends DbRow>(rows: T[]): DbQueryResult<T> {
 import express from 'express';
 import calendarFeedRouter from './calendarFeed.js';
 import { reset } from '../services/rateLimiter.js';
+import { serializeCalendarFeed } from '../services/calendarFeed.js';
+
+type CalendarState = Array<[string, string, string]>;
+
+/** The aggregate feed read is one query; event rows only exist for a cache miss. */
+function mockFeedQueries(eventRows: CalendarFeedEventRow[], state: CalendarState = [['cal-1', '1', 'Personal']]) {
+  query.mockImplementation(async (sql: string) => {
+    if (sql.includes('FROM calendar_secret_feeds f')) {
+      return queryRows<DbRow>([{ id: 'feed-1', calendar_ids: ['cal-1'], owner_user_id: 'owner-1', calendar_state: state }]);
+    }
+    if (sql.includes('LEFT JOIN calendar_events')) return queryRows(eventRows);
+    return queryRows([]);
+  });
+}
+
+function eventQueryCall(): [string, unknown[]] {
+  const call = query.mock.calls.find(([sql]) => String(sql).includes('LEFT JOIN calendar_events'));
+  if (!call) throw new Error('Expected the event query');
+  const [sql, params] = call;
+  if (typeof sql !== 'string' || !Array.isArray(params)) throw new Error('Expected SQL text and parameters');
+  return [sql, params];
+}
 
 let server: Server;
 let base = '';
@@ -79,13 +105,14 @@ beforeAll(async () => {
 afterAll(() => new Promise(resolve => server.close(resolve)));
 beforeEach(async () => {
   query.mockReset();
+  vi.mocked(serializeCalendarFeed).mockClear();
   await reset('calendar-feed:::ffff:127.0.0.1');
 });
 
 describe('secret calendar feeds', () => {
   it('returns a private RFC calendar with security headers for a valid token', async () => {
     const rows: CalendarFeedEventRow[] = [{ calendar_ids: ['cal-1'], calendar_name: 'Personal', id: 'event-1', uid: 'uid-1', summary: 'Planning', starts_at: '2026-09-01T09:00:00.000Z', ends_at: '2026-09-01T10:00:00.000Z', all_day: false }];
-    query.mockResolvedValue(queryRows(rows));
+    mockFeedQueries(rows);
     const responses = await Promise.all(Array.from({ length: 30 }, () => fetch(`${base}/calendar/feeds/${'a'.repeat(43)}.ics`)));
     expect(responses.every(response => response.status === 200)).toBe(true);
     const body = await responses[29].text();
@@ -127,8 +154,12 @@ describe('secret calendar feeds', () => {
   it('returns the non-enumerating response when a feed is revoked', async () => {
     let revoked = false;
     query.mockImplementation(async (sql: string) => {
-      if (sql.includes('SELECT f.calendar_ids')) {
-        const rows: CalendarFeedEventRow[] = revoked ? [] : [{ calendar_name: 'Personal', id: 'event-1', uid: 'uid-1', summary: 'Planning', starts_at: '2026-09-01T09:00:00.000Z', ends_at: '2026-09-01T10:00:00.000Z', all_day: false }];
+      if (sql.includes('FROM calendar_secret_feeds f')) {
+        const rows: DbRow[] = revoked ? [] : [{ id: 'feed-1', calendar_ids: ['cal-1'], owner_user_id: 'owner-1', calendar_state: [['cal-1', '1', 'Personal']] }];
+        return queryRows(rows);
+      }
+      if (sql.includes('LEFT JOIN calendar_events')) {
+        const rows: CalendarFeedEventRow[] = [{ calendar_name: 'Personal', id: 'event-1', uid: 'uid-1', summary: 'Planning', starts_at: '2026-09-01T09:00:00.000Z', ends_at: '2026-09-01T10:00:00.000Z', all_day: false }];
         return queryRows(rows);
       }
       if (sql.startsWith('SELECT id, name FROM calendars')) return queryRows<CalendarRow>([{ id: 'cal-1', name: 'Personal' }]);
@@ -166,15 +197,47 @@ describe('secret calendar feeds', () => {
     expect(queryParameters(0)).toEqual(['feed-1', 'owner-1']);
   });
 
-  it('returns 304 for exact, weak, and wildcard validators using the exact body hash', async () => {
+  it('returns 304 for exact, weak, and wildcard validators without serializing the feed', async () => {
     const rows: CalendarFeedEventRow[] = [{ calendar_name: 'Personal', id: 'event-1', uid: 'uid-1', summary: 'Planning', starts_at: '2026-09-01T09:00:00.000Z', ends_at: '2026-09-01T10:00:00.000Z', all_day: false }];
-    query.mockResolvedValue(queryRows(rows));
-    const url = `${base}/calendar/feeds/${'a'.repeat(43)}.ics`; const first = await fetch(url); const body = await first.text(); const etag = first.headers.get('etag');
+    mockFeedQueries(rows);
+    const url = `${base}/calendar/feeds/${'a'.repeat(43)}.ics`;
+    const first = await fetch(url);
+    const body = await first.text();
+    const etag = first.headers.get('etag');
     if (etag === null) throw new Error('Calendar feed response must include an ETag');
-    expect(etag).toBe(`"${createHash('sha256').update(body).digest('hex')}"`);
-    expect((await fetch(url, { headers: { 'if-none-match': etag } })).status).toBe(304);
-    expect((await fetch(url, { headers: { 'if-none-match': `W/${etag}` } })).status).toBe(304);
-    expect((await fetch(url, { headers: { 'if-none-match': '*' } })).status).toBe(304);
+    expect(first.status).toBe(200);
+    expect(body).toContain('SUMMARY:Planning');
+    expect(vi.mocked(serializeCalendarFeed)).toHaveBeenCalledTimes(1);
+
+    vi.mocked(serializeCalendarFeed).mockClear();
+    const eventQueries = () => query.mock.calls.filter(([sql]) => String(sql).includes('LEFT JOIN calendar_events')).length;
+    const before = eventQueries();
+    for (const validator of [etag, `W/${etag}`, '*']) {
+      expect((await fetch(url, { headers: { 'if-none-match': validator } })).status).toBe(304);
+    }
+    // A 304 costs no event read and no serialization.
+    expect(vi.mocked(serializeCalendarFeed)).not.toHaveBeenCalled();
+    expect(eventQueries()).toBe(before);
+    // The validator is stable while the calendars do not change.
+    expect((await fetch(url)).headers.get('etag')).toBe(etag);
+  });
+
+  it('bounds the event query to the rolling window while retaining recurring series', async () => {
+    const rows: CalendarFeedEventRow[] = [{ calendar_name: 'Personal', id: 'event-1', uid: 'uid-1', summary: 'Planning', starts_at: '2026-09-01T09:00:00.000Z', ends_at: '2026-09-01T10:00:00.000Z', all_day: false }];
+    mockFeedQueries(rows);
+    expect((await fetch(`${base}/calendar/feeds/${'a'.repeat(43)}.ics`)).status).toBe(200);
+    const [sql, params] = eventQueryCall();
+    expect(sql).toContain('e.recurring OR (e.starts_at < $4 AND e.ends_at >= $3)');
+    const windowStart = params[2];
+    const windowEnd = params[3];
+    expect(windowStart).toBeInstanceOf(Date);
+    expect(windowEnd).toBeInstanceOf(Date);
+    if (!(windowStart instanceof Date) || !(windowEnd instanceof Date)) throw new Error('Expected window bounds');
+    const now = new Date();
+    expect(windowStart.getUTCFullYear()).toBe(now.getUTCFullYear() - 1);
+    expect(windowEnd.getUTCFullYear()).toBe(now.getUTCFullYear() + 2);
+    expect(params[0]).toEqual(['cal-1']);
+    expect(params[1]).toBe('owner-1');
   });
 
   it('rotates only an owned feed and returns the replacement secret once', async () => {
