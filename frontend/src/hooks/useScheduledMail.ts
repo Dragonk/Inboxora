@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
-import { scheduledApi, scheduledEditToDraft, scheduledActionErrorKey, type ScheduledSummary, type ScheduleSelection } from '../utils/scheduledMail.ts';
+import { scheduledApi, scheduledEditToDraft, scheduledActionErrorKey, scheduledFastPoll, type ScheduledSummary, type ScheduleSelection } from '../utils/scheduledMail.ts';
 import { createScheduledRefresh } from '../utils/scheduledRefresh.ts';
 import { mergeScheduledVisit } from '../utils/scheduledVisit.ts';
 
@@ -19,8 +19,7 @@ export function useScheduledMail() {
   const admin = useStore(state => state.showAdmin);
   const active = Boolean(userId && !locked && shown && !admin);
   const [globalItems, setGlobalItems] = useState<ScheduledSummary[]>([]);
-  const [items, setItems] = useState<ScheduledSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [items, setItems] = useState<ScheduledSummary[]>([]);  const [selectedId, setSelectedId] = useState<string | null>(null);
   const requestedId = useRef<string | null>(null);
   const [confirmation, setConfirmation] = useState<{ row: ScheduledSummary; kind: 'cancel' | 'dismiss' } | null>(null);
   const [picker, setPicker] = useState<ScheduledSummary | null>(null);
@@ -36,6 +35,16 @@ export function useScheduledMail() {
   const refreshGlobal = useRef(() => {});
   const invalidateGlobal = useRef(() => {});
   const operation = useRef(0);
+  // Fast polling is only useful while the queue has work (pending/undo rows are
+  // what the view and the session-expiry check need) or the Scheduled view is on
+  // screen. An idle queue keeps the slow fallback; mutations still arrive through
+  // inboxora:scheduled-changed.
+  const pollFastRef = useRef(true);
+  // Until the first list response arrives nothing is known about the queue, so
+  // keep the fast cadence: an overnight Sent row must be acknowledged without
+  // the user clicking anything. After that, terminal history no longer counts.
+  const loadedRef = useRef(false);
+  pollFastRef.current = scheduledFastPoll(active, globalItems) || !loadedRef.current;
   // Successful cancellation is terminal, even if an older list response arrives later.
   const cancelled = useRef(new Set<string>());
   const open = useCallback((event?: Event) => {
@@ -58,7 +67,7 @@ export function useScheduledMail() {
     operation.current++; busyRef.current = false; setBusy(null); setErrorKey(''); setGlobalItems([]); cancelled.current.clear();
     if (!userId || locked) return () => controller.abort();
     const feed = createScheduledRefresh({ load: () => scheduledApi.list(controller.signal),
-      apply: rows => setGlobalItems(rows.filter(row => row.state !== 'cancelled' && !cancelled.current.has(row.id))), failed: () => {}, current });
+      apply: rows => { loadedRef.current = true; setGlobalItems(rows.filter(row => row.state !== 'cancelled' && !cancelled.current.has(row.id))); }, failed: () => {}, current });
     refreshGlobal.current = feed.refresh; invalidateGlobal.current = feed.invalidate;
     const changed = () => { invalidate(); refresh(); };
     const visible = () => { if (document.visibilityState === 'visible') refresh(); };
@@ -67,7 +76,15 @@ export function useScheduledMail() {
     window.addEventListener('online', refresh); window.addEventListener('pageshow', refresh);
     document.addEventListener('visibilitychange', visible);
     feed.refresh();
-    const poll = window.setInterval(refresh, 5000);
+    // Keep the timer cheap but adaptive: while the queue has work (or its view is
+    // open) poll every tick as before; an idle queue only hits the network once a
+    // minute. Hidden tabs never poll.
+    let ticks = 0;
+    const poll = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      ticks += 1;
+      if (pollFastRef.current || ticks % 12 === 0) refresh();
+    }, 5000);
     const endSession = () => { controller.abort(); operation.current++; busyRef.current = false; };
     return () => {
       endSession();

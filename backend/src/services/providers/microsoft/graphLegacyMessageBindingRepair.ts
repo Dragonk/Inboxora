@@ -73,27 +73,54 @@ export async function repairExistingGraphLegacyMessageBindings(
   return result;
 }
 
-/** Execute one durable repair slice after a normal account sync, without touching its delta cursor. */
+/**
+ * Execute one durable repair slice after a normal account sync, without touching its delta cursor.
+ *
+ * A completed pass is skipped: otherwise every mail sync (the periodic one and every push hint) scans the
+ * account's message index inside a transaction forever. The account's transport generation is the re-open
+ * key, because a transport cutover is what can introduce new legacy rows; when nothing was ever scanned the
+ * completed state keeps a NULL checkpoint on purpose, since there is nothing to resume from. A late legacy
+ * insert (a buffered IMAP search can land after the cutover without touching the transport generation) is
+ * re-opened atomically by the insert trigger in migration 0178, which resets this state.
+ */
 export async function runGraphLegacyMessageBindingRepair(
   client: PoolClient,
   input: { userId: string; accountId: string; connectionId: string; limit?: number },
 ): Promise<GraphLegacyBindingRepairResult> {
+  const current = await client.query<{
+    checkpoint: string | null; status: string; generation: string | number; transport_generation: string | number;
+  }>(
+    `SELECT s.checkpoint, s.status, s.generation, a.transport_generation
+       FROM email_accounts a
+       LEFT JOIN graph_legacy_message_binding_repair_state s
+         ON s.account_id = a.id AND s.connection_id = $3 AND s.user_id = a.user_id
+      WHERE a.id = $1 AND a.user_id = $2`,
+    [input.accountId, input.userId, input.connectionId],
+  );
+  const existing = current.rows[0];
+  const generation = Number(existing?.transport_generation ?? 0);
+  if (existing?.status === 'complete' && Number(existing.generation) === generation) {
+    return {
+      bound: 0, needsReview: 0, missingNative: 0, failed: 0, scanned: 0, checkpoint: existing.checkpoint,
+    };
+  }
+
   const state = await client.query<{ checkpoint: string | null }>(
-    `INSERT INTO graph_legacy_message_binding_repair_state (user_id, account_id, connection_id)
-     VALUES ($1, $2, $3)
+    `INSERT INTO graph_legacy_message_binding_repair_state (user_id, account_id, connection_id, generation)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (account_id, connection_id) DO UPDATE SET updated_at = NOW()
      RETURNING checkpoint`,
-    [input.userId, input.accountId, input.connectionId],
+    [input.userId, input.accountId, input.connectionId, generation],
   );
   const result = await repairExistingGraphLegacyMessageBindings(client, { ...input, checkpoint: state.rows[0]?.checkpoint ?? null });
   const status = result.failed > 0 ? 'failed' : result.scanned === 0 ? 'complete' : 'pending';
   await client.query(
     `UPDATE graph_legacy_message_binding_repair_state
-        SET checkpoint = $3, status = $4, bound_count = bound_count + $5,
+        SET checkpoint = $3, status = $4, generation = $10, bound_count = bound_count + $5,
             needs_review_count = needs_review_count + $6, missing_native_count = missing_native_count + $7,
             failed_count = failed_count + $8, last_run_at = NOW(), updated_at = NOW()
       WHERE account_id = $1 AND connection_id = $2 AND user_id = $9`,
-    [input.accountId, input.connectionId, result.checkpoint, status, result.bound, result.needsReview, result.missingNative, result.failed, input.userId],
+    [input.accountId, input.connectionId, result.checkpoint, status, result.bound, result.needsReview, result.missingNative, result.failed, input.userId, generation],
   );
   return result;
 }

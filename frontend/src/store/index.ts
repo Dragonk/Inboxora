@@ -38,7 +38,7 @@ import {
 } from './folderOrder.ts';
 import { removeThreadCacheEntry } from '../utils/threadedArchive.ts';
 import { DEFAULT_CALENDAR_PREFERENCES, normalizeCalendarWorkDays, normalizeCalendarWorkTime } from '../utils/calendarPreferences.ts';
-import i18n from '../i18n.ts';
+import { changeLanguage } from '../i18n.ts';
 import { setAuthEpoch } from '../utils/authEpoch.ts';
 
 /** A message row as the store holds it. */
@@ -1271,7 +1271,7 @@ export const useStore = create<StoreState>()((set, get) => ({
   setLanguage: (lng: string) =>{
     localStorage.setItem('mailflow_language', lng);
     set({ language: lng });
-    i18n.changeLanguage(lng);
+    void changeLanguage(lng);
     schedulePrefSave({ language: lng });
   },
 
@@ -1956,7 +1956,7 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (prefs.language) {
         localStorage.setItem('mailflow_language', prefs.language);
         set({ language: prefs.language });
-        i18n.changeLanguage(prefs.language);
+        void changeLanguage(prefs.language);
       }
       if (prefs.calendarWeekStartsOn === 0 || prefs.calendarWeekStartsOn === 1) {
         set({ calendarWeekStartsOn: prefs.calendarWeekStartsOn });

@@ -47,6 +47,9 @@ vi.mock('../index.js', () => ({
 }));
 vi.mock('../services/providerMailFlagWrite.js', async importOriginal => ({ ...await importOriginal<typeof import('../services/providerMailFlagWrite.js')>(), pushProviderMessageFlag: mocks.pushFlag, pushProviderMessageFlags: async (inputs: Array<{messageId:string}>) => Promise.all(inputs.map(async input => ({id:input.messageId,...await mocks.pushFlag(input)}))) }));
 vi.mock('../services/providerMutationService.js', () => ({ runProviderMutation: mocks.runProviderMutation }));
+// The id form is not what this suite exercises; resolving it through the real service would
+// consume the sequenced account/message rows these route tests arrange.
+vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({ immutableIdsEnabled: vi.fn(async () => true) }));
 // SQL and rollback behavior are exercised with PostgreSQL in
 // graphMailContinuity.integration.test.ts. These route tests keep the real
 // Graph mover and assert its transaction/projector boundary explicitly.
