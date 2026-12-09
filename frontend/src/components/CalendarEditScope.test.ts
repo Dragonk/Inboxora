@@ -17,7 +17,7 @@ test('the event editor offers all three series scopes', async () => {
     assert.match(source, new RegExp(`data-testid="calendar-edit-scope-${scope}"`), `the ${scope} scope has no control`);
   }
   // Each control changes the scope, and the rule fields are shown for the two that state a rule.
-  assert.match(source, /onClick=\{\(\) => onEditScopeChange\('following'\)\}/);
+  assert.match(source, /onClick=\{\(\) => changeEditScope\('following'\)\}/);
   assert.match(source, /const recurrenceMode = form\.mode === 'create' \|\| form\.editScope === 'series' \|\| form\.editScope === 'following';/);
   // The hint says which of the two occurrence scopes is active rather than assuming one of them.
   assert.match(source, /form\.editScope === 'single' && <p className="calendar-edit-scope-hint">\{t\('calendar\.editOccurrence'\)\}/);
