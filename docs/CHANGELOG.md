@@ -23,6 +23,9 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ### Changed
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
+### Security
+- Email body sanitisation no longer has quadratic regex passes. Style-block `url()` stripping, dark-mode CSS stripping, MSO conditional stripping and cached anchor-href rewriting are now hand-written linear scanners that keep the exact output of the old patterns, so a crafted email can no longer freeze the render path with repeated `url(http://`, `@media`, `[data-og`, `<!--[if` or unterminated `<a` fragments. The remote-image blocking pass that runs on every mail open (the default when remote images are blocked) is linear too: its `url()`/`@import url()` rewrites and its `<img>` `src`/`srcset` placeholder rewrites are scanners with the old regex semantics, as are the cached-body plain-http `<img src>` check in the mail route and the serve-time eBay imageser URL rewrite. The total `<style>` text and `<head>` content processed per sanitisation are capped at 256 KiB (style CSS beyond the budget is truncated at a rule boundary), and the anchor prefilter in the message-body route is a linear test instead of a backtracking lookahead. Adversarial 1 MB inputs are covered by wall-clock regression tests and by differential tests against the old implementations.
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed
