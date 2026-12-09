@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -134,6 +135,26 @@ describe('provider rule deferred worker', () => {
     await expect(drainProviderRuleDeferrals({ owner: 'restarted-worker' })).resolves.toEqual({ applied: 0, retried: 0, discarded: 0 });
     expect(mocks.query).toHaveBeenCalledWith(expect.stringContaining("dispatch_state = 'outcome_unknown'"));
     expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
+  it('keeps the claim SQL and the partial claim index in agreement', () => {
+    const service = readFileSync(new URL('./providerRuleDeferred.ts', import.meta.url), 'utf8');
+    const migration = readFileSync(new URL('../../migrations/0182_worker_backlog_indexes.sql', import.meta.url), 'utf8');
+    const claim = service.slice(service.indexOf('WITH candidates'), service.indexOf('FOR UPDATE SKIP LOCKED'));
+    const start = migration.indexOf('provider_rule_deferred_claim_idx');
+    const index = migration.slice(start, migration.indexOf(';', start));
+    const predicates = (sql: string) => sql
+      .replace(/--[^\n]*/g, ' ')
+      .split(/\s+AND\s+/i)
+      .map(part => part.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    const claimWhere = claim.slice(claim.indexOf('WHERE') + 'WHERE'.length, claim.indexOf('ORDER BY'));
+    const indexWhere = index.slice(index.indexOf('WHERE') + 'WHERE'.length);
+    const claimParts = predicates(claimWhere);
+    for (const part of predicates(indexWhere)) expect(claimParts).toContain(part);
+    // The index column order must serve the claim's ORDER BY exactly.
+    expect(claim).toMatch(/ORDER BY\s+available_at ASC, created_at ASC/);
+    expect(index).toContain('(available_at, created_at)');
   });
 
   it('does not act when another worker has no claimable lease', async () => {

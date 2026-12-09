@@ -10,6 +10,10 @@ const WORKER_LOCK = 167160146;
 export const DAV_RETENTION_DAYS = 30;
 export const DAV_MAX_CHANGES = 10_000;
 const BATCH_SIZE = 500;
+// Terminal deferred-rule rows are an operational receipt, not delivery state.
+// Keep them long enough to explain an incident, then remove them; the partial
+// claim index exists so the worker never walks them in the meantime.
+export const PROVIDER_RULE_DEFERRED_TERMINAL_DAYS = 30;
 const RETIRED = ['calendar_sync_changes_legacy_0146', 'contact_sync_changes_legacy_0146'] as const;
 
 interface Progress extends Record<string, unknown> {
@@ -200,6 +204,17 @@ export async function pruneOperationalHistory(client: PoolClient): Promise<numbe
             OR (resolved_at IS NULL AND attempts >= 50 AND created_at < NOW() - $3 * INTERVAL '1 day')
          ORDER BY created_at LIMIT $5 FOR UPDATE SKIP LOCKED
       ) RETURNING 1
+    ), deleted_deferred AS (
+      -- Terminal rows only. outcome_unknown may still need operator evidence,
+      -- and a leased row may still be owned by a live worker, so neither is
+      -- ever age-pruned here.
+      DELETE FROM provider_rule_deferred_messages WHERE id IN (
+        SELECT id FROM provider_rule_deferred_messages
+         WHERE dispatch_state IN ('completed', 'refused')
+           AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+           AND updated_at < NOW() - $6 * INTERVAL '1 day'
+         ORDER BY updated_at LIMIT $5 FOR UPDATE SKIP LOCKED
+      ) RETURNING 1
     ), updated_outbox AS (
       UPDATE domain_outbox SET payload = '{}'::jsonb, last_error = NULL
       WHERE id IN (SELECT id FROM domain_outbox WHERE status = 'done'
@@ -211,13 +226,15 @@ export async function pruneOperationalHistory(client: PoolClient): Promise<numbe
       (SELECT count(*) FROM deleted_auth) +
       (SELECT count(*) FROM deleted_audit) +
       (SELECT count(*) FROM deleted_ingest) +
+      (SELECT count(*) FROM deleted_deferred) +
       (SELECT count(*) FROM updated_outbox) AS changed
   `, [
     policy.auth_log_days,
     policy.conversation_audit_days,
     policy.resolved_ingest_error_days,
     policy.completed_outbox_payload_days,
-    BATCH_SIZE
+    BATCH_SIZE,
+    PROVIDER_RULE_DEFERRED_TERMINAL_DAYS
   ]);
 
   return Number(result.rows[0].changed) || 0;
