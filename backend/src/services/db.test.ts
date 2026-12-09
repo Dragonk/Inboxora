@@ -21,3 +21,20 @@ it('times statements run through a transaction client', async () => {
   expect(recordDb).toHaveBeenCalledTimes(1);
   expect(recordDb).toHaveBeenCalledWith(expect.any(Number));
 });
+it('records the elapsed milliseconds only after the query settles', async () => {
+  const record = vi.mocked(recordDb);
+  record.mockClear();
+  const times = [1_000_000n, 6_000_000n]; // exactly 5 ms apart
+  const clock = vi.spyOn(process.hrtime, 'bigint').mockImplementation(() => times.shift() ?? 6_000_000n);
+  try {
+    let settle: (value: unknown) => void = () => {};
+    const query = vi.fn(() => new Promise(resolve => { settle = resolve; }));
+    const timed = timedTransactionClient({ query } as unknown as Parameters<typeof timedTransactionClient>[0]);
+    const running = timed.query('SELECT 1');
+    expect(record).not.toHaveBeenCalled();
+    settle({ rows: [] });
+    await running;
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(5);
+  } finally { clock.mockRestore(); }
+});

@@ -105,8 +105,11 @@ export async function withTransaction<T>(
 ): Promise<T> {
   for (let attempt = 0; attempt <= retries; attempt++) {
     const waitStart = process.hrtime.bigint();
-    const client = await pool.connect();
-    recordPoolWait(Number(process.hrtime.bigint() - waitStart) / 1e6);
+    // finally also runs when the pool times out: a rejected acquisition is the
+    // most important wait sample to keep, not one to drop.
+    const client = await pool.connect().finally(() => {
+      recordPoolWait(Number(process.hrtime.bigint() - waitStart) / 1e6);
+    });
     let advisoryLocked = false;
     let discardClient = false;
     try {

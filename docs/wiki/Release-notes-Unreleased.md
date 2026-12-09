@@ -602,3 +602,38 @@ amplification on `messages`; the build took about 9 minutes for 300k messages.
   body, a mid-word substring and a body longer than the FTS cap.
 - `migrationIntegrity.test.ts` pins `0180` after `0179`, the `-- no-transaction`
   marker and the concurrent index statements.
+
+## Performance diagnostics include transactions and pool waits
+
+The in-memory performance baseline used by the diagnostics report previously
+timed only statements issued through the pool-level query helper. Statements run
+inside a transaction - most writes and all conversation ingest - were invisible,
+and there was no metric for time spent waiting for a pooled connection.
+
+Transaction clients are now wrapped in a timing proxy, and the wait for
+`pool.connect()` is recorded in a separate histogram (`db.poolWait` in the
+snapshot), including the wait that ends in a connection timeout. All metrics
+remain bounded histograms with route patterns only, no ids or message content,
+and are reset on restart.
+
+### Operator impact
+
+- No configuration change. The diagnostics report gains `poolWait` (count, mean,
+  p50, p95, max) next to query latency, and query latency now covers writes and
+  ingest it previously omitted.
+- Slightly more per-query overhead (one `process.hrtime` pair per statement and
+  one per pool acquisition); it is measurement only and does not change queries.
+
+### Known limitations
+
+- Percentiles are estimated from histogram buckets (upper bound of the bucket).
+- Metrics are per process and lost on restart; with several backend replicas each
+  has its own view.
+- `pool.connect()` timeouts are recorded, but the request still fails with the
+  original error.
+
+### Validation
+
+- Unit tests cover transaction-client timing (elapsed milliseconds recorded only
+  after settlement) and full pool-wait aggregation/reset.
+- `tsc --noEmit` and ESLint on the touched files pass; the backend suite passes.

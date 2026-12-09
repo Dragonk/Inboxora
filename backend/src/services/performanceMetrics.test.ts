@@ -59,6 +59,9 @@ describe('performanceMetrics', () => {
     const snap = getPerformanceSnapshot();
     expect(snap.http.routeCount).toBe(0);
     expect(snap.db.count).toBe(0);
-    expect(snap.db.poolWait.count).toBe(0);
+    // A reset that only clears count would keep stale sums, maxima and buckets.
+    expect(snap.db.poolWait).toEqual({ count: 0, meanMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 });
+    recordPoolWait(50);
+    expect(getPerformanceSnapshot().db.poolWait).toMatchObject({ count: 1, meanMs: 50, p50Ms: 50, p95Ms: 50, maxMs: 50 });
   });
 });
