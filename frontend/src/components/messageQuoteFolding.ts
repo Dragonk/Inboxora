@@ -1,6 +1,9 @@
 const FORWARD_MARKER_RE = /^(?:[-–—]{2,}\s*)?(?:forwarded message|forwarded mail|begin forwarded message|przekazana wiadomość|wiadomość przekazana)(?:\s*[-–—]{2,})?:?/i;
 const REPLY_MARKER_RE = /^(?:on\s+.+\s+wrote:|dnia\s+.+\s+napisa(?:ł|ła|li|ły)?\(?(?:a)?\)?:|am\s+.+\s+schrieb\s+.+:|le\s+.+\s+a écrit\s*:|el\s+.+\s+escribió:|il\s+.+\s+ha scritto:|-----\s*(?:original message|wiadomość oryginalna)\s*-----)/i;
 
+// SHOW_TEXT from the DOM whatToShow bitmask.
+const SHOW_TEXT = 0x4;
+
 function normalizedLines(value: unknown = ''): string[] {
   return String(value)
     .replace(/\u00a0/g, ' ')
@@ -8,6 +11,53 @@ function normalizedLines(value: unknown = ''): string[] {
     .split('\n')
     .map(line => line.replace(/[\t ]+/g, ' ').trim())
     .filter(Boolean);
+}
+
+/**
+ * The first `maxLines` normalized visible lines of an element, equivalent to
+ * `normalizedLines(element.textContent).slice(0, maxLines)`.
+ *
+ * The browser materializes the whole subtree's textContent before the caller
+ * can throw most of it away, which made the quote heuristics O(n·depth) on
+ * nested mail. Walking text nodes in document order and stopping as soon as
+ * enough lines are collected keeps the same result for a fraction of the work.
+ */
+export function elementTextLines(element: Element, maxLines: number): string[] {
+  const doc = element.ownerDocument;
+  const walker = doc.createTreeWalker(element, doc.defaultView?.NodeFilter?.SHOW_TEXT ?? SHOW_TEXT);
+  const lines: string[] = [];
+  let current = '';
+  const flush = (): boolean => {
+    const line = current.replace(/[\t ]+/g, ' ').trim();
+    current = '';
+    if (!line) return false;
+    lines.push(line);
+    return lines.length >= maxLines;
+  };
+  let node = walker.nextNode();
+  while (node) {
+    const data = (node as Text).data.replace(/\u00a0/g, ' ');
+    for (let index = 0; index < data.length; index += 1) {
+      const char = data[index];
+      if (char === '\n' || char === '\r') {
+        if (flush()) return lines;
+      } else {
+        current += char;
+      }
+    }
+    node = walker.nextNode();
+  }
+  flush();
+  return lines;
+}
+
+function elementStartsWithForwardMarker(element: Element): boolean {
+  const first = elementTextLines(element, 1)[0] || '';
+  return FORWARD_MARKER_RE.test(first);
+}
+
+function elementHasReplyMarker(element: Element): boolean {
+  return elementTextLines(element, 4).some(line => REPLY_MARKER_RE.test(line));
 }
 
 export function startsWithForwardMarker(value: unknown = ''): boolean {
@@ -41,13 +91,13 @@ function quoteElements(doc: Document): HTMLElement[] {
     '.OutlookMessageHeader',
   ].join(','))];
   const markedBlockquotes = [...doc.querySelectorAll<HTMLElement>('blockquote')]
-    .filter(element => startsWithReplyMarker(element.textContent));
+    .filter(elementHasReplyMarker);
   return [...new Set([...explicit, ...markedBlockquotes])];
 }
 
 function protectedForwardRoots(doc: Document): HTMLElement[] {
   return [...doc.querySelectorAll<HTMLElement>('.gmail_quote, .gmail_quote_container, .moz-forward-container, blockquote, div')]
-    .filter(element => startsWithForwardMarker(element.textContent));
+    .filter(elementStartsWithForwardMarker);
 }
 
 function candidateGroups(doc: Document, protectedForwards: HTMLElement[]): HTMLElement[][] {
@@ -57,7 +107,7 @@ function candidateGroups(doc: Document, protectedForwards: HTMLElement[]): HTMLE
   // preserves Gmail's hierarchical behaviour for forwards containing old replies.
   const explicit = quoteElements(doc)
     .filter(element => !protectedSet.has(element))
-    .filter(element => !startsWithForwardMarker(element.textContent));
+    .filter(element => !elementStartsWithForwardMarker(element));
   const explicitTop = uniqueTopLevel(explicit);
   const explicitGroups = explicitTop.map(element => [element]);
   // Structural fold: detect reply markers ("On ... wrote:", "Dnia ... napisał(a):") in
@@ -104,12 +154,12 @@ function structuralQuoteRoots(doc: Document, protectedSet: Set<Element>, explici
 
 function elementStartsWithReplyMarker(element: Element): boolean {
   // Check the element's own visible text first (for <p>On ... wrote:</p> at top level).
-  if (startsWithReplyMarker(element.textContent || '')) return true;
+  if (elementHasReplyMarker(element)) return true;
   // Then check descendant block elements (for <div><p>On ... wrote:</p>...</div>).
   // Only inspect block elements — inline <span> fragments are part of the current message.
   const blocks = element.querySelectorAll('p, div, span, blockquote, pre, table');
   for (const block of blocks) {
-    if (startsWithReplyMarker(block.textContent || '')) return true;
+    if (elementHasReplyMarker(block)) return true;
   }
   return false;
 }

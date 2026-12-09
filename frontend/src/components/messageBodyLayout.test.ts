@@ -1,6 +1,7 @@
+import 'global-jsdom/register';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { scheduleInitialLayoutReady } from './messageBodyLayout.ts';
+import { createScrollContainerExpander, scheduleInitialLayoutReady } from './messageBodyLayout.ts';
 
 interface RafHarness {
   requestAnimationFrame(callback: FrameRequestCallback): number;
@@ -117,6 +118,87 @@ describe('non-collapsing iframe measurement', () => {
     props.clear();
     assert.equal(measureMessageFrameHeight(frame as unknown as HTMLIFrameElement), 510);
     assert.equal(props.has('min-height'), false);
+  });
+});
+
+describe('scroll container expansion', () => {
+  interface Fixture {
+    inner: HTMLElement;
+    outer: HTMLElement;
+    setInnerContent(height: number): void;
+  }
+
+  const buildFixture = (): Fixture => {
+    document.body.innerHTML = `
+      <div id="outer" style="overflow-y:auto;height:10px">
+        <div id="inner" style="overflow-y:auto;height:5px"><span id="content">content</span></div>
+      </div>`;
+    const inner = document.getElementById('inner') as HTMLElement;
+    const outer = document.getElementById('outer') as HTMLElement;
+    let innerContent = 500;
+    Object.defineProperty(inner, 'clientHeight', { configurable: true, get: () => 100 });
+    Object.defineProperty(inner, 'scrollHeight', { configurable: true, get: () => innerContent });
+    Object.defineProperty(outer, 'clientHeight', { configurable: true, get: () => 100 });
+    // The outer container only overflows once the inner one is expanded, which is
+    // exactly the ordering guarantee the reverse document walk used to provide.
+    Object.defineProperty(outer, 'scrollHeight', { configurable: true, get: () => 100 + (Number.parseInt(inner.style.height, 10) || 0) });
+    return { inner, outer, setInnerContent: height => { innerContent = height; } };
+  };
+
+  // The pre-optimization algorithm, kept verbatim as the reference result.
+  const legacyPass = (doc: Document, expanded: Set<HTMLElement>) => {
+    for (const element of [...doc.querySelectorAll<HTMLElement>('*')].reverse()) {
+      const style = doc.defaultView?.getComputedStyle(element);
+      if (!style) continue;
+      const isScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll')
+        && element.scrollHeight > element.clientHeight + 2;
+      const grewAfterExpansion = expanded.has(element) && element.scrollHeight > element.clientHeight + 2;
+      if (!isScroll && !grewAfterExpansion) continue;
+      expanded.add(element);
+      element.style.setProperty('overflow-y', 'hidden', 'important');
+      element.style.setProperty('max-height', 'none', 'important');
+      element.style.setProperty('height', `${element.scrollHeight}px`, 'important');
+    }
+  };
+
+  const expandedState = (expanded: Iterable<HTMLElement>) => [...expanded]
+    .map(element => [
+      element.id,
+      element.style.getPropertyValue('overflow-y'),
+      element.style.getPropertyPriority('overflow-y'),
+      element.style.getPropertyValue('max-height'),
+      element.style.getPropertyValue('height'),
+    ])
+    .sort((left, right) => left[0].localeCompare(right[0]));
+
+  it('produces exactly the legacy expansion result, including a later growth pass', () => {
+    const legacyFixture = buildFixture();
+    const legacyExpanded = new Set<HTMLElement>();
+    legacyPass(document, legacyExpanded);
+    legacyFixture.setInnerContent(700);
+    legacyPass(document, legacyExpanded);
+    const legacyResult = expandedState(legacyExpanded);
+
+    const fixture = buildFixture();
+    const expander = createScrollContainerExpander(document);
+    expander.expand();
+    fixture.setInnerContent(700);
+    expander.expand();
+
+    assert.deepEqual(expandedState(expander.expanded.keys()), legacyResult);
+    assert.deepEqual([...expander.expanded.keys()].map(element => element.id).sort(), ['inner', 'outer']);
+  });
+
+  it('restores every touched inline declaration', () => {
+    const fixture = buildFixture();
+    const expander = createScrollContainerExpander(document);
+    expander.expand();
+    assert.equal(fixture.inner.style.getPropertyValue('height'), '500px');
+    expander.restore();
+    assert.equal(expander.expanded.size, 0);
+    assert.equal(fixture.inner.style.getPropertyValue('overflow-y'), 'auto');
+    assert.equal(fixture.inner.style.getPropertyValue('height'), '5px');
+    assert.equal(fixture.outer.style.getPropertyValue('height'), '10px');
   });
 });
 

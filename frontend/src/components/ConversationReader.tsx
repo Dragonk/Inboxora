@@ -17,6 +17,7 @@ import { requestMailRefresh } from '../utils/mailRefresh.ts';
 import { isInboxPhysicalMessage } from '../utils/mailFlagIntents.ts';
 import { mailMutationStatus, mailMutationFailure, mutationNotice } from '../utils/mailMutationOutcome.ts';
 import { toAppError } from '../utils/errors.ts';
+import { ByteLruCache, MESSAGE_BODY_CACHE_BUDGET_BYTES, estimateMessageBodyBytes } from '../utils/byteLruCache.ts';
 
 // Data-only CE adapter. It owns logical/physical identity and expansion policy;
 // MessagePane owns the pane geometry and ConversationMessage uses MessagePane visuals.
@@ -104,7 +105,10 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   // resolve to a different copy when the selected account/target changes.
   const [bodiesByCopy, setBodiesByCopy] = useState<Record<string, MessageBody>>({});
   const [bodyStatusByCopy, setBodyStatusByCopy] = useState<Record<string, MessageBodyStatus>>({});
-  const bodiesRef = useRef<Record<string, MessageBody>>({});
+  // Byte-bounded LRU: the reader used to keep every fetched body for the
+  // lifetime of the conversation, so a long thread of large newsletters grew
+  // without limit.
+  const bodiesRef = useRef(new ByteLruCache<MessageBody>(MESSAGE_BODY_CACHE_BUDGET_BYTES));
   const statusRef = useRef<Record<string, MessageBodyStatus>>({});
   const aborters = useRef<Map<string, AbortController>>(new Map());
   const readerRef = useRef<HTMLDivElement | null>(null);
@@ -132,7 +136,7 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   useEffect(() => {
     let active = true;
     const isCurrentScope = captureReaderScope();
-    bodiesRef.current = {}; statusRef.current = {}; autoReadStarted.current = new Set(); completedNavigationRef.current = new Set(); navigationStateRef.current = new Map();
+    bodiesRef.current.clear(); statusRef.current = {}; autoReadStarted.current = new Set(); completedNavigationRef.current = new Set(); navigationStateRef.current = new Map();
     setActiveTargetLogicalId(null);
     setData(null); setError(null); setBodiesByCopy({}); setBodyStatusByCopy({}); setExpanded(new Set());
     // P1-B: Load the native thread (primary) and CE detail (enrichment) in parallel.
@@ -354,7 +358,7 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
     const physicalCopyId = copy?.id;
     if (!physicalCopyId) return Promise.resolve();
     const currentStatus = statusRef.current[physicalCopyId];
-    if (!force && bodiesRef.current[physicalCopyId]) {
+    if (!force && bodiesRef.current.get(physicalCopyId)) {
       return api.touchMessageBody(physicalCopyId).then(() => undefined)
         .catch(() => { console.warn('Could not record conversation cache access'); });
     }
@@ -370,9 +374,9 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
         const normalized = { ...body, remoteImages: Boolean(remoteImages || body.remoteImages || body.remote_images) };
         const hasContent = Boolean(normalized.html ?? normalized.body_html ?? normalized.text ?? normalized.body_text)
           || (Array.isArray(normalized.attachments) && normalized.attachments.length > 0);
-        bodiesRef.current = hasContent ? { ...bodiesRef.current, [physicalCopyId]: normalized } : bodiesRef.current;
+        if (hasContent) bodiesRef.current.set(physicalCopyId, normalized, estimateMessageBodyBytes(normalized));
         statusRef.current = { ...statusRef.current, [physicalCopyId]: hasContent ? { loading: false } : { loading: false, unavailable: true } };
-        setBodiesByCopy(bodiesRef.current);
+        setBodiesByCopy(Object.fromEntries(bodiesRef.current.entries()));
         setBodyStatusByCopy(statusRef.current);
       })
       .catch((reason: { name?: string; message?: string }) => {

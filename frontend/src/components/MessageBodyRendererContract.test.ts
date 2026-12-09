@@ -75,6 +75,61 @@ describe('shared message body renderer contract', () => {
   });
 });
 
+describe('message body pipeline performance contract', () => {
+  it('sanitizes the div-render projection only when that renderer is enabled, behind a memo', () => {
+    const pane = read('MessagePane.tsx');
+    // The empty string when the flag is off means the iframe path never pays for a
+    // second DOMPurify + PostCSS pass over the same HTML.
+    assert.match(pane, /USE_DIV_RENDER && body\?\.html/);
+    assert.match(pane, /sanitizeMessageHtmlCached\(/);
+    assert.doesNotMatch(pane, /const renderableHtml = useMemo\(\(\) => body\?\.html \? sanitizeMessageHtml/);
+  });
+
+  it('bounds body caches by bytes with an LRU instead of an entry count', () => {
+    const pane = read('MessagePane.tsx');
+    const reader = read('ConversationReader.tsx');
+    assert.match(pane, /new ByteLruCache<MessageBodyState>/);
+    assert.match(reader, /new ByteLruCache<MessageBody>/);
+    assert.doesNotMatch(pane, /bodyCacheOrder/, 'the unbounded insertion-order array must be gone');
+    assert.doesNotMatch(reader, /bodiesRef\.current = \{ \.\.\.bodiesRef\.current/);
+    assert.match(reader, /estimateMessageBodyBytes\(normalized\)/);
+  });
+
+  it('expands scroll containers through one batched helper in both renderers', () => {
+    const pane = read('MessagePane.tsx');
+    const renderer = read('MessageBodyRenderer.tsx');
+    const layout = read('messageBodyLayout.ts');
+    for (const source of [pane, renderer]) {
+      assert.match(source, /createScrollContainerExpander\(doc\)/);
+      // The old per-element read/write walk is gone.
+      assert.doesNotMatch(source, /querySelectorAll<HTMLElement>\('\*'\)[^\n]*\.reverse\(\)/);
+    }
+    // Two phases per level: metrics are read for the whole level before any write.
+    assert.match(layout, /const candidates: Array<\{ element: HTMLElement; contentHeight: number \}> = \[\]/);
+    assert.match(layout, /for \(let depth = levels\.length - 1; depth >= 0; depth -= 1\)/);
+  });
+
+  it('observes the layout root and batches measurements into animation frames', () => {
+    const pane = read('MessagePane.tsx');
+    const renderer = read('MessageBodyRenderer.tsx');
+    for (const source of [pane, renderer]) {
+      assert.match(source, /observe\(doc\.documentElement\)/);
+      assert.doesNotMatch(source, /observe\(doc\.body\)/);
+      assert.doesNotMatch(source, /observe\(root\)/);
+    }
+    assert.match(renderer, /measureFrame = requestAnimationFrame\(measureExpanded\)/);
+    assert.match(pane, /rafId = requestAnimationFrame\(measureNow\)/);
+  });
+
+  it('scans only the visible text prefix needed by the quote markers', () => {
+    const folding = read('messageQuoteFolding.ts');
+    assert.match(folding, /export function elementTextLines/);
+    assert.doesNotMatch(folding, /startsWithReplyMarker\(element\.textContent\)/);
+    assert.doesNotMatch(folding, /startsWithForwardMarker\(element\.textContent\)/);
+    assert.match(folding, /createTreeWalker\(element/);
+  });
+});
+
 describe('safe email CSS contract', () => {
   it('keeps newsletter layout styles and responsive safe style blocks', async () => {
     const { sanitizeInlineStyle, sanitizeEmailCss, buildSrcDoc } = await import('./messageBodySecurity.ts');
@@ -110,7 +165,8 @@ describe('dark canvas re-theming contract', () => {
     assert.match(security, /if \(tone === 'dark'\) adaptMessageForDarkCanvas\(template\.content\)/);
     // <style> colour rules are re-themed by the same helpers, never inside a rule the
     // message wrote for a dark scheme of its own.
-    assert.match(security, /tone === 'dark' \? adaptEmailCssForDarkCanvas\(safe\) : safe/);
+    assert.match(security, /if \(tone === 'dark'\) adaptEmailCssRootForDarkCanvas\(root\)/);
+    assert.doesNotMatch(security, /adaptEmailCssForDarkCanvas\(safe\)/, 'the style block must not be parsed twice');
     assert.match(security, /inAuthoredDarkScheme\(declaration\)/);
   });
 

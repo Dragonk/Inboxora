@@ -24,7 +24,18 @@ const BAD_CSS = /(?:expression\s*\(|behavior\s*:|-moz-binding\s*:|javascript\s*:
 const URL_RE = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
 function safeCssUrl(value: string) { let bad = false; const next = value.replace(URL_RE, (_all, _q, raw) => { const url = String(raw || '').trim(); if (/^(https?:|\/\/|cid:|data:image\/)/i.test(url)) return `url("${url.replace(/"/g, '%22')}")`; bad = true; return 'none'; }); return bad ? null : next; }
 export function sanitizeInlineStyle(style: string | null = '', documentLayout = false) { const kept: unknown[] = []; for (const declaration of String(style).split(';')) { const i = declaration.indexOf(':'); if (i < 1) continue; const property = declaration.slice(0, i).trim().toLowerCase(); let value: string | null = declaration.slice(i + 1).trim(); if (!(SAFE_PROPERTIES.has(property) || documentLayout && DOCUMENT_PROPERTIES.has(property)) || !value || BAD_CSS.test(value)) continue; value = safeCssUrl(value); if (value != null) kept.push(`${property}:${value}`); } return kept.join(';'); }
-export function sanitizeEmailCss(css = '', documentLayout = false) { let root; try { root = postcss.parse(String(css)); } catch { return ''; } root.walkAtRules(rule => { if (!['media','supports', ...(documentLayout ? ['page'] : [])].includes(rule.name.toLowerCase()) || BAD_CSS.test(rule.params)) rule.remove(); }); root.walkDecls(declaration => { const property = declaration.prop.toLowerCase(); const value = safeCssUrl(declaration.value); if (!(SAFE_PROPERTIES.has(property) || documentLayout && DOCUMENT_PROPERTIES.has(property)) || BAD_CSS.test(declaration.value) || value == null) declaration.remove(); else declaration.value = value; }); return root.toString(); }
+
+// One parsed style block, sanitised in place. The message sanitizer reuses the
+// same tree for the dark-canvas adaptation instead of parsing the CSS twice.
+type StyleRoot = ReturnType<typeof postcss.parse>;
+function parseSanitizedEmailCss(css: string, documentLayout: boolean): StyleRoot | null {
+  let root;
+  try { root = postcss.parse(String(css)); } catch { return null; }
+  root.walkAtRules(rule => { if (!['media','supports', ...(documentLayout ? ['page'] : [])].includes(rule.name.toLowerCase()) || BAD_CSS.test(rule.params)) rule.remove(); });
+  root.walkDecls(declaration => { const property = declaration.prop.toLowerCase(); const value = safeCssUrl(declaration.value); if (!(SAFE_PROPERTIES.has(property) || documentLayout && DOCUMENT_PROPERTIES.has(property)) || BAD_CSS.test(declaration.value) || value == null) declaration.remove(); else declaration.value = value; });
+  return root;
+}
+export function sanitizeEmailCss(css = '', documentLayout = false) { const root = parseSanitizedEmailCss(css, documentLayout); return root ? root.toString() : ''; }
 
 // Shared email HTML security policy. This is a leaf module so browser tests and
 // both React renderers exercise the exact same sanitizer/CSP/srcDoc implementation.
@@ -88,62 +99,92 @@ function elementForeground(declarations: Map<string, string>) {
   return declared ? parseColor(findColorToken(declared)) : null;
 }
 
-// The surface a piece of text is actually read on: the nearest element that paints a
-// background, starting with the element itself. Walking all the way up and asking "is any
-// ancestor light?" is wrong — a dark band nested inside a light wrapper would be judged by
-// the wrapper, and its white text would be darkened into the band.
-function nearestPaintedBackground(element: Element | null) {
-  for (let node = element; node; node = node.parentElement) {
-    const declarations = readDeclarations(node.getAttribute('style'));
-    const background = elementBackground(node, declarations);
-    if (background) return background;
-  }
-  return null;
-}
-
 function setColorDeclaration(declarations: Map<string, string>, color: [number, number, number]) {
   declarations.delete('color');
   declarations.set('color', rgbToHex(color));
 }
+
+// What SHOW_ELEMENT means in the DOM's whatToShow bitmask.
+const SHOW_ELEMENT = 0x1;
 
 /**
  * Re-themes an already-sanitised message to the app's dark canvas, the way Gmail does:
  * light backgrounds become their dark mirrors and dark text is lifted to stay readable.
  * Mutates the nodes in place. Exported so the contract can be exercised directly in a
  * browser test.
+ *
+ * One document-order walk keeps the painted background in effect on a stack, so each
+ * element's style attribute is parsed once and a descendant never re-reads its
+ * ancestors. The old version asked every styled descendant for its nearest painted
+ * ancestor and re-parsed that whole chain each time (O(elements × depth)).
  */
 export function adaptMessageForDarkCanvas(root: ParentNode | null) {
   if (!root) return;
-  for (const element of root.querySelectorAll('[style], [bgcolor]')) {
-    const declarations = readDeclarations(element.getAttribute('style'));
-    const ownBackground = elementBackground(element, declarations);
-    let changed = false;
-    let region = ownBackground;
+  const rootNode = root as Node;
+  const doc = rootNode.nodeType === 9 ? rootNode as Document : rootNode.ownerDocument ?? document;
+  const whatToShow = doc.defaultView?.NodeFilter?.SHOW_ELEMENT ?? SHOW_ELEMENT;
+  const walker = doc.createTreeWalker(rootNode, whatToShow);
+  // Painted background in effect for each open element: the parent of the current node
+  // is always the top entry, so no ancestor chain is ever walked.
+  const painted: Array<{ element: Element; region: [number, number, number] | null }> = [];
+  if (rootNode.nodeType === 1) {
+    // The old descendant-only walk still let descendants judge themselves against the
+    // root element's painted background, which was never adapted itself. Seed that
+    // context so the stack starts at the root instead of at its children.
+    const rootElement = rootNode as Element;
+    let seed: [number, number, number] | null = null;
+    for (let node: Element | null = rootElement; node; node = node.parentElement) {
+      const background = elementBackground(node, readDeclarations(node.getAttribute('style')));
+      if (background) { seed = background; break; }
+    }
+    painted.push({ element: rootElement, region: seed });
+  }
+  let element = walker.nextNode() as Element | null;
+  // A walker rooted at an element yields the root itself; the old descendant-only
+  // querySelectorAll never adapted the root.
+  if (element && element === rootNode) element = walker.nextNode() as Element | null;
+  while (element) {
+    const parent = element.parentElement;
+    while (painted.length && painted[painted.length - 1].element !== parent) painted.pop();
+    const inherited = painted.length ? painted[painted.length - 1].region : null;
+    let region = inherited;
 
-    if (ownBackground && isLightBackground(ownBackground)) {
-      // The author's light card becomes its dark mirror - the single change that keeps a
-      // light-designed newsletter from glaring white on the dark canvas.
-      const adapted = adaptBackgroundForDarkCanvas(ownBackground);
-      const source = declarations.get('background-color') ? 'background-color' : declarations.get('background') ? 'background' : '';
-      const token = source ? findColorToken(declarations.get(source) || '') : element.getAttribute('bgcolor');
-      if (source && token) repaintBackgroundDeclaration(declarations, source, token, adapted);
-      else element.setAttribute('bgcolor', rgbToHex(adapted));
-      region = adapted;
-      changed = true;
+    if (element.hasAttribute('style') || element.hasAttribute('bgcolor')) {
+      const declarations = readDeclarations(element.getAttribute('style'));
+      const ownBackground = elementBackground(element, declarations);
+      let changed = false;
+      let ownRegion = ownBackground;
+
+      if (ownBackground && isLightBackground(ownBackground)) {
+        // The author's light card becomes its dark mirror - the single change that keeps a
+        // light-designed newsletter from glaring white on the dark canvas.
+        const adapted = adaptBackgroundForDarkCanvas(ownBackground);
+        const source = declarations.get('background-color') ? 'background-color' : declarations.get('background') ? 'background' : '';
+        const token = source ? findColorToken(declarations.get(source) || '') : element.getAttribute('bgcolor');
+        if (source && token) repaintBackgroundDeclaration(declarations, source, token, adapted);
+        else element.setAttribute('bgcolor', rgbToHex(adapted));
+        ownRegion = adapted;
+        changed = true;
+      }
+
+      // The region the text is read in: the element's own (possibly repainted)
+      // background, else the nearest painted ancestor - already repainted, because the
+      // walk visits parents before their children. Text without a region falls back to
+      // the dark canvas.
+      const effective = ownRegion || inherited;
+      const lightRegion = Boolean(effective && isLightBackground(effective));
+      const foreground = elementForeground(declarations);
+      if (foreground) {
+        if (needsDarkening(foreground, lightRegion)) { setColorDeclaration(declarations, adaptTextForCanvas(foreground, true)); changed = true; }
+        else if (needsLifting(foreground, lightRegion)) { setColorDeclaration(declarations, adaptTextForCanvas(foreground, false)); changed = true; }
+      }
+
+      if (changed) writeDeclarations(element, declarations);
+      region = effective;
     }
 
-    // The region the text is read in: the element's own (possibly repainted) background,
-    // else the nearest painted ancestor - already repainted, because the walk visits
-    // parents before their children. Text without a region falls back to the dark canvas.
-    const effective = region || nearestPaintedBackground(element.parentElement);
-    const lightRegion = Boolean(effective && isLightBackground(effective));
-    const foreground = elementForeground(declarations);
-    if (foreground) {
-      if (needsDarkening(foreground, lightRegion)) { setColorDeclaration(declarations, adaptTextForCanvas(foreground, true)); changed = true; }
-      else if (needsLifting(foreground, lightRegion)) { setColorDeclaration(declarations, adaptTextForCanvas(foreground, false)); changed = true; }
-    }
-
-    if (changed) writeDeclarations(element, declarations);
+    painted.push({ element, region });
+    element = walker.nextNode() as Element | null;
   }
 }
 
@@ -167,10 +208,8 @@ function inAuthoredDarkScheme(node: { parent?: unknown }): boolean {
   return false;
 }
 
-/** Re-themes the colour declarations of a message's own <style> rules for the dark canvas. */
-export function adaptEmailCssForDarkCanvas(css = ''): string {
-  let root;
-  try { root = postcss.parse(String(css)); } catch { return String(css); }
+/** Adapts an already parsed (and sanitised) style block in place. */
+function adaptEmailCssRootForDarkCanvas(root: StyleRoot): void {
   root.walkDecls(declaration => {
     if (inAuthoredDarkScheme(declaration)) return;
     const property = declaration.prop.toLowerCase();
@@ -184,6 +223,13 @@ export function adaptEmailCssForDarkCanvas(css = ''): string {
       declaration.value = declaration.value.split(token).join(rgbToHex(adaptBackgroundForDarkCanvas(parsed)));
     }
   });
+}
+
+/** Re-themes the colour declarations of a message's own <style> rules for the dark canvas. */
+export function adaptEmailCssForDarkCanvas(css = ''): string {
+  let root;
+  try { root = postcss.parse(String(css)); } catch { return String(css); }
+  adaptEmailCssRootForDarkCanvas(root);
   return root.toString();
 }
 
@@ -203,10 +249,14 @@ export function sanitizeMessageHtml(html: unknown = '', { remoteImages = false, 
   // After sanitising, so adaptation can never reintroduce a property the sanitizer stripped.
   if (tone === 'dark') adaptMessageForDarkCanvas(template.content);
   for (const style of template.content.querySelectorAll('style')) {
-    const safe = sanitizeEmailCss(style.textContent || '', documentLayout);
-    // After sanitising, so adaptation can never reintroduce a property the sanitizer
-    // stripped: the dark tone re-themes the colour rules to the dark canvas.
-    if (safe) style.textContent = tone === 'dark' ? adaptEmailCssForDarkCanvas(safe) : safe; else style.remove();
+    // One parse for both passes: sanitise the tree, then re-theme the same tree for
+    // the dark tone. Parsing the sanitised string again (the old
+    // sanitizeEmailCss → adaptEmailCssForDarkCanvas chain) produced the same CSS.
+    const root = parseSanitizedEmailCss(style.textContent || '', documentLayout);
+    if (!root) { style.remove(); continue; }
+    if (tone === 'dark') adaptEmailCssRootForDarkCanvas(root);
+    const safe = root.toString();
+    if (safe) style.textContent = safe; else style.remove();
   }
   for (const image of template.content.querySelectorAll('img')) {
     const currentSrc = image.getAttribute('src') || '';

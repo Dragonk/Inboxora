@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- Message body rendering does the expensive work once per open. The div-render sanitization projection only runs when that renderer is enabled and is memoized per message and policy, nested scroll containers are expanded in a batched two-phase walk coalesced into one animation frame, the dark-canvas pass parses each inline style and each `<style>` block once, quote-marker detection scans only the visible text prefix, and the single-message and conversation body caches are byte-bounded LRUs (32 MiB) instead of unbounded/count-bounded stores. No visual or sanitization-policy change.
 - The MCP pages are code-split out of the entry bundle and the composer is no longer preloaded right after sign-in. In the measured build the JavaScript preloaded by `index.html` dropped from 3.01 MB raw / 900 KB gzip to 1.86 MB / 585 KB gzip.
 - The scheduled-mail list polls every 5 s only while the queue has active work (a row that can still change state) or its view is open; an idle or history-only queue falls back to one request per minute and a hidden tab never polls. Change events still refresh immediately.
 - Returning to the tab no longer throws away the warm mail-list snapshot: the existing socket-revival refresh revalidates it without invalidating the cache.
