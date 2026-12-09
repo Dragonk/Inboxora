@@ -22,6 +22,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 
 ### Changed
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
+- Gmail baselines skip threads that an earlier label page (or an earlier page of the same label) already applied in this baseline generation. Each listing page is checked against the durable `gmail_baseline_seen` set in one bounded query, and skipped threads no longer consume the run's 1,000-thread budget, so heavily multi-labelled mailboxes make more progress per run. A thread with any unseen message is still fetched.
 
 ## [4.4.8] - 2026-12-08
 

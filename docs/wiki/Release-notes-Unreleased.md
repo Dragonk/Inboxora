@@ -7,6 +7,38 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Gmail baseline dedupe
+
+A Gmail baseline re-fetched the same thread once for every folder-bearing label
+it carries and once more in the All Mail pass, and every duplicate consumed the
+run's thread budget. A baseline listing page now checks its message ids against
+the durable `gmail_baseline_seen` set of the current baseline generation in one
+bounded query, and a thread whose listed messages were all already applied is
+skipped: no Gmail thread fetch and no budget. A thread with any unseen message
+is still fetched. The All Mail pass, the final reconciliation, the per-folder
+INBOX ingest behaviour and the resume checkpoint are unchanged.
+
+### Known safe limitations
+
+- The decision uses the message ids the listing page names for a thread. If a
+  thread gains a message between two pages, the new message is listed in All
+  Mail (the last pass), so it is fetched there; a label page that ran earlier
+  cannot skip it permanently.
+- A thread stays re-fetchable when the provider lists a message without an id,
+  when a message cannot be projected locally, or when the checkpoint predates
+  baseline generations (the run restarts).
+
+### Validation
+
+`backend/src/services/providers/google/gmailMailSync.baselineDedupe.test.ts`
+covers a thread listed under two labels and All Mail (fetched once), a budget
+that duplicates used to exhaust (three unique threads now fit), a partially
+seen thread (still fetched), a fully seen thread at zero budget and a page that
+omits a message id. The same two-label/All-Mail case is added to
+`gmailMailSync.integration.test.ts` against real PostgreSQL. Backend
+`tsc --noEmit`, ESLint on the changed files and the Gmail sync integration suite
+(34 tests) pass.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
