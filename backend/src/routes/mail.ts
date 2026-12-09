@@ -1,6 +1,6 @@
 import { AttachmentReadLimitError, AttachmentByteBudget } from '../services/attachmentRead.js';
 import { approveAttachmentPreview } from '../services/attachments/scan.js';
-import { messageFolderMembershipSql } from '../services/messageFolderMembership.js';
+import { messageFolderMembershipSetSql } from '../services/messageFolderMembership.js';
 import { listThreadMessages, ThreadAccountNotFoundError } from '../services/mailThreadService.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
@@ -400,6 +400,36 @@ router.post('/messages/:id/body-access', async (req, res) => {
   res.json({ ok: true });
 });
 
+// Linear equivalent of /<img[^>]+src=["']http:\/\//i, used to decide whether a
+// cached body still contains plain-http image references.  The old pattern was
+// quadratic on hostile HTML (`<img` repeated without `>`): `[^>]+` re-scanned to
+// the end of the document from every occurrence.  Here the `<img` and
+// `src=["']http://` positions are walked once (all cursors move forward), and
+// the '>' lookup is reused until the next `<img` passes it.
+export function hasHttpImgSources(html: string): boolean {
+  if (!html) return false;
+  const imgRe = /<img/gi;
+  const srcRe = /src=["']http:\/\//gi;
+  let candidate = -1;
+  const nextSrc = (from: number): number => {
+    if (candidate !== -1 && candidate >= from) return candidate;
+    srcRe.lastIndex = from;
+    const m = srcRe.exec(html);
+    candidate = m ? m.index : -1;
+    return candidate;
+  };
+  let gt = -2; // -2: not searched yet; -1: no '>' anywhere later
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(html)) !== null) {
+    const start = m.index;
+    const src = nextSrc(start + 5); // [^>]+ needs at least one character before src=
+    if (src === -1) return false;
+    if (gt === -2 || (gt !== -1 && gt < start + 4)) gt = html.indexOf('>', start + 4);
+    if (gt === -1 || src < gt) return true;
+  }
+  return false;
+}
+
 // Get full message body + attachments list
 router.get('/messages/:id/body', async (req, res) => {
   const { id } = req.params;
@@ -427,7 +457,7 @@ router.get('/messages/:id/body', async (req, res) => {
   const hasCidRefs  = message.body_html && /\bcid:/i.test(message.body_html);
   const hasHttpImgs = message.body_html && (
     // <img src="http://"> cached before the http→https upgrade
-    /<img[^>]+src=["']http:\/\//i.test(message.body_html) ||
+    hasHttpImgSources(message.body_html) ||
     // background="http://" on table/td/tr elements (marketing email table layouts)
     /background=["']http:\/\//i.test(message.body_html) ||
     // CSS url(http://) in inline style attributes or <style> blocks
@@ -466,7 +496,10 @@ router.get('/messages/:id/body', async (req, res) => {
     // normalisation was added to sanitizeEmail().  Without this, clicking such links
     // in the sandboxed iframe resolves them against the mailflow origin and opens a
     // new mailflow tab instead of the sender's website.
-    if (html && /<a\b[^>]*\shref=["'](?!https?:\/\/|mailto:|cid:|tel:|\/\/|[#/.])/i.test(html)) {
+    // The prefilter is deliberately coarse (a superset of the old lookahead): it is
+    // linear on hostile HTML, and rewriteAnchorHrefs is now linear too and returns
+    // the input unchanged when no href needs rewriting.
+    if (html && /<a\b/i.test(html) && /href=/i.test(html)) {
       const rewritten = rewriteAnchorHrefs(html);
       if (rewritten !== html) {
         html = rewritten;
@@ -3662,7 +3695,7 @@ router.get('/category-counts', async (req, res) => {
            COUNT(*) FILTER (WHERE m.is_read = false)::int AS unread_count
     FROM messages m
     WHERE m.account_id = ANY($1)
-      AND ${messageFolderMembershipSql({ accountIdsParam: 1 })}
+      AND ${messageFolderMembershipSetSql({ accountIdsParam: 1 })}
       AND m.is_deleted = false AND m.is_archived = false
       AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
     GROUP BY COALESCE(m.category, 'primary')

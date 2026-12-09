@@ -145,6 +145,23 @@ function makeNodeFetch({ allowedOrigins, signal, verifyCertificate = true }: Nod
       const isHttps = parsed.protocol === 'https:';
       const port = parsed.port ? parseInt(parsed.port) : (isHttps ? 443 : 80);
       const reqFn = isHttps ? httpsRequest : httpRequest;
+      // Node does not derive Content-Length from a written body: without it the request uses
+      // chunked transfer encoding, and some identity providers (authlib/hypercorn) do not parse
+      // a chunked form body at all, failing the token exchange with unsupported_grant_type.
+      // Send the exact byte length for every body type this client can write.
+      const headers = toNodeHeaders(init.headers);
+      const body = init.body;
+      const bodyLength = typeof body === 'string'
+        ? Buffer.byteLength(body)
+        : body instanceof Uint8Array
+          ? body.byteLength
+          : undefined;
+      if (bodyLength !== undefined) {
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === 'content-length') delete headers[key];
+        }
+        headers['Content-Length'] = String(bodyLength);
+      }
       const chunks: Buffer[] = [];
       // The identity provider's answers are small — a discovery document, a token, a JWKS — and this
       // accumulates them in memory, so it is bounded the way the DAV routes are. A response beyond
@@ -158,7 +175,7 @@ function makeNodeFetch({ allowedOrigins, signal, verifyCertificate = true }: Nod
           port,
           path: parsed.pathname + parsed.search,
           method: init.method ?? 'GET',
-          headers: toNodeHeaders(init.headers),
+          headers,
           ...(isHttps ? { rejectUnauthorized: verifyCertificate, ...(ca ? { ca } : {}) } : {}),
         },
         res => {
@@ -180,7 +197,7 @@ function makeNodeFetch({ allowedOrigins, signal, verifyCertificate = true }: Nod
       );
       req.on('error', reject);
       if (effectiveSignal) effectiveSignal.addEventListener('abort', () => req.destroy(), { once: true });
-      if (init.body) req.write(init.body);
+      if (body) req.write(body);
       req.end();
     });
   };
