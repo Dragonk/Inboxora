@@ -52,7 +52,13 @@ describe('freeTextTermCondition index support', () => {
     for (const arm of arms) {
       // The migration defines indexes without the outer `m.` alias.
       const expression = armExpression(arm).replaceAll('m.', '');
-      expect(indexes, `no index supports search arm: ${arm}`).toContain(expression);
+      const escaped = expression.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // Match the actual index definition, not any occurrence in the file text:
+      // a bare `snippet` would otherwise be satisfied by the search_vector index.
+      const re = arm.includes(' @@ ')
+        ? new RegExp(`USING\\s+GIN\\s*\\(\\s*${escaped}\\s*\\)`)
+        : new RegExp(`USING\\s+GIN\\s*\\(\\s*\\(?${escaped}\\)?\\s+gin_trgm_ops`);
+      expect(indexes, `no index supports search arm: ${arm}`).toMatch(re);
     }
   });
 
