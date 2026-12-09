@@ -10,7 +10,19 @@ import type { Request, Response } from 'express';
 const router = Router();
 const PUBLIC_FAILURE_LIMIT = 30;
 const PUBLIC_FAILURE_WINDOW_MS = 60 * 1000;
+// A subscription feed is a rolling view, not an archive: importers keep history
+// bounded so one request never selects and serializes every event ever stored.
+const FEED_PAST_YEARS = 1;
+const FEED_FUTURE_YEARS = 2;
 const invalidResponse = (res: Response) => res.status(404).type('text').send('Not found');
+
+interface FeedStateRow extends DbRow {
+  id: string;
+  calendar_ids: string[];
+  owner_user_id: string;
+  /** [calendar id, sync version, name] per calendar, ordered by id. */
+  calendar_state: Array<[string, string, string]> | null;
+}
 
 function compareFeedRows(left: DbRow, right: DbRow) {
   for (const field of ['starts_at', 'calendar_id', 'id']) {
@@ -20,6 +32,24 @@ function compareFeedRows(left: DbRow, right: DbRow) {
     if (leftValue > rightValue) return 1;
   }
   return 0;
+}
+
+/** The rolling window a feed exposes, anchored to UTC day boundaries so validators stay stable within a day. */
+function feedWindow(now = new Date()) {
+  const start = new Date(Date.UTC(now.getUTCFullYear() - FEED_PAST_YEARS, now.getUTCMonth(), now.getUTCDate()));
+  const end = new Date(Date.UTC(now.getUTCFullYear() + FEED_FUTURE_YEARS, now.getUTCMonth(), now.getUTCDate()));
+  return { start, end };
+}
+
+/**
+ * A cheap validator over the calendars a feed exposes. Every event write bumps
+ * `calendars.sync_version` (0065_calendar_sync_changes.sql), so this changes
+ * whenever the serialized feed could, without reading or serializing one event.
+ * The window is part of the validator because the representation depends on it.
+ */
+function feedEtag(state: readonly unknown[], start: Date, end: Date): string {
+  const seed = JSON.stringify({ state, window: [start.toISOString(), end.toISOString()] });
+  return `"${crypto.createHash('sha256').update(seed).digest('hex')}"`;
 }
 
 async function publicFailureOrLimited(req: Request, res: Response) {
@@ -39,24 +69,40 @@ router.get(['/calendar/feeds/:token.ics', '/calendar/feeds/:token'], async (req:
   if (await publicFailureOrLimited(req, res)) return;
   const hash = hashCalendarFeedToken(feedToken);
   if (!hash) return invalidResponse(res);
-  const result = await query(
-    `SELECT f.calendar_ids, c.id AS calendar_id, c.name AS calendar_name, e.id, e.uid, e.summary, e.description,
-            e.location, e.url, e.starts_at, e.ends_at, e.all_day, e.created_at, e.updated_at
+  const { start: windowStart, end: windowEnd } = feedWindow();
+  // One aggregate read decides both existence and the validator. Nothing from
+  // the event table is selected, and nothing is serialized, for a 304.
+  const stateResult = await query<FeedStateRow>(
+    `SELECT f.id, f.calendar_ids, f.owner_user_id,
+            (SELECT COALESCE(jsonb_agg(jsonb_build_array(c.id::text, c.sync_version::text, c.name) ORDER BY c.id), '[]'::jsonb)
+               FROM calendars c
+              WHERE c.id = ANY(f.calendar_ids) AND c.owner_user_id = f.owner_user_id) AS calendar_state
        FROM calendar_secret_feeds f
-       JOIN calendars c ON c.id = ANY(f.calendar_ids) AND c.owner_user_id = f.owner_user_id
-       LEFT JOIN calendar_events e ON e.calendar_id = c.id AND e.user_id = f.owner_user_id
-      WHERE f.token_hash = $1 AND f.revoked_at IS NULL
-      ORDER BY e.starts_at ASC NULLS LAST, c.id ASC, e.id ASC`,
+      WHERE f.token_hash = $1 AND f.revoked_at IS NULL`,
     [hash],
   );
-  if (!result.rows.length) return invalidResponse(res);
-  const events = result.rows.filter(row => row.id).sort(compareFeedRows);
-  const names = [...new Set(result.rows.map(row => row.calendar_name).filter(Boolean))].sort();
-  const body = serializeCalendarFeed(events, names.join(', ') || 'Inboxora');
-  const etag = `"${crypto.createHash('sha256').update(body).digest('hex')}"`;
+  const feed = stateResult.rows[0];
+  const calendarState = feed?.calendar_state;
+  // No feed, or a feed whose calendars are all gone, keeps the original 404:
+  // the joined event query used to produce no rows for either.
+  if (!feed || !Array.isArray(calendarState) || calendarState.length === 0) return invalidResponse(res);
+  const etag = feedEtag(calendarState, windowStart, windowEnd);
   res.set({ 'Content-Type': 'text/calendar; charset=utf-8', 'Cache-Control': 'private, no-cache, must-revalidate', ETag: etag, 'X-Content-Type-Options': 'nosniff' });
   const validators = String(req.headers['if-none-match'] || '').split(',').map(value => value.trim());
   if (validators.includes('*') || validators.includes(etag) || validators.includes(`W/${etag}`)) return res.status(304).end();
+  const result = await query(
+    `SELECT c.id AS calendar_id, c.name AS calendar_name, e.id, e.uid, e.summary, e.description,
+            e.location, e.url, e.starts_at, e.ends_at, e.all_day, e.created_at, e.updated_at
+       FROM calendars c
+       LEFT JOIN calendar_events e ON e.calendar_id = c.id AND e.user_id = $2
+         AND (e.recurring OR (e.starts_at < $4 AND e.ends_at >= $3))
+      WHERE c.id = ANY($1) AND c.owner_user_id = $2
+      ORDER BY e.starts_at ASC NULLS LAST, c.id ASC, e.id ASC`,
+    [feed.calendar_ids, feed.owner_user_id, windowStart, windowEnd],
+  );
+  const events = result.rows.filter(row => row.id).sort(compareFeedRows);
+  const names = [...new Set(calendarState.map(entry => entry[2]).filter(Boolean))].sort();
+  const body = serializeCalendarFeed(events, names.join(', ') || 'Inboxora');
   return res.send(body);
 });
 
