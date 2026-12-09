@@ -60,6 +60,7 @@ vi.mock('./graphMailContinuity.js', () => ({
   lockGraphMailWrites: mocks.lockGraphMailWrites,
   admitGraphDeltaLocation: mocks.admitGraphDeltaLocation,
   prepareGraphDeltaPage: mocks.prepareGraphDeltaPage,
+  readGraphLocationSnapshots: vi.fn(async () => new Map()),
 }));
 vi.mock('./graphMessageIdType.js', () => ({ immutableIdsEnabled: mocks.immutableIdsEnabled }));
 vi.mock('./graphPendingMessageRemovals.js', () => ({
@@ -73,12 +74,16 @@ vi.mock('./graphLegacyMessageBindingRepair.js', () => ({
 }));
 vi.mock('./graphLegacyMessageBindings.js', () => ({
   bindVerifiedLegacyGraphMessage: mocks.bindVerifiedLegacyGraphMessage,
+  bindVerifiedLegacyGraphMessages: vi.fn(async () => {}),
 }));
 vi.mock('../../mailFlagState.js', () => ({ deferMailFlagReadback: mocks.deferMailFlagReadback }));
 vi.mock('../../mailStateEvents.js', () => ({ publishMailStateChanged: mocks.publishMailStateChanged }));
 vi.mock('../../providerIngestRules.js', () => ({ applyIngestRulesToRows: mocks.applyIngestRulesToRows }));
 vi.mock('../../providerMailNotifications.js', () => ({ scheduleProviderMailNotifications: mocks.scheduleProviderMailNotifications }));
-vi.mock('../../conversationRowIngest.js', () => ({ persistConversationCopyForRow: mocks.persistConversationCopyForRow }));
+vi.mock('../../conversationRowIngest.js', () => ({
+  persistConversationCopyForRow: mocks.persistConversationCopyForRow,
+  persistConversationCopiesForRows: vi.fn(async () => {}),
+}));
 
 import { syncGraphMailMessagesForAccount, syncGraphMailMessagesForFolder } from './graphMailSync.js';
 

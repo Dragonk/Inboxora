@@ -75,6 +75,24 @@ suite('Graph message continuity on PostgreSQL',()=>{
     expect(moved.moved).toBe(true);expect(moved.uid).not.toBe(providerUidForGraphMessage('new'));
     expect((await rows()).find(row=>row.id===unrelated)).toMatchObject({provider_message_id:'unrelated',is_deleted:false});
   });
+  it('reserves the next compatibility UID for a page when the folder already owns the first one',async()=>{
+    const unrelated=await message('unrelated','INBOX',{uid:providerUidForGraphMessage('native')});
+    const applied=await withTransaction(client=>applyGraphMailMessagesPage(client,{userId,accountId,connectionId,folderPath:'INBOX',remoteFolderId:'graph-inbox'},[{id:'native',subject:'native page row'}]));
+    expect(applied.created).toBe(1);
+    const actual=await rows();
+    expect(actual.find(row=>row.id===unrelated)).toMatchObject({uid:providerUidForGraphMessage('native')});
+    expect(actual.find(row=>row.provider_message_id==='native')?.uid).not.toBe(providerUidForGraphMessage('native'));
+  });
+  it('binds a page row to its unambiguous legacy counterpart in one candidate read',async()=>{
+    const legacy=await message(null,'INBOX',{rfc:'<shared@example.test>'});
+    const applied=await withTransaction(client=>applyGraphMailMessagesPage(client,{userId,accountId,connectionId,folderPath:'INBOX',remoteFolderId:'graph-inbox'},[{
+      id:'native-shared',internetMessageId:'<shared@example.test>',
+      from:{emailAddress:{address:'sender@example.test'}},receivedDateTime:'2026-09-25T12:00:00Z',
+    }]));
+    expect(applied.created).toBe(1);
+    const binding=await query<{canonical_message_id:string}>('SELECT canonical_message_id FROM graph_legacy_message_bindings WHERE legacy_message_id=$1',[legacy]);
+    expect(binding.rows).toEqual([{canonical_message_id:applied.rowIds[0]}]);
+  });
   it('retains dependent duplicate data as an alias instead of physically deleting it',async()=>{
     const id=await message('old','Spam');
     const duplicate=await message('new','INBOX',{uid:providerUidForGraphMessage('new'),body:'Cached provider body'});

@@ -66,8 +66,8 @@ function goldenRow(overrides = {}) {
     unread_count: 2,
     visible_copy_count: 6,
     latest_copy_id: '55555555-5555-4555-8555-555555555555',
-    total_count: 1,
     sort_date: '2026-08-25T12:00:00.000Z',
+    sort_date_cursor: '2026-08-25T12:00:00.000000Z',
     logical_messages: Array.from({ length: 5 }, (_, index) => ({
       id: `logical-${index + 1}`,
       latestCopyId: `copy-${index + 1}`,
@@ -91,14 +91,17 @@ describe('GET /api/mail/conversations list contract', () => {
 
   beforeEach(() => mockQuery.mockReset());
 
-  it('uses INBOX only as an entry condition and returns all 5 logical children from 6 copies', async () => {
+  it('pages first, then aggregates, using INBOX only as an entry condition', async () => {
     mockQuery.mockResolvedValueOnce({ rows: [goldenRow()] });
 
     const response = await fetch(`${base}/api/mail/conversations?accountId=${ACCOUNT_A}&folder=INBOX`, {
       headers: { 'x-test-user': 'user-a' },
     });
     expect(response.status).toBe(200);
-    const conversations = conversationRows(await response.json());
+    const body = await response.json();
+    // The old COUNT(*) OVER() total is gone; consumers must request a count explicitly.
+    expect(body).not.toHaveProperty('total');
+    const conversations = conversationRows(body);
     expect(conversations).toHaveLength(1);
     const conversation = conversations[0];
     if (conversation === undefined) {
@@ -111,6 +114,8 @@ describe('GET /api/mail/conversations list contract', () => {
       copy_count: 6,
     });
     expect(conversation.logical_messages).toHaveLength(5);
+    // The cursor-only helper column never leaks into the response.
+    expect(conversation).not.toHaveProperty('sort_date_cursor');
 
     const firstCall = mockQuery.mock.calls[0];
     if (firstCall === undefined) {
@@ -128,6 +133,15 @@ describe('GET /api/mail/conversations list contract', () => {
     expect(sql).toContain('JOIN messages m ON m.conversation_id = c.id AND m.account_id = c.account_id');
     expect(sql).toContain('WHERE lm.conversation_id = c.id AND lm.account_id = c.account_id');
     expect(sql).not.toContain('COUNT(DISTINCT m.message_id)');
+    // Page isolation: the CTE that touches conversations is limited, and the
+    // expensive aggregation runs only over its rows.
+    expect(sql).toContain('WITH page AS MATERIALIZED');
+    const pageCte = sql.match(/WITH page AS MATERIALIZED \(([\s\S]*?)\n {4}\)\n {4}SELECT/);
+    expect(pageCte).not.toBeNull();
+    expect(pageCte?.[1]).toContain('LIMIT $4');
+    expect(pageCte?.[1]).not.toContain('JOIN messages m ON');
+    expect(sql).toContain('FROM page p');
+    expect(sql).not.toContain('COUNT(*) OVER()');
   });
 
   it('keeps the same RFC exchange as two account-local unified rows', async () => {
@@ -137,7 +151,6 @@ describe('GET /api/mail/conversations list contract', () => {
         conversation_id: CONVERSATION_B,
         account_id: ACCOUNT_B,
         latest_copy_id: '66666666-6666-4666-8666-666666666666',
-        total_count: 2,
         logical_messages: [{ id: 'logical-b', latestCopyId: 'copy-b' }],
         logical_message_count: 1,
         copy_count: 1,
@@ -153,9 +166,92 @@ describe('GET /api/mail/conversations list contract', () => {
       [CONVERSATION_A, ACCOUNT_A],
       [CONVERSATION_B, ACCOUNT_B],
     ]);
-    const [sql] = mockQuery.mock.calls[0];
+    const [sql, params] = mockQuery.mock.calls[0];
     expect(sql).toContain('m_entry.account_id = c.account_id');
     expect(sql).toContain('include_in_unified_inbox = true');
     expect(sql).toContain('ca.account_id = c.account_id');
+    expect(sql).toContain('m_entry.folder = $2');
+    expect(params?.slice(0, 2)).toEqual(['user-a', 'INBOX']);
+  });
+
+  it('keeps every entry filter when unread, category and search are combined', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+
+    const response = await fetch(`${base}/api/mail/conversations?accountId=${ACCOUNT_A}&folder=INBOX&unreadOnly=1&category=primary&search=invoice`, {
+      headers: { 'x-test-user': 'user-a' },
+    });
+    expect(response.status).toBe(200);
+
+    const [sql, params] = mockQuery.mock.calls[0];
+    if (params === undefined) {
+      throw new Error('Expected query parameters');
+    }
+    const pageCte = sql?.match(/WITH page AS MATERIALIZED \(([\s\S]*?)\n {4}\)\n {4}SELECT/);
+    expect(pageCte).not.toBeNull();
+    const entrySql = pageCte?.[1] ?? '';
+    expect(entrySql).toContain('m_entry.conversation_id = c.id');
+    expect(entrySql).toContain('m_entry.account_id = c.account_id');
+    expect(entrySql).toContain('m_entry.is_deleted = false');
+    expect(entrySql).toContain('vb.legacy_message_id = m_entry.id');
+    expect(entrySql).toContain('m_entry.account_id = $2');
+    expect(entrySql).toContain('m_entry.folder = $3');
+    expect(entrySql).toContain('m_entry.is_read = false');
+    expect(entrySql).toContain("COALESCE(m_entry.category, 'primary') = $4");
+    expect(entrySql).toContain('m_entry.subject ILIKE $5');
+    expect(entrySql).toContain('NOT EXISTS (SELECT 1 FROM conversation_aliases ca');
+    expect(entrySql).not.toContain('include_in_unified_inbox');
+    expect(params).toEqual(['user-a', ACCOUNT_A, 'INBOX', 'primary', '%invoice%', 50]);
+  });
+
+  it('round-trips an opaque cursor with microseconds and the conversation id', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [goldenRow({
+      sort_date: '2026-08-25T12:00:00.123Z',
+      sort_date_cursor: '2026-08-25T12:00:00.123456Z',
+    })] });
+
+    const first = await fetch(`${base}/api/mail/conversations?limit=1`, { headers: { 'x-test-user': 'user-a' } });
+    expect(first.status).toBe(200);
+    const firstBody = await first.json() as { nextCursor?: string };
+    expect(typeof firstBody.nextCursor).toBe('string');
+    const decoded = JSON.parse(Buffer.from(String(firstBody.nextCursor), 'base64url').toString('utf8')) as { date: string; id: string };
+    expect(decoded).toEqual({ date: '2026-08-25T12:00:00.123456Z', id: CONVERSATION_A });
+
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    const second = await fetch(`${base}/api/mail/conversations?limit=1&cursor=${encodeURIComponent(String(firstBody.nextCursor))}`, {
+      headers: { 'x-test-user': 'user-a' },
+    });
+    expect(second.status).toBe(200);
+    expect((await second.json() as { nextCursor?: string }).nextCursor).toBeNull();
+
+    const [sql, params] = mockQuery.mock.calls[1];
+    expect(sql).toContain('AND (COALESCE(c.last_message_at, c.created_at), c.id) < ($2::timestamptz, $3::uuid)');
+    expect(params).toEqual(['user-a', '2026-08-25T12:00:00.123456Z', CONVERSATION_A, 1]);
+  });
+
+  it('orders and pages a NULL last_message_at conversation by its created_at fallback', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [goldenRow({
+      sort_date: '2026-08-20T09:30:00.000Z',
+      sort_date_cursor: '2026-08-20T09:30:00.654321Z',
+    })] });
+
+    const response = await fetch(`${base}/api/mail/conversations?limit=1`, { headers: { 'x-test-user': 'user-a' } });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { nextCursor?: string };
+    const decoded = JSON.parse(Buffer.from(String(body.nextCursor), 'base64url').toString('utf8')) as { date: string; id: string };
+    expect(decoded).toEqual({ date: '2026-08-20T09:30:00.654321Z', id: CONVERSATION_A });
+
+    const [sql] = mockQuery.mock.calls[0];
+    // The same COALESCE expression is the ORDER BY key, the cursor predicate and sort_date.
+    expect(sql).toContain('ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC');
+    expect(sql).toContain('COALESCE(c.last_message_at, c.created_at) AS sort_date');
+  });
+
+  it('rejects a malformed cursor instead of silently starting at the first page', async () => {
+    const response = await fetch(`${base}/api/mail/conversations?cursor=${encodeURIComponent(Buffer.from('{"date":"2026-08-25T12:00:00Z"}').toString('base64url'))}`, {
+      headers: { 'x-test-user': 'user-a' },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'Invalid conversation cursor' });
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });
