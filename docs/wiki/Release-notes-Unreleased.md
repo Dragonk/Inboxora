@@ -447,3 +447,75 @@ sent intact; requests without a body are unchanged.
   that a request without a body carries neither `Content-Length` nor
   `Transfer-Encoding`.
 - The backend unit suite (379 files), backend typecheck and backend lint pass.
+## Mail search predicate indexes (migration 0180)
+
+`0180_mail_search_predicate_indexes.sql` runs after `0179` and adds six GIN
+indexes built with `CREATE INDEX CONCURRENTLY`, so that every arm of the
+per-term mail-search OR is index-supported:
+
+- trigram (`pg_trgm`) on `to_addresses::text`, `cc_addresses::text`, `snippet`,
+  `body_text` and on the capped html-stripped body
+  `regexp_replace(LEFT(coalesce(body_html,''), 600000), '<[^>]*>', ' ', 'g')`;
+- `to_tsvector('english', LEFT(coalesce(body_text,''), 600000))`.
+
+Existing trigram indexes already covered `from_name`, `from_email` and
+`subject`, and a GIN index covered the stored `search_vector`. The search query
+itself is unchanged: the indexes mirror its expressions byte for byte, so
+matching semantics stay exactly the same (substring `ILIKE`, not FTS-only).
+
+### Why this approach
+
+Two directions were measured on a throwaway PostgreSQL 16 with 300k messages
+and 1.65 GB of realistic body text:
+
+- **Indexes for every arm (chosen).** All six selective benchmark cases
+  (`invoice` in a folder, all folders, two terms, a Polish inflected term, a
+  negated term and `in:Archive`) went from the 30 s `statement_timeout` to
+  96-1034 ms, and the plans use `BitmapOr` over all ten arms with no
+  `Seq Scan` on `messages`.
+- **Normalized stored columns plus a restructured query.** Simulating its
+  cheaper recheck (stored stripped text and stored tsvector) still took 10.5 s
+  for a common term, which remains over the timeout, while requiring a schema
+  change, a trigger, a batched backfill, retention integration and a guard for
+  the 1 MB tsvector limit. It was rejected.
+
+The new indexes add about 570 MB on a 1.85 GB mailbox and GIN write
+amplification on `messages`; the build took about 9 minutes for 300k messages.
+
+### Operator impact
+
+- Apply the migration before deploying the application version that expects
+  it. It is additive: no row is rewritten and no existing index is dropped.
+- `CONCURRENTLY` does not block mail writes, but it is slower than a plain
+  build, uses disk roughly equal to the final index size and produces WAL. On a
+  large mailbox run it in a low-traffic window; plan for minutes and for
+  temporary I/O.
+- If a build is interrupted, `IF NOT EXISTS` keeps the resulting INVALID
+  index. A repair migration (the `0175` precedent: `DROP INDEX`, then rebuild)
+  must handle it; the runner will not re-run the same migration.
+
+### Known limitations
+
+- Very common terms can still exceed `statement_timeout`: the bitmap recheck
+  has to evaluate the exact predicate on many candidate rows. This was already
+  the case before the change and is not made worse by it; early-terminating
+  ranked search is a separate improvement.
+- Terms shorter than three characters have no trigrams and cannot use the
+  trigram indexes; they fall back to a scan, as before.
+- The FTS arm keeps the 600k-character cap on the body text (the existing
+  1 MB tsvector guard). The `ILIKE` body arm reads the full column, so a match
+  beyond the cap is still found.
+
+### Validation
+
+- Measured with the real `searchMail()` on PostgreSQL 16: p50 of five warm runs
+  per case, before (all cases timed out at 30 s) and after (96-1034 ms for the
+  selective cases). The captured plans show `BitmapOr` over the ten arms.
+- `mailSearch.test.ts` cross-checks every positive-term arm against the index
+  definitions in the migration chain, pins the exact arm expressions, and
+  asserts the account/soft-delete/folder/trash/access scope and the unchanged
+  negation rule.
+- `mailSearch.integration.test.ts` adds Polish inflected bodies, an html-only
+  body, a mid-word substring and a body longer than the FTS cap.
+- `migrationIntegrity.test.ts` pins `0180` after `0179`, the `-- no-transaction`
+  marker and the concurrent index statements.

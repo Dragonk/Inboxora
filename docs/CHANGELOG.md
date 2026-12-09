@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- Mail search now has a supporting GIN index for every arm of its per-term predicate (`0180_mail_search_predicate_indexes.sql`, after `0179`): trigram indexes on the recipient/cc text, snippet, full body text and the capped html-stripped body, plus a tsvector index on the capped body text. The query and its match semantics are unchanged; PostgreSQL can now use a BitmapOr instead of sequentially scanning every message of the account and running the regexp and `to_tsvector()` per row. On a 300k-message PostgreSQL 16 mailbox with realistic bodies, the selective search cases went from the 30 s `statement_timeout` to 96-1034 ms.
 - The MCP pages are code-split out of the entry bundle and the composer is no longer preloaded right after sign-in. In the measured build the JavaScript preloaded by `index.html` dropped from 3.01 MB raw / 900 KB gzip to 1.86 MB / 585 KB gzip.
 - The scheduled-mail list polls every 5 s only while the queue has active work (a row that can still change state) or its view is open; an idle or history-only queue falls back to one request per minute and a hidden tab never polls. Change events still refresh immediately.
 - Returning to the tab no longer throws away the warm mail-list snapshot: the existing socket-revival refresh revalidates it without invalidating the cache.
