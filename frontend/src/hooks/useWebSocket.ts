@@ -1,6 +1,6 @@
+import i18n from '../i18n.ts';
 import { openNotificationMessage } from '../utils/notificationNavigation.ts';
 import { useEffect, useRef, useCallback } from 'react';
-import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import { api } from '../utils/api.ts';
 import { installCapacitorNativeBridge } from '../utils/capacitorNativeBridge.ts';
@@ -152,7 +152,6 @@ function parseWsMessage(raw: string): DecodedWsMessage | null {
 }
 
 export function useWebSocket() {
-  const { t } = useTranslation();
   const wsRef = useRef<HeartbeatWebSocket | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
@@ -165,7 +164,9 @@ export function useWebSocket() {
   // reconnecting, which made a wake-triggered reconnect look like a first connect.
   const hasConnectedBefore = useRef(false);
   const { addNotification, updateAccount, setBackfillProgress } = useStore();
-
+  // A language change gives `t` a new identity. Keep it in a ref so it never
+  // re-creates handleMessage/connect and tears down a healthy socket (the
+  // cleanup cancels mail refresh and invalidates in-flight unread requests).
   const handleMessage = useCallback((data: DecodedWsMessage) => {
     if (!isWsIncomingMessage(data)) {
       dispatchPluginWsMessage(data);
@@ -205,19 +206,19 @@ export function useWebSocket() {
             const notificationEpoch = useStore.getState().authEpoch;
             const notification = {
               type: 'new_mail',
-              actionLabel: t('common.view'),
+              actionLabel: i18n.t('common.view'),
               onAction: () => { void openNotificationMessage(latest.id, accountId, notificationEpoch).catch(() => {
                 const state = useStore.getState();
                 if (state.authEpoch === notificationEpoch && state.user && !state.isLocked) {
-                  addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
+                  addNotification({ type: 'error', title: i18n.t('accountUi.targetUnavailable') });
                 }
               }); },
               accountId,
               folder: folder || 'INBOX',
               messageId: latest.id,
               message: latest,
-              title: latest.fromName || latest.fromEmail || t('notifications.newMessage'),
-              body: [latest.subject, latest.snippet].filter(Boolean).join('\n') || t('common.noSubject'),
+              title: latest.fromName || latest.fromEmail || i18n.t('notifications.newMessage'),
+              body: [latest.subject, latest.snippet].filter(Boolean).join('\n') || i18n.t('common.noSubject'),
               count: alertCount,
             };
 
@@ -324,7 +325,7 @@ export function useWebSocket() {
       }
 
       case 'folder_emptied': {
-        addNotification({ title: data.ok ? t('sidebar.emptied') : t('sidebar.emptyFailed') });
+        addNotification({ title: data.ok ? i18n.t('sidebar.emptied') : i18n.t('sidebar.emptyFailed') });
         requestMailRefresh(data.accountId);
         break;
       }
@@ -362,7 +363,7 @@ export function useWebSocket() {
       }
 
     }
-  }, [addNotification, updateAccount, setBackfillProgress, t]);
+  }, [addNotification, updateAccount, setBackfillProgress]);
 
   const connect = useCallback(() => {
     // Clean up any existing socket before opening a new one — prevents duplicate

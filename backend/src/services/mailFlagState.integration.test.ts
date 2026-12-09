@@ -8,9 +8,10 @@ import { GOOGLE_GRANT_AUDIENCE, GOOGLE_ISSUER, storeOAuthGrant, upsertProviderCo
 import type { FetchLike } from './providerAuthService.js';
 import { acquireRefreshLease } from './providerTokenService.js';
 import {
-  deferMailFlagReadback, drainMailFlagIntents, drainMailFlagReadbacks, enqueueMailFlagIntent, enqueueMailFlagIntentIfAbsent, processMailFlagIntent,
+  deferMailFlagReadback, drainMailFlagIntents, drainMailFlagReadbacks, enqueueMailFlagIntent, enqueueMailFlagIntentIfAbsent, flushMailFlagBroadcasts, processMailFlagIntent, reconcileMailFlagFolderCounts,
 } from './mailFlagState.js';
 import type { MailFlagPorts } from './mailFlagState.js';
+import { _resetDiagnosticsRing, getSyncSignalsRaw } from './diagnosticsRing.js';
 import type { ProviderAdapterOutcome } from './providerMutationService.js';
 import { mailFlagResponse, pushProviderMessageFlags } from './providerMailFlagWrite.js';
 
@@ -63,6 +64,7 @@ suite('durable mail flags (real PostgreSQL, synthetic provider)', () => {
       VALUES($1, $2, 4, 'INBOX', 'synthetic-remote', false, false)`, [messageId, accountId]);
   });
   afterEach(async () => {
+    await flushMailFlagBroadcasts();
     await pool.query('DELETE FROM users WHERE id = $1', [userId]);
     if (extraUserId) await pool.query('DELETE FROM users WHERE id = $1', [extraUserId]);
     extraUserId = undefined;
@@ -157,11 +159,67 @@ suite('durable mail flags (real PostgreSQL, synthetic provider)', () => {
     expect(await flags()).toEqual({ is_read: true, is_starred: false });
     expect((await intent()).status).toBe('confirmed');
     expect((await pool.query<{ unread_count: number }>('SELECT unread_count FROM folders WHERE account_id = $1', [accountId])).rows[0]!.unread_count).toBe(0);
+    await flushMailFlagBroadcasts();
     expect(port.broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: 'message_flags' }), userId);
     expect(mailFlagResponse([
       { id: 'confirmed', ...result }, { id: 'waiting', status: 'retryable' },
       { id: 'unknown', status: 'outcome_unknown' }, { id: 'denied', status: 'permanent', code: 'PROVIDER_AUTH_REQUIRED' },
     ])).toMatchObject({ ok: true, updated: ['confirmed'], pending: ['waiting', 'unknown'], failed: ['denied'] });
+  });
+
+  it('does not touch folder unread counts for a star-only confirmation', async () => {
+    await pool.query('UPDATE folders SET unread_count = 7 WHERE account_id = $1', [accountId]);
+    await enqueue(true, '\\Flagged');
+    const port = manager();
+    expect(await processMailFlagIntent(messageId, '\\Flagged', {
+      manager: port, write: async () => ({ status: 'committed' }),
+    })).toEqual({ status: 'confirmed' });
+    // 7 is deliberately drifted: only a full recount would change it, and a
+    // star change must never recount or adjust unread state.
+    expect((await pool.query<{ unread_count: number }>('SELECT unread_count FROM folders WHERE account_id = $1', [accountId])).rows[0]!.unread_count).toBe(7);
+    await flushMailFlagBroadcasts();
+    expect(port.broadcast).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'message_flags',
+      changes: [expect.objectContaining({ id: messageId, is_starred: true })],
+    }), userId);
+  });
+
+  it('coalesces a bulk read into one notification batch per account and keeps the count exact', async () => {
+    const inputs = await batchMessages(12);
+    await pushProviderMessageFlags(inputs, { manager: manager() }, { immediateLimit: 0 });
+    await pool.query('UPDATE folders SET unread_count = (SELECT COUNT(*) FROM messages WHERE account_id = $1) WHERE account_id = $1', [accountId]);
+    const port = manager();
+    const write = vi.fn<NonNullable<MailFlagPorts['write']>>(async () => ({ status: 'committed' }));
+    await drainMailFlagIntents({ manager: port, write }, 25, accountId);
+    expect(write).toHaveBeenCalledTimes(12);
+    expect((await pool.query<{ unread_count: number }>('SELECT unread_count FROM folders WHERE account_id = $1', [accountId])).rows[0]!.unread_count).toBe(0);
+    const events = port.broadcast.mock.calls.map(([event]) => event);
+    const flagEvents = events.filter(event => event.type === 'message_flags');
+    expect(flagEvents).toHaveLength(1);
+    expect(flagEvents[0]!.changes).toHaveLength(12);
+    expect(events.filter(event => event.type === 'sync_complete')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'folders_synced')).toHaveLength(1);
+  });
+
+  it('clamps an unread delta at zero and reports the dropped amount', async () => {
+    _resetDiagnosticsRing();
+    await pool.query('UPDATE folders SET unread_count = 0 WHERE account_id = $1', [accountId]);
+    await enqueue(true);
+    await drainMailFlagIntents({ manager: manager(), write: async () => ({ status: 'committed' }) }, 25, accountId);
+    expect((await pool.query<{ unread_count: number }>('SELECT unread_count FROM folders WHERE account_id = $1', [accountId])).rows[0]!.unread_count).toBe(0);
+    expect(getSyncSignalsRaw()).toEqual([expect.objectContaining({
+      sig: 'mail_flag_unread_clamp', accountId, count: 1, sumMag: 1,
+    })]);
+  });
+
+  it('reconciles a drifted folder count from the message source of truth', async () => {
+    _resetDiagnosticsRing();
+    await pool.query('UPDATE folders SET unread_count = 9 WHERE account_id = $1', [accountId]);
+    await reconcileMailFlagFolderCounts(accountId, ['INBOX'], { force: true });
+    expect((await pool.query<{ unread_count: number }>('SELECT unread_count FROM folders WHERE account_id = $1', [accountId])).rows[0]!.unread_count).toBe(1);
+    expect(getSyncSignalsRaw()).toEqual([expect.objectContaining({
+      sig: 'mail_flag_unread_reconciled', accountId, count: 1, sumMag: 8,
+    })]);
   });
 
   for (const oldOutcome of ['committed', 'permanent'] as const) {
