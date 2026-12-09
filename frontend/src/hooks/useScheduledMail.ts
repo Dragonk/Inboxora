@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
-import { scheduledApi, scheduledEditToDraft, scheduledActionErrorKey, type ScheduledSummary, type ScheduleSelection } from '../utils/scheduledMail.ts';
+import { scheduledApi, scheduledEditToDraft, scheduledActionErrorKey, scheduledFastPoll, type ScheduledSummary, type ScheduleSelection } from '../utils/scheduledMail.ts';
 import { createScheduledRefresh } from '../utils/scheduledRefresh.ts';
 import { mergeScheduledVisit } from '../utils/scheduledVisit.ts';
 
@@ -40,7 +40,7 @@ export function useScheduledMail() {
   // screen. An idle queue keeps the slow fallback; mutations still arrive through
   // inboxora:scheduled-changed.
   const pollFastRef = useRef(true);
-  pollFastRef.current = active || globalItems.length > 0;
+  pollFastRef.current = scheduledFastPoll(active, globalItems);
   // Successful cancellation is terminal, even if an older list response arrives later.
   const cancelled = useRef(new Set<string>());
   const open = useCallback((event?: Event) => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scheduledApi, scheduledEditToDraft, type ScheduledEdit } from './scheduledMail.ts';
+import { scheduledApi, scheduledEditToDraft, scheduledFastPoll, type ScheduledEdit } from './scheduledMail.ts';
 
 const edit: ScheduledEdit = {
   id: 'queued-1', revision: 3, state: 'editing', scheduledAt: '2030-07-01T08:30:00Z', timeZone: 'Europe/Warsaw',
@@ -64,4 +64,17 @@ test('dismiss uses only the versioned dismissal route and exact replay retains i
       assert.deepEqual(JSON.parse(String(call.options?.body)), { revision: 3 });
     }
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('fast polling follows active work, not retained terminal history', () => {
+  const row = (state: 'pending' | 'sent' | 'cancelled' | 'dismissed' | 'failed' | 'uncertain') => ({ state });
+  assert.equal(scheduledFastPoll(false, []), false);
+  assert.equal(scheduledFastPoll(true, []), true);
+  assert.equal(scheduledFastPoll(false, [row('pending')]), true);
+  assert.equal(scheduledFastPoll(false, [row('failed'), row('uncertain')]), true);
+  // Dismissed/sent/cancelled rows stay in the list for days; they must not
+  // keep a closed view polling every five seconds.
+  assert.equal(scheduledFastPoll(false, [row('dismissed')]), false);
+  assert.equal(scheduledFastPoll(false, [row('sent'), row('cancelled')]), false);
+  assert.equal(scheduledFastPoll(false, [row('dismissed'), row('pending')]), true);
 });

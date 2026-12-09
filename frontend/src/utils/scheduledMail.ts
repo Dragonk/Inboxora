@@ -80,3 +80,22 @@ export function scheduledActionErrorKey(error: unknown): string {
   return value.code === 'SCHEDULE_PAST' ? 'queue.pastTime'
     : value.status === 409 ? 'queue.conflict' : 'queue.actionError';
 }
+
+/**
+ * Whether the queue poll should run at the fast cadence.
+ *
+ * An open view needs fresh data, and so does a row that can still change state
+ * (delivery, retry, pause, uncertainty). Terminal history - sent, cancelled and
+ * dismissed rows, which the backend retains for days - must not keep a closed
+ * view polling every five seconds.
+ */
+const FAST_POLL_STATES: ReadonlySet<ScheduledState> = new Set([
+  'pending', 'editing', 'preparing', 'sending', 'partial', 'failed', 'uncertain',
+]);
+
+export function scheduledFastPoll(
+  active: boolean,
+  items: ReadonlyArray<Pick<ScheduledSummary, 'state'>>,
+): boolean {
+  return active || items.some(item => FAST_POLL_STATES.has(item.state));
+}
