@@ -23,6 +23,7 @@
 }
 
 {$DOMAIN} {
+    encode gzip
     reverse_proxy frontend:443 {
         transport http {
             import frontend_tls_{$FRONTEND_TLS_MODE:verify}

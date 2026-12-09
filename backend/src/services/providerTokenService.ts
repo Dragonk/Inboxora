@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { withTransaction } from './db.js';
+import { query, withTransaction } from './db.js';
 import { decrypt, encrypt } from './encryption.js';
 import {
   GOOGLE_GRANT_AUDIENCE,
@@ -56,13 +56,15 @@ interface GrantRow {
   client_config_id: string | null; client_id_at_issue: string | null; generation: string | number; status: string;
 }
 
-function toGrantView(row: GrantRow): GrantView {
+function toGrantView(row: GrantRow, cacheAccessToken = false): GrantView {
   return {
     id: row.id,
     connectionId: row.connection_id,
     provider: row.provider,
     audience: row.audience,
-    accessToken: row.access_token_encrypted ? decrypt(row.access_token_encrypted) : null,
+    accessToken: row.access_token_encrypted
+      ? (cacheAccessToken ? cachedAccessToken(row, row.access_token_encrypted) : decrypt(row.access_token_encrypted))
+      : null,
     refreshToken: row.refresh_token_encrypted ? decrypt(row.refresh_token_encrypted) : null,
     expiresAt: row.expires_at,
     scopes: row.scopes ?? [],
@@ -76,23 +78,83 @@ function toGrantView(row: GrantRow): GrantView {
   };
 }
 
+interface CachedAccessToken {
+  generation: number;
+  expiresAt: number;
+  accessToken: string;
+}
+
+/**
+ * Decrypted access tokens, keyed by connection and audience.
+ *
+ * A grant row carries its own generation and expiry, so an entry is reused only while both still
+ * match the row: a refresh (which bumps the generation and expiry) or any other grant write replaces
+ * it, and a provider 401 drops it explicitly. Expiry is still enforced by `usableToken`, so a cached
+ * value is never served past its validity.
+ */
+const accessTokenCache = new Map<string, CachedAccessToken>();
+
+function accessTokenCacheKey(connectionId: string, audience: string): string {
+  return `${connectionId}:${audience}`;
+}
+
+/** Drop cached tokens for a connection after the provider rejected one (401) or the grant changed. */
+export function invalidateAccessTokenCache(connectionId: string): void {
+  const prefix = `${connectionId}:`;
+  for (const key of accessTokenCache.keys()) if (key.startsWith(prefix)) accessTokenCache.delete(key);
+}
+
+function cachedAccessToken(row: GrantRow, encrypted: string): string | null {
+  const key = accessTokenCacheKey(row.connection_id, row.audience);
+  const generation = Number(row.generation);
+  const expiresAt = row.expires_at?.getTime() ?? 0;
+  const cached = accessTokenCache.get(key);
+  if (cached && cached.generation === generation && cached.expiresAt === expiresAt) return cached.accessToken;
+  const accessToken = decrypt(encrypted);
+  if (accessToken === null) return null;
+  accessTokenCache.set(key, { generation, expiresAt, accessToken });
+  return accessToken;
+}
+
+const GRANT_SELECT = `SELECT g.id, g.connection_id, c.provider, g.audience, g.access_token_encrypted,
+        g.refresh_token_encrypted, g.expires_at, g.scopes, g.current_scopes, g.auth_flow, g.client_auth_method,
+        g.client_config_id, g.client_id_at_issue, g.generation, g.status
+   FROM oauth_grants g
+   JOIN provider_connections c ON c.id = g.connection_id
+  WHERE g.connection_id = $1 AND g.audience = $2 AND c.user_id = $3`;
+
+type GrantRowReader = (sql: string, params: unknown[]) => Promise<{ rows: GrantRow[] }>;
+
+async function readGrantRow(exec: GrantRowReader, input: {
+  userId: string;
+  connectionId: string;
+  audience?: string;
+}): Promise<GrantRow | null> {
+  const result = await exec(GRANT_SELECT, [input.connectionId, input.audience ?? GOOGLE_GRANT_AUDIENCE, input.userId]);
+  return result.rows[0] ?? null;
+}
+
 /** Read a grant, enforcing that the connection belongs to the user. */
 export async function readGrantForUser(client: PoolClient, input: {
   userId: string;
   connectionId: string;
   audience?: string;
 }): Promise<GrantView | null> {
-  const result = await client.query<GrantRow>(
-    `SELECT g.id, g.connection_id, c.provider, g.audience, g.access_token_encrypted,
-            g.refresh_token_encrypted, g.expires_at, g.scopes, g.current_scopes, g.auth_flow, g.client_auth_method,
-            g.client_config_id, g.client_id_at_issue, g.generation, g.status
-       FROM oauth_grants g
-       JOIN provider_connections c ON c.id = g.connection_id
-      WHERE g.connection_id = $1 AND g.audience = $2 AND c.user_id = $3`,
-    [input.connectionId, input.audience ?? GOOGLE_GRANT_AUDIENCE, input.userId],
-  );
-  const row = result.rows[0];
+  const row = await readGrantRow((sql, params) => client.query<GrantRow>(sql, params), input);
   return row ? toGrantView(row) : null;
+}
+
+/**
+ * Read for token acquisition: a plain autocommit query instead of a transaction, reusing the
+ * decrypted access token while the stored grant generation and expiry are unchanged.
+ */
+async function readGrantForToken(input: {
+  userId: string;
+  connectionId: string;
+  audience?: string;
+}): Promise<GrantView | null> {
+  const row = await readGrantRow((sql, params) => query<GrantRow>(sql, params), input);
+  return row ? toGrantView(row, true) : null;
 }
 
 /**
@@ -322,7 +384,7 @@ async function getProviderAccessToken<TConfig>(profile: ProviderTokenProfile<TCo
   const now = input.now ?? new Date();
   const skewMs = (Number.isFinite(input.skewSeconds) ? Number(input.skewSeconds) : DEFAULT_SKEW_SECONDS) * 1000;
 
-  const initial = await withTransaction(client => readGrantForUser(client, { userId: input.userId, connectionId: input.connectionId, audience }));
+  const initial = await readGrantForToken({ userId: input.userId, connectionId: input.connectionId, audience });
   if (!initial) throw new ProviderAuthError('GRANT_NOT_FOUND', `No stored ${profile.label} grant for this connection`);
   if (initial.status === 'reauth_required' || initial.status === 'revoked') {
     throw new ProviderAuthError('REAUTH_REQUIRED', `The ${profile.label} grant needs the user to authorize again`);

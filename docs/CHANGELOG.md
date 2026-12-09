@@ -24,7 +24,13 @@ configuration requirements, the **known safe limitations**, and what was verifie
 - The MCP pages are code-split out of the entry bundle and the composer is no longer preloaded right after sign-in. In the measured build the JavaScript preloaded by `index.html` dropped from 3.01 MB raw / 900 KB gzip to 1.86 MB / 585 KB gzip.
 - The scheduled-mail list polls every 5 s only while the queue has active work (a row that can still change state) or its view is open; an idle or history-only queue falls back to one request per minute and a hidden tab never polls. Change events still refresh immediately.
 - Returning to the tab no longer throws away the warm mail-list snapshot: the existing socket-revival refresh revalidates it without invalidating the cache.
+- Add concurrent supporting indexes for provider-operation lookups (`resource_id`, provider message id in the payload) and for the composite tenant foreign keys on `messages`. The journal and the RI triggers previously scanned tables that only grow; no row or existing index is changed.
+- The bundled nginx and Caddy edge configurations now compress text responses (JavaScript, CSS, JSON, XML, SVG) with gzip. nginx defaults to `gzip off`, so the frontend bundle and API JSON were previously transferred uncompressed; already-compressed binary formats (images, woff2) stay uncompressed. A regression test pins the directive on both the Docker and native nginx configurations and the Caddy profile.
+- Microsoft Graph mail: a completed legacy message-binding repair is now skipped instead of rescanning the account on every sync (its state records the account transport generation; `0178_graph_legacy_repair_generation.sql` adds the column, after `0176`, and `0179_graph_legacy_repair_reopen.sql` re-opens the pass when a late legacy row is inserted), the immutable-id preference is resolved once per request/sync instead of per message or folder, and access tokens are reused in-process per connection, generation and expiry while a plain autocommit read replaces a transaction; a provider 401 drops the cached token.
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
+
+### Fixed
+- OIDC token exchange sends an explicit `Content-Length` for a string or buffer body instead of leaving Node to use chunked transfer encoding. Canaille (authlib/hypercorn) does not parse a chunked form body, so after the exchange moved from the global fetch to the internal HTTPS client SSO login failed with `unsupported_grant_type` and "Token exchange failed".
 
 ## [4.4.8] - 2026-12-08
 

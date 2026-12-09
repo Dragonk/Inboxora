@@ -66,14 +66,49 @@ describe('migration integrity', () => {
       "ON domain_outbox (updated_at) WHERE status = 'done'",
     ]) expect(sql).toContain(predicate);
   });
-  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
-    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
+  it('re-opens a completed Graph legacy binding repair when a legacy row is inserted', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0178_graph_legacy_repair_generation.sql'), 'utf8');
+    // A concurrent build keeps the write lock off the messages table.
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0');
+    // The partial index bounds the repair's own legacy-row lookup.
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_messages_legacy_null_provider');
+    expect(sql).toContain('ON messages (account_id)');
+    expect(sql).toContain('WHERE provider_message_id IS NULL');
+    // A late legacy insert invalidates the completion state atomically.
+    expect(sql).toContain('AFTER INSERT ON messages');
+    expect(sql).toContain("SET status = 'pending'");
+    expect(sql).toContain('checkpoint = NULL');
+    expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM/i);
+  });
+  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
     // An interrupted CONCURRENTLY build leaves an INVALID index, which
     // IF NOT EXISTS keeps and which breaks ON CONFLICT with 42P10.
     expect(sql).toMatch(/DROP INDEX IF EXISTS idx_conversation_ingest_failures_unresolved_lookup/);
     expect(sql).toMatch(/CREATE UNIQUE INDEX idx_conversation_ingest_failures_unresolved_lookup/);
     expect(sql).not.toMatch(/CREATE UNIQUE INDEX IF NOT EXISTS/);
     expect(sql).toMatch(/resolved_at IS NULL AND message_row_id IS NOT NULL/);
+  });
+
+  it('adds concurrent hot-path support indexes in 0177 after 0176 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0176_retention_prune_indexes.sql') + 1]).toBe('0177_mail_hot_path_support_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0177_mail_hot_path_support_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // Full statements: a substring check would still pass if a partial
+    // `WHERE is_deleted = false` predicate came back (RI cannot use it).
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_resource_idx
+  ON provider_operations (resource_id, user_id, account_id)
+  WHERE resource_id IS NOT NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_provider_message_idx
+  ON provider_operations (user_id, account_id, (payload->>'providerMessageId'))
+  WHERE (payload->>'providerMessageId') IS NOT NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_fk_conversation_owner_idx
+  ON messages (conversation_id, conversation_user_id, account_id);`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_fk_logical_owner_idx
+  ON messages (logical_message_id, conversation_user_id, account_id);`);
+    expect(sql).not.toMatch(/messages_fk_(conversation|logical)_owner_idx[\s\S]{0,300}is_deleted/);
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
