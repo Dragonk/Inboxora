@@ -161,6 +161,13 @@ function SwipeBackground({ side, actionView, innerRef }: SwipeBackgroundProps) {
   );
 }
 
+/** Server `hasMore` wins over `total`; `total` is only a fallback for older responses. */
+function pageHasMore(data: { messages: unknown[]; total?: number; hasMore?: boolean }, offset: number, limit: number): boolean {
+  if (data.hasMore !== undefined) return data.hasMore;
+  if (data.total !== undefined) return offset + data.messages.length < data.total;
+  return data.messages.length >= limit;
+}
+
 export default function MessageList() {
   const { t } = useTranslation();
   const uiScale = useUiScale();
@@ -543,8 +550,7 @@ export default function MessageList() {
             if (data.total !== undefined) setMessagesTotal(data.total);
             setMessages(applyReadGuard(data.messages));
             setMessagesOffset(data.messages.length);
-            if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
-            else if (data.total !== undefined) setHasMoreMessages(data.messages.length < data.total);
+            setHasMoreMessages(pageHasMore(data, 0, pageSize));
 
             // If a specific non-INBOX folder opened empty, trigger an on-demand IMAP sync.
             // The backend will broadcast sync_complete → inboxora:refresh once done.
@@ -597,8 +603,7 @@ export default function MessageList() {
           setMessagesOffset(currentOffset + data.messages.length);
           // Offset pages carry no exact total; the server's hasMore is the
           // page-boundary signal (LIMIT+1) and must not fall back to `total`.
-          if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
-          else if (data.total !== undefined) setHasMoreMessages(currentOffset + data.messages.length < data.total);
+          setHasMoreMessages(pageHasMore(data, currentOffset, pageSize));
         },
       );
     } catch (err) {
@@ -661,12 +666,8 @@ export default function MessageList() {
             if (kept) msgs = [kept, ...msgs];
           }
           setMessages(msgs);
-          if (sm === 'paginated') setHasMoreMessages(false);
-          else {
-            setMessagesOffset(data.messages.length);
-            if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
-            else if (data.total !== undefined) setHasMoreMessages(data.messages.length < data.total);
-          }
+          if (sm !== 'paginated') setMessagesOffset(data.messages.length);
+          setHasMoreMessages(pageHasMore(data, Number(params.offset), Number(params.limit)));
         },
       );
       if (isCurrent() && selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) {
@@ -840,7 +841,9 @@ export default function MessageList() {
           if (data.total !== undefined) setMessagesTotal(data.total);
           setMessages(applyReadGuard(data.messages));
           setMessagesOffset((pageNum - 1) * pageSize + data.messages.length);
-          setHasMoreMessages(false);
+          // Keep the page-local hasMore: the retained total may be stale (new
+          // mail arrived), and it must not disable Next on the last known page.
+          setHasMoreMessages(pageHasMore(data, (pageNum - 1) * pageSize, pageSize));
           setExpandedThreadId(null);
           if (listRef.current) listRef.current.scrollTop = 0;
         },
@@ -4037,6 +4040,10 @@ export default function MessageList() {
         {/* Pagination footer */}
         {scrollMode === 'paginated' && !loadingMessages && messagesTotal > 0 && (() => {
           const totalPages = Math.ceil(messagesTotal / pageSize) || 1;
+          // `total` is exact only for the page that reported it; a later page can
+          // prove there is another one through hasMore even when the retained
+          // total still says this is the last page.
+          const canGoNext = currentPage < totalPages || hasMoreMessages;
           const btnStyle = (disabled: boolean) => ({
             padding: '5px 14px', fontSize: 12, borderRadius: 6, cursor: disabled ? 'default' : 'pointer',
             background: disabled ? 'transparent' : 'var(--bg-tertiary)',
@@ -4062,10 +4069,10 @@ export default function MessageList() {
               </span>
               <button
                 onClick={() => loadPage(currentPage + 1)}
-                disabled={currentPage >= totalPages}
-                style={btnStyle(currentPage >= totalPages)}
-                onMouseEnter={e => { if (currentPage < totalPages) { e.currentTarget.style.borderColor = 'var(--accent)'; e.currentTarget.style.color = 'var(--accent)'; }}}
-                onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.color = currentPage >= totalPages ? 'var(--text-tertiary)' : 'var(--text-secondary)'; }}
+                disabled={!canGoNext}
+                style={btnStyle(!canGoNext)}
+                onMouseEnter={e => { if (canGoNext) { e.currentTarget.style.borderColor = 'var(--accent)'; e.currentTarget.style.color = 'var(--accent)'; }}}
+                onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.color = !canGoNext ? 'var(--text-tertiary)' : 'var(--text-secondary)'; }}
               >{t('messageList.nextPage')} →</button>
             </div>
           );

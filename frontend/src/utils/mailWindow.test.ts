@@ -44,11 +44,16 @@ test('hasMore false stops the window even when total is larger', async () => {
   const calls: number[][] = [];
   const result = await readMailWindow(async (limit, offset) => {
     calls.push([limit, offset]);
-    return { messages: [{ id: 'only' }], total: 1000, hasMore: false };
-  }, 50);
-  assert.equal(result.messages.length, 1);
+    return {
+      messages: Array.from({ length: limit }, (_, i) => ({ id: String(offset + i) })),
+      total: 1000,
+      hasMore: false,
+    };
+  }, 600);
+  assert.equal(result.messages.length, 500);
+  assert.equal(result.total, 1000);
   assert.equal(result.hasMore, false);
-  assert.deepEqual(calls, [[50, 0]]);
+  assert.deepEqual(calls, [[500, 0]]);
 });
 test('a later page without total keeps the previously known total', async () => {
   let call = 0;
