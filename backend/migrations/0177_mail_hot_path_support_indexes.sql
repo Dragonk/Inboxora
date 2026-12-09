@@ -10,9 +10,10 @@
 -- provider_operations is an append-only journal probed by visibility
 -- reconciliation and body-cache retention through resource_id and the provider
 -- message id stored in the payload. Neither column had an index, so each probe
--- scanned a table that only grows.
+-- scanned a table that only grows. resource_id leads because retention
+-- constrains only that column; the visibility probes constrain all three keys.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_resource_idx
-  ON provider_operations (user_id, account_id, resource_id)
+  ON provider_operations (resource_id, user_id, account_id)
   WHERE resource_id IS NOT NULL;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_provider_message_idx
