@@ -7,6 +7,45 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Worker backlog indexes and deferred-rule retention
+
+Five background workers had queries that no index matched, so each tick could
+walk a growing table: deferred provider-rule hydration, the global
+conversation-ingest retry, the snippet indexer, scheduled-mail receipt
+recovery and the DAV journal prune. Migration
+`0182_worker_backlog_indexes.sql` adds one partial index per query (after
+`0181`, additive only, `-- no-transaction`, every index
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`). No query or worker behaviour
+changes; the planner can now start each claim at the rows the worker actually
+wants.
+
+Storage maintenance also prunes `provider_rule_deferred_messages` rows that
+reached a terminal state (`completed` or `refused`) more than 30 days ago.
+Rows in `outcome_unknown` state are never age-pruned, and neither are rows
+whose lease has not expired: they can still describe a provider action whose
+outcome is unknown, and erasing them would erase the evidence an operator
+needs. The 30-day terminal retention is fixed, not a setting.
+
+### Upgrade and rollout
+
+Apply the migration before restarting the backend workers (the app works
+without the indexes, but the point of the change is lost until they exist).
+Each `CONCURRENTLY` build scans its table twice without blocking writes, so on
+a large mailbox expect minutes of background I/O and temporary disk for the
+index files rather than downtime. If a build is interrupted it can leave an
+`INVALID` index that `IF NOT EXISTS` will not replace; repair it with a
+follow-up migration that drops and rebuilds the index (the `0175` precedent).
+
+### Validation
+
+The migration-integrity suite pins every index statement and the
+`-- no-transaction` marker. Unit tests prove the claim predicate and the
+partial index predicate agree, and that the retention prune only targets
+terminal, unleased rows. The storage-maintenance PostgreSQL integration test
+inserts terminal, `outcome_unknown`, leased and pending rows and asserts that
+only the old terminal ones are removed. The full chain was applied to a fresh
+PostgreSQL 16 database and every new index was verified valid.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as

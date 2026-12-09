@@ -128,6 +128,34 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('adds worker backlog indexes in 0182 after 0181 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0181_mail_list_order_index.sql') + 1]).toBe('0182_worker_backlog_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0182_worker_backlog_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // Complete statements: each partial predicate is what makes the index
+    // match its worker query, so dropping or widening one must fail here.
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_rule_deferred_claim_idx
+  ON provider_rule_deferred_messages (available_at, created_at)
+  WHERE dispatch_state IN ('pending', 'dispatching') AND action_started_at IS NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_conversation_ingest_failures_next_attempt
+  ON conversation_ingest_failures (next_attempt_at)
+  WHERE resolved_at IS NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_snippet_backlog_idx
+  ON messages (account_id, folder, date DESC)
+  WHERE snippet_attempted_at IS NULL AND (snippet IS NULL OR snippet = '');`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS scheduled_mail_uncertain_idx
+  ON scheduled_mail (updated_at, id)
+  WHERE state = 'uncertain';`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS calendar_sync_changes_created_idx
+  ON calendar_sync_changes (calendar_id, created_at);`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS contact_sync_changes_created_idx
+  ON contact_sync_changes (address_book_id, created_at);`);
+    expect(sql.match(/CREATE INDEX CONCURRENTLY/g)).toHaveLength(6);
+    const statements = sql.split('\n').filter(line => !line.trim().startsWith('--')).join('\n');
+    expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');
