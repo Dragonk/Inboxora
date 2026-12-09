@@ -122,3 +122,65 @@ test('non-English catalogs load on demand while English stays bundled', async ()
   // English stays available as the fallback after switching away from it.
   assert.equal(i18n.hasResourceBundle('en', 'translation'), true);
 });
+
+test('a newer language pick supersedes a switch that is still loading', async () => {
+  const { default: i18n, changeLanguage } = await import('../i18n.ts');
+  await changeLanguage('en');
+  assert.equal(i18n.hasResourceBundle('de', 'translation'), false);
+
+  // German starts loading, then the user picks English again before it arrives.
+  const pending = changeLanguage('de');
+  const newer = changeLanguage('en');
+  await Promise.all([pending, newer]);
+
+  assert.equal(i18n.language, 'en');
+});
+
+test('a failed catalog download is retried when the language is picked again', async () => {
+  const { default: i18n, changeLanguage } = await import('../i18n.ts');
+  await changeLanguage('en');
+
+  const connector = i18n.services.backendConnector as {
+    backend: { read: (language: string, namespace: string, callback: (error: Error | null, data: unknown) => void) => void };
+    state: Record<string, number>;
+  };
+  const backend = connector.backend;
+  const originalRead = backend.read;
+  let attempts = 0;
+  backend.read = (language, namespace, callback) => {
+    attempts += 1;
+    if (language === 'fr' && attempts === 1) {
+      callback(new Error('simulated catalog download failure'), null);
+      return;
+    }
+    originalRead.call(backend, language, namespace, callback);
+  };
+
+  try {
+    await changeLanguage('fr');
+    assert.equal(i18n.hasResourceBundle('fr', 'translation'), false);
+    // i18next remembers the failure, which is what used to block a retry.
+    assert.equal(connector.state['fr|translation'], -1);
+
+    await changeLanguage('fr');
+    assert.equal(attempts, 2);
+    assert.equal(i18n.hasResourceBundle('fr', 'translation'), true);
+    assert.equal(i18n.language, 'fr');
+  } finally {
+    backend.read = originalRead;
+    await changeLanguage('en');
+  }
+});
+
+test('inherited object properties are not accepted as language codes', async () => {
+  const { default: i18n, changeLanguage } = await import('../i18n.ts');
+  const en = JSON.parse(readFileSync(new URL('./en.json', import.meta.url), 'utf8'));
+  await changeLanguage('en');
+
+  // 'constructor' is forwarded by stored preferences; it must not resolve to
+  // Object (whose call result has no .then) in the locale loader map.
+  await changeLanguage('constructor');
+
+  assert.equal(i18n.hasResourceBundle('constructor', 'translation'), false);
+  assert.equal(i18n.t('errorBoundary.title'), en.errorBoundary.title);
+});

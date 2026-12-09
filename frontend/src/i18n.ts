@@ -18,6 +18,23 @@ const localeLoaders: Record<string, LocaleLoader | undefined> = {
   cs: () => import('./locales/cs.json'),
 };
 
+// Own properties only: language codes come from stored preferences, and a
+// value such as 'constructor' or 'toString' must not resolve to Object.
+function localeLoader(language: string): LocaleLoader | undefined {
+  return Object.hasOwn(localeLoaders, language) ? localeLoaders[language] : undefined;
+}
+
+// i18next's bookkeeping uses plain objects keyed by language code, so inherited
+// names such as 'constructor' break it even when no catalog exists. Keep known
+// codes (and regional variants of a known base) and send everything else to the
+// bundled English fallback.
+function resolveLanguage(lng: string): string {
+  if (lng === 'en' || localeLoader(lng)) return lng;
+  const base = lng.split(/[-_]/)[0];
+  if (base === 'en' || localeLoader(base)) return lng;
+  return 'en';
+}
+
 // i18next backend that resolves a locale from its on-demand chunk. Missing
 // languages answer with no data so i18next falls back to English.
 const localeBackend: BackendModule = {
@@ -25,7 +42,7 @@ const localeBackend: BackendModule = {
   callbackApi: true,
   init() {},
   read(language, _namespace, callback) {
-    const loader = localeLoaders[language];
+    const loader = localeLoader(language);
     if (!loader) {
       callback(null, null);
       return;
@@ -55,7 +72,7 @@ export async function initI18n(): Promise<typeof i18n> {
     .use(initReactI18next)
     .init({
       resources: { en: { translation: en } },
-      lng: savedLanguage(),
+      lng: resolveLanguage(savedLanguage()),
       fallbackLng: 'en',
       interpolation: { escapeValue: false },
       // Some catalogs are bundled and the rest arrive through localeBackend.
@@ -69,16 +86,38 @@ export async function initI18n(): Promise<typeof i18n> {
   return initPromise;
 }
 
+// i18next remembers a failed backend read as a negative state and will not ask
+// the backend for that language again. Clear it before activation so picking
+// the language after a failure retries the download instead of doing nothing.
+function clearFailedCatalog(lng: string): void {
+  const connector = i18n.services?.backendConnector as { state?: Record<string, number> } | undefined;
+  const stateKey = `${lng}|translation`;
+  if (connector?.state?.[stateKey] === -1) delete connector.state[stateKey];
+}
+
+// Language whose switch has started but not settled yet. A newer pick must be
+// forwarded to i18next even when it targets the language that is still active,
+// otherwise the pending switch would win and override the newer choice.
+let pendingLanguage: string | null = null;
+
 /**
  * Loads the requested catalog on demand and activates it. English remains
  * bundled as the fallback when a catalog cannot be loaded.
  */
 export async function changeLanguage(lng: string): Promise<void> {
   if (!i18n.isInitialized) await initI18n();
-  // Retry a language whose chunk failed to load earlier instead of treating
-  // the language code alone as success.
-  if (i18n.language === lng && i18n.hasResourceBundle(lng, 'translation')) return;
-  await i18n.changeLanguage(lng);
+  const language = resolveLanguage(lng);
+  const supersedesPending = pendingLanguage !== null && pendingLanguage !== language;
+  // No-op only when nothing is loading and the requested language is already
+  // active with its catalog present.
+  if (!supersedesPending && i18n.language === language && i18n.hasResourceBundle(language, 'translation')) return;
+  pendingLanguage = language;
+  try {
+    clearFailedCatalog(language);
+    await i18n.changeLanguage(language);
+  } finally {
+    if (pendingLanguage === language) pendingLanguage = null;
+  }
 }
 
 export default i18n;

@@ -288,6 +288,50 @@ upgrade to `Secure` on HTTPS in production without a downgrade over cleartext, a
 that a session past its absolute deadline is destroyed and its cookie cleared.
 Backend `tsc --noEmit` and ESLint pass.
 
+## On-demand language catalogs
+
+The frontend no longer ships all nine interface catalogs in its first-paint bundle. English, the
+fallback, stays bundled; German, French, Spanish, Italian, Russian, Simplified Chinese, Polish and
+Czech are downloaded as separate chunks when the saved or selected language needs them. The store
+chunk that carried every catalog dropped from about 463 kB gzip to about 93 kB gzip, and each
+catalog is now a 44-54 kB gzip chunk fetched only by users of that language.
+
+The app waits for the saved language before the first render, so a non-English user does not see
+an English flash while the catalog loads. If the catalog chunk cannot be downloaded, the app
+renders with the bundled English fallback instead of staying blank. Returning to a language whose
+chunk was already downloaded costs no additional request, and a language whose download failed is
+retried the next time it is selected.
+
+### Offline limitation
+
+A language whose catalog has not been downloaded yet needs the frontend assets (or their HTTP
+cache) to be reachable. Offline, the lock screen, login and every already-downloaded language keep
+working, and anything not available falls back to English; a newly selected language that is not
+cached stays in English until it can be fetched. English is always available.
+
+### Validation
+
+`frontend/src/locales/i18n-source.test.ts` covers loading a catalog on demand, English staying
+bundled, a newer language pick superseding a pending switch, retrying a failed download, and
+rejecting inherited object properties (`constructor`) as language codes. Frontend typecheck,
+ESLint, the i18n suite and the full unit suite pass, and the production build emits the eight
+catalogs as separate lazy chunks that are not preloaded in `index.html`.
+
+## Language change keeps the live mail socket connected
+
+Changing the interface language used to re-run the WebSocket effect: the hook's notification
+strings came from the `t` function returned by `useTranslation`, whose identity changes with the
+language, and it was part of the socket lifecycle dependencies. The cleanup cancelled the pending
+mail refresh and invalidated in-flight unread-count requests, so a language switch could interrupt
+live mail updates and unread counts. The hook now reads those strings from the stable i18n
+singleton, so the interface updates without reconnecting a healthy socket.
+
+### Validation
+
+`frontend/src/hooks/useWebSocket.notification.test.ts` asserts that the socket lifecycle
+dependencies no longer include a hook-bound translation function. Frontend typecheck, ESLint and
+the full unit suite pass.
+
 ## Known safe limitations
 
 - Android cleartext is limited to `localhost`, `127.0.0.1` and `10.0.2.2`; IPv6 loopback `::1` and
