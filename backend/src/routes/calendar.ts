@@ -1018,6 +1018,11 @@ router.get('/events', async (req, res) => {
   if (to.getTime() - from.getTime() > MAX_EVENT_RANGE_MS) {
     return res.status(400).json({ error: 'The requested event range is too large' });
   }
+  // A client that disconnects must not keep the projection pool busy on a range
+  // nobody will receive. 'close' also fires after a completed response, so only
+  // a close before the response finished means the client actually went away.
+  let clientDisconnected = false;
+  req.on('close', () => { if (!res.writableEnded) clientDisconnected = true; });
   const selection = parseCalendarSelection(req.query.calendarIds);
   if (selection.error) return res.status(400).json({ error: selection.error });
   // With no explicit selection, the same durable presentation model that feeds
@@ -1118,7 +1123,10 @@ router.get('/events', async (req, res) => {
   // Only the events the fast read could not serve are expanded here — normally none. The
   // worker pool still bounds the CPU when it does happen, so a single request cannot stall
   // the process on a series the worker has not reached yet.
-  const projection = await projectCalendarResources(eventRows, from, to, { userId: sessionUserId(req) });
+  const projection = await projectCalendarResources(eventRows, from, to, {
+    userId: sessionUserId(req),
+    shouldAbort: () => clientDisconnected,
+  });
   const colorPreferences = await loadCalendarColorPreferences(sessionUserId(req));
   const events = [...materializedRows, ...projection.events, ...contactEvents]
     .map(event => withCalendarPresentationColor(event, colorPreferences))
