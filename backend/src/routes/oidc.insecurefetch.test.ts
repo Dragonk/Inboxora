@@ -116,6 +116,39 @@ describe('OIDC fetch', () => {
     expect(dataPost.body).toBe('{"hello":"world"}');
   });
 
+  it('sets Content-Length from the UTF-8 byte length of a string body', async () => {
+    const fetchFn = makeInsecureFetch([`http://127.0.0.1:${port}`]);
+    // Multi-byte characters make the byte length differ from the string length; a header taken
+    // from .length would truncate the request. Canaille (authlib/hypercorn) rejects a chunked
+    // token request with unsupported_grant_type, so the exact length is what makes SSO work.
+    const body = 'grant_type=authorization_code&code=zażółć-gęślą-jaźń&client_id=inboxora';
+    const res = await fetchFn(`http://127.0.0.1:${port}/echo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    const data = await res.json() as { headers: Record<string, string>; body: string };
+    expect(data.headers['content-length']).toBe(String(Buffer.byteLength(body, 'utf8')));
+    expect(data.body).toBe(body);
+  });
+
+  it('sets Content-Length for a Uint8Array body', async () => {
+    const fetchFn = makeInsecureFetch([`http://127.0.0.1:${port}`]);
+    const body = Buffer.from('zażółć', 'utf8');
+    const res = await fetchFn(`http://127.0.0.1:${port}/echo`, { method: 'POST', body });
+    const data = await res.json() as { headers: Record<string, string>; body: string };
+    expect(data.headers['content-length']).toBe(String(body.byteLength));
+    expect(data.body).toBe(body.toString('utf8'));
+  });
+
+  it('sends no Content-Length when no body is given', async () => {
+    const fetchFn = makeInsecureFetch([`http://127.0.0.1:${port}`]);
+    const res = await fetchFn(`http://127.0.0.1:${port}/echo`);
+    const data = await res.json() as { headers: Record<string, string> };
+    expect(data.headers['content-length']).toBeUndefined();
+    expect(data.headers['transfer-encoding']).toBeUndefined();
+  });
+
   it('refuses an origin it was not created for without opening a connection', async () => {
     const fetchFn = makeInsecureFetch([`http://127.0.0.1:${port}`]);
     // Same server, different origin spelling: the scope is the origin, not the address.

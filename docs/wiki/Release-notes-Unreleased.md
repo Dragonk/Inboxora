@@ -420,3 +420,30 @@ formats (images, fonts) are deliberately excluded.
 - `nginx -t` passes for `frontend/nginx.conf` and `contrib/nginx.conf` in
   `nginx:alpine` (nginx 1.31.10).
 - Frontend typecheck and the focused test file pass.
+
+## OIDC token exchange Content-Length
+
+The token exchange that completes an SSO login now sends an explicit
+`Content-Length` header for the form body. It previously wrote the body without
+one, so Node fell back to chunked transfer encoding, and Canaille
+(authlib with hypercorn/h11) does not fill `request.form` for a chunked request:
+the token endpoint answered `400 {"error":"unsupported_grant_type"}` and the
+callback showed "Token exchange failed". The header is the UTF-8 byte length of
+a string body (or the byte length of a buffer), so multi-byte form values are
+sent intact; requests without a body are unchanged.
+
+### Operator impact
+
+- No configuration or migration is required. Deploying the fixed backend image
+  restores SSO login through providers that reject chunked form bodies.
+- The server-side behavior is the only change: client secrets, PKCE and TLS
+  verification of the token endpoint are unaffected.
+
+### Validation
+
+- `oidc.insecurefetch.test.ts` posts a multi-byte form body to a local HTTP
+  server and asserts the received `Content-Length` equals its UTF-8 byte length
+  and that the body arrives complete, covers a `Uint8Array` body, and checks
+  that a request without a body carries neither `Content-Length` nor
+  `Transfer-Encoding`.
+- The backend unit suite (379 files), backend typecheck and backend lint pass.
