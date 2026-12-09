@@ -105,3 +105,20 @@ test('first-party UI has no unreviewed hardcoded user-visible literals', () => {
   walk(root);
   assert.deepEqual(findings, [], `User-visible text must use i18n:\n${findings.join('\n')}`);
 });
+
+test('non-English catalogs load on demand while English stays bundled', async () => {
+  const { default: i18n, initI18n, changeLanguage } = await import('../i18n.ts');
+
+  await initI18n();
+  assert.equal(i18n.language, 'en');
+  assert.equal(i18n.hasResourceBundle('en', 'translation'), true);
+  assert.equal(i18n.hasResourceBundle('pl', 'translation'), false);
+
+  await changeLanguage('pl');
+  assert.equal(i18n.language, 'pl');
+  assert.equal(i18n.hasResourceBundle('pl', 'translation'), true);
+  assert.equal(i18n.t('message.attachment', { count: 5 }), '5 załączników');
+
+  // English stays available as the fallback after switching away from it.
+  assert.equal(i18n.hasResourceBundle('en', 'translation'), true);
+});

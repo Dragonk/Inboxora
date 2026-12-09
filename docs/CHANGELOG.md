@@ -18,6 +18,12 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- Frontend startup bundle: only the English catalog stays in the initial bundle. The other eight locales (de, fr, es, it, ru, zhCN, pl, cs) are now separate chunks loaded on demand for the saved or selected language, removing ~1.5 MB of source JSON (~420 KB gzip) from first paint. The app renders only after the saved language has loaded, so non-English users no longer see an English flash, and English remains bundled as the fallback for the lock screen and offline use.
+- Changing the language no longer reconnects the live mail socket. The WebSocket hook now reads notification strings from the i18n singleton instead of keeping a hook-bound `t` in the socket lifecycle dependencies, which used to tear the socket down and invalidate in-flight unread-count requests.
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed
