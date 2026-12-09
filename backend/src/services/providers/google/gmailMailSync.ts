@@ -31,7 +31,7 @@ import {
   localMessageForGmailMessage,
   providerUidForGmailMessage,
 } from './gmailMail.js';
-import type { GmailMessage, GmailThread, LocalGmailMessage } from './gmailMail.js';
+import type { GmailMessage, GmailMessageListEntry, GmailThread, LocalGmailMessage } from './gmailMail.js';
 import { applyIngestRulesToRows } from '../../providerIngestRules.js';
 import { scheduleProviderMailNotifications } from '../../providerMailNotifications.js';
 import { persistConversationCopyForRow } from '../../conversationRowIngest.js';
@@ -855,6 +855,28 @@ async function recordGmailBaselineSeen(client: PoolClient, runId: string, provid
   );
 }
 
+/**
+ * Which of one listing page's message ids this baseline generation already applied.
+ *
+ * Bounded by the page, not by the mailbox: the durable seen set of a large account
+ * grows into the hundreds of thousands, and only the ids the page actually names can
+ * decide whether its threads still need a fetch. Kept in SQL so the set never has to
+ * be loaded into memory.
+ */
+async function loadGmailBaselineSeenMessageIds(
+  client: PoolClient,
+  runId: string,
+  providerMessageIds: readonly string[],
+): Promise<Set<string>> {
+  if (providerMessageIds.length === 0) return new Set();
+  const result = await client.query<{ provider_message_id: string }>(
+    `SELECT provider_message_id FROM gmail_baseline_seen
+      WHERE baseline_run_id = $1 AND provider_message_id = ANY($2::text[])`,
+    [runId, [...providerMessageIds]],
+  );
+  return new Set(result.rows.map(row => row.provider_message_id));
+}
+
 /** Reconcile only after the account-wide scan completed in this generation. */
 async function reconcileGmailBaseline(client: PoolClient, input: { run: GmailBaselineRun; accountId: string }): Promise<number> {
   const removed = await client.query(
@@ -1273,6 +1295,88 @@ async function runIncremental(
 }
 
 /**
+ * One thread named by a baseline listing page, with every message id the page
+ * listed for it (the same thread can repeat across labels).
+ */
+export interface GmailBaselinePageThread {
+  threadId: string;
+  messageIds: string[];
+  /** False when the page named a message without an id, so the thread cannot be proven seen. */
+  identified: boolean;
+}
+
+/** Group one listing page by thread, preserving the provider's order. */
+export function gmailBaselinePageThreads(messages: readonly GmailMessageListEntry[]): GmailBaselinePageThread[] {
+  const byThread = new Map<string, { messageIds: Set<string>; identified: boolean }>();
+  for (const message of messages) {
+    const threadId = message.threadId?.trim();
+    if (!threadId) continue;
+    const entry = byThread.get(threadId) ?? { messageIds: new Set<string>(), identified: true };
+    if (message.id) entry.messageIds.add(message.id);
+    else entry.identified = false;
+    byThread.set(threadId, entry);
+  }
+  return [...byThread].map(([threadId, entry]) => ({
+    threadId,
+    messageIds: [...entry.messageIds],
+    identified: entry.identified,
+  }));
+}
+
+/**
+ * A thread may be skipped only when the page identified **every** message it listed
+ * and all of them were already applied in this run. A partial thread is still
+ * fetched: the unseen message may be the one that moved or arrived.
+ */
+export function gmailBaselineThreadAlreadySeen(
+  thread: GmailBaselinePageThread,
+  seenProviderMessageIds: ReadonlySet<string>,
+): boolean {
+  return thread.identified
+    && thread.messageIds.length > 0
+    && thread.messageIds.every(id => seenProviderMessageIds.has(id));
+}
+
+/**
+ * Process one baseline listing page.
+ *
+ * The page's message ids are checked against the generation's durable seen set in
+ * one bounded query, so a thread already applied under another label (or in an
+ * earlier page of the same label) costs no Gmail thread fetch and no budget. The
+ * budget is spent only by threads that are actually fetched, which is what raises
+ * the effective throughput of a baseline whose labels overlap heavily.
+ */
+export async function runGmailBaselinePage(input: {
+  messages: readonly GmailMessageListEntry[];
+  /** Threads already handled on this page; extended with every thread the page settles. */
+  processedThreadIds: Set<string>;
+  budget: number;
+  loadSeenProviderMessageIds: (providerMessageIds: readonly string[]) => Promise<ReadonlySet<string>>;
+  fetchThread: (threadId: string) => Promise<GmailThread | null>;
+  applyThread: (thread: GmailThread) => Promise<void>;
+}): Promise<{ budget: number; pageComplete: boolean }> {
+  const threads = gmailBaselinePageThreads(input.messages);
+  const listedMessageIds = [...new Set(threads.flatMap(thread => thread.messageIds))];
+  const seen = listedMessageIds.length > 0
+    ? await input.loadSeenProviderMessageIds(listedMessageIds)
+    : new Set<string>();
+  let budget = input.budget;
+  for (const thread of threads) {
+    if (input.processedThreadIds.has(thread.threadId)) continue;
+    if (gmailBaselineThreadAlreadySeen(thread, seen)) {
+      input.processedThreadIds.add(thread.threadId);
+      continue;
+    }
+    if (budget <= 0) return { budget, pageComplete: false };
+    const fetched = await input.fetchThread(thread.threadId);
+    budget -= 1;
+    input.processedThreadIds.add(thread.threadId);
+    if (fetched) await input.applyThread(fetched);
+  }
+  return { budget, pageComplete: true };
+}
+
+/**
  * Build (or continue) the baseline, one label at a time.
  *
  * The captured `historyId` is stored in the checkpoint **before** the listing starts,
@@ -1331,30 +1435,29 @@ async function runBaseline(
         pageToken,
         includeSpamTrash: true,
       });
-      const threadIds = [...new Set(listing.messages
-        .map(message => message.threadId?.trim())
-        .filter((threadId): threadId is string => Boolean(threadId)))];
-
-      let pageComplete = true;
-      for (const threadId of threadIds) {
-        if (processedOnPage.has(threadId)) continue;
-        if (budget <= 0) { pageComplete = false; break; }
-        const thread = await fetchGmailThread(api, threadId);
-        budget -= 1;
-        processedOnPage.add(threadId);
-        if (!thread) continue;
-        const seenInThread = new Set<string>();
-        const applied = await fenced(async client => {
-          const result = await applyGmailThread(client, context, thread, seenInThread);
-          await recordGmailBaselineSeen(client, baselineRun.id, seenInThread);
-          return result;
-        });
-        await persistConversations(applied.rowIds, account);
-        // The all-mail scan has no local folder of its own. It is a discovery and
-        // reconciliation scope, not an invitation to run INBOX actions on every row.
-        if (target.folderPath) await afterIngest(applied.rowIds, target.folderPath);
-        addTotals(totals, applied);
-      }
+      const outcome = await runGmailBaselinePage({
+        messages: listing.messages,
+        processedThreadIds: processedOnPage,
+        budget,
+        loadSeenProviderMessageIds: providerMessageIds => withTransaction(client =>
+          loadGmailBaselineSeenMessageIds(client, baselineRun.id, providerMessageIds)),
+        fetchThread: threadId => fetchGmailThread(api, threadId),
+        applyThread: async thread => {
+          const seenInThread = new Set<string>();
+          const applied = await fenced(async client => {
+            const result = await applyGmailThread(client, context, thread, seenInThread);
+            await recordGmailBaselineSeen(client, baselineRun.id, seenInThread);
+            return result;
+          });
+          await persistConversations(applied.rowIds, account);
+          // The all-mail scan has no local folder of its own. It is a discovery and
+          // reconciliation scope, not an invitation to run INBOX actions on every row.
+          if (target.folderPath) await afterIngest(applied.rowIds, target.folderPath);
+          addTotals(totals, applied);
+        },
+      });
+      budget = outcome.budget;
+      const pageComplete = outcome.pageComplete;
 
       if (!pageComplete) {
         await commit({

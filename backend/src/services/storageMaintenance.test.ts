@@ -64,6 +64,20 @@ it('pruning operational history purges dead unresolved failures with excessive a
   expect(source).toContain('created_at < NOW() - $3 * INTERVAL \'1 day\'');
 });
 
+it('prunes only terminal deferred rule rows and never uncertain or actively leased work', () => {
+  const source = readFileSync(new URL('./storageMaintenance.ts', import.meta.url), 'utf8');
+  const prune = source.slice(source.indexOf('deleted_deferred AS'), source.indexOf('), updated_outbox AS'));
+  expect(prune).toContain("dispatch_state IN ('completed', 'refused')");
+  expect(prune).toContain('lease_expires_at IS NULL OR lease_expires_at < NOW()');
+  expect(prune).toContain("updated_at < NOW() - $6 * INTERVAL '1 day'");
+  expect(prune).toContain('LIMIT $5 FOR UPDATE SKIP LOCKED');
+  // outcome_unknown is operator evidence for a possibly submitted action and
+  // must never be age-pruned, so the prune predicate cannot mention it.
+  const predicate = prune.replace(/--[^\n]*/g, '');
+  expect(predicate).not.toContain('outcome_unknown');
+  expect(source).toContain('PROVIDER_RULE_DEFERRED_TERMINAL_DAYS');
+});
+
 it('readStorageMaintenanceStatus queries detailed breakdown for messages and ingest failures', () => {
   const source = readFileSync(new URL('./storageMaintenance.ts', import.meta.url), 'utf8');
   expect(source).toContain("pg_relation_size('messages')::text AS messages_heap_bytes");

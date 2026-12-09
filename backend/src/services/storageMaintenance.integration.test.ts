@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pool, query } from './db.js';
-import { DAV_MAX_CHANGES, pruneDavJournal, pruneOperationalHistory, releaseRetiredDavJournals, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
+import { DAV_MAX_CHANGES, PROVIDER_RULE_DEFERRED_TERMINAL_DAYS, pruneDavJournal, pruneOperationalHistory, releaseRetiredDavJournals, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
 import { conversationSerializeKey } from './conversationPersistence.js';
 import { readDavSyncSnapshot } from './davSyncSnapshot.js';
 const enabled = Boolean(process.env.DB_HOST && process.env.DB_NAME);
@@ -111,6 +111,29 @@ describe.skipIf(!enabled)('automatic storage maintenance with real PostgreSQL', 
     const client=await pool.connect();try{await pruneOperationalHistory(client);}finally{client.release();}
     expect((await query('SELECT dedupe_key,payload FROM domain_outbox WHERE user_id=$1 ORDER BY dedupe_key',[user])).rows)
       .toEqual([{dedupe_key:'done',payload:{}},{dedupe_key:'pending',payload:{large:'payload'}}]);
+  });
+  it('prunes terminal deferred rule rows after retention while keeping uncertain and leased work',async()=>{
+    const connection=randomUUID();
+    await query("INSERT INTO provider_connections(id,user_id,provider) VALUES($1,$2,'google')",[connection,user]);
+    let uid=5000;
+    const insert=async(state:string,days:number,lease:string|null)=>{
+      const id=randomUUID();
+      await query("INSERT INTO messages(id,account_id,uid,folder) VALUES($1,$2,$3,'INBOX')",[id,account,uid++]);
+      await query(`INSERT INTO provider_rule_deferred_messages(message_id,account_id,user_id,connection_id,transport,dispatch_state,updated_at,lease_expires_at)
+        VALUES($1,$2,$3,$4,'gmail_api',$5,NOW()-$6*INTERVAL '1 day',$7)`,[id,account,user,connection,state,days,lease]);
+      return id;
+    };
+    const completedOld=await insert('completed',PROVIDER_RULE_DEFERRED_TERMINAL_DAYS+1,null), refusedOld=await insert('refused',PROVIDER_RULE_DEFERRED_TERMINAL_DAYS+1,null);
+    const completedFresh=await insert('completed',1,null), uncertainOld=await insert('outcome_unknown',PROVIDER_RULE_DEFERRED_TERMINAL_DAYS+1,null);
+    const leasedOld=await insert('completed',PROVIDER_RULE_DEFERRED_TERMINAL_DAYS+1,new Date(Date.now()+3600_000).toISOString());
+    const pendingOld=await insert('pending',PROVIDER_RULE_DEFERRED_TERMINAL_DAYS+1,null);
+    const client=await pool.connect();try{await pruneOperationalHistory(client);}finally{client.release();}
+    const remaining=(await query<{message_id:string}>('SELECT message_id FROM provider_rule_deferred_messages WHERE message_id = ANY($1::uuid[]) ORDER BY message_id',
+      [[completedOld,refusedOld,completedFresh,uncertainOld,leasedOld,pendingOld]])).rows.map(r=>r.message_id);
+    expect(remaining).toHaveLength(4);
+    expect(remaining).toEqual(expect.arrayContaining([completedFresh,uncertainOld,leasedOld,pendingOld]));
+    expect(remaining).not.toContain(completedOld);
+    expect(remaining).not.toContain(refusedOld);
   });
   it('does not report a completed sweep while a busy account is waiting for its lock',async()=>{
     await query(`INSERT INTO storage_maintenance(task,next_run_at,completed_at)
