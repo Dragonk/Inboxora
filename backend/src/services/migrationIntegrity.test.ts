@@ -97,6 +97,23 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('adds ordered mail-list indexes in 0179 after 0177 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files).toContain('0179_mail_list_order_index.sql');
+    expect(files.indexOf('0179_mail_list_order_index.sql')).toBeGreaterThan(files.indexOf('0177_mail_hot_path_support_indexes.sql'));
+    const sql = readFileSync(join(process.cwd(), 'migrations/0179_mail_list_order_index.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // Complete statements: the list index must keep its archive predicate so
+    // the ordered scan cannot return archived rows the caller filters anyway.
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_account_list_order_idx
+  ON messages (account_id, date DESC NULLS LAST, id DESC)
+  WHERE is_deleted = false AND is_archived = false;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_account_archive_order_idx
+  ON messages (account_id, date DESC NULLS LAST, id DESC)
+  WHERE is_deleted = false;`);
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');

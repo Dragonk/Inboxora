@@ -1,4 +1,4 @@
-import { messageFolderMembershipSql } from './messageFolderMembership.js';
+import { messageFolderMembershipSetSql } from './messageFolderMembership.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from './messageVisibility.js';
 import { query } from './db.js';
 
@@ -13,7 +13,7 @@ export async function readUnreadInboxCounts(userId: string): Promise<{
     WHERE a.user_id = $1 AND a.enabled = true
       AND m.is_read = false AND m.is_deleted = false AND m.is_archived = false
       AND ${visiblePhysicalMessageSql}
-      AND ${messageFolderMembershipSql({ userIdParam: 1 })}
+      AND ${messageFolderMembershipSetSql({ userIdParam: 1 })}
       AND ${populatedMessageSql}
     GROUP BY m.account_id, a.include_in_unified_inbox
   `, [userId]);
