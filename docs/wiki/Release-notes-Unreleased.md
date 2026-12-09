@@ -421,6 +421,45 @@ formats (images, fonts) are deliberately excluded.
   `nginx:alpine` (nginx 1.31.10).
 - Frontend typecheck and the focused test file pass.
 
+## Mail list paging
+
+The flat mail list now matches a folder through an ordered predicate: the owning account's
+`folder` is checked directly, and Gmail labels are matched with an `EXISTS` semi-join. Two
+additive concurrent indexes on `messages (account_id, date DESC NULLS LAST, id DESC)` back it:
+one partial for `is_deleted = false AND is_archived = false`, and one `is_deleted`-only for the
+Archive view, whose `(folder = 'Archive' OR is_archived = true)` filter does not imply the partial
+predicate. On a seeded 300,000-message PostgreSQL 16 mailbox the specific-account INBOX page went
+from ~1.16 s to 0.2 ms and the Archive page from 16 ms to 0.23 ms.
+
+### Operator impact
+
+- Migration `0181_mail_list_order_index.sql` is additive and runs outside a transaction with
+  `CREATE INDEX CONCURRENTLY`; it rewrites no rows. It follows 0180, so apply the earlier chain first. As with
+  every concurrent index build, an interrupted run can leave an INVALID index that
+  `IF NOT EXISTS` keeps; rebuild it with a forward-repair migration (the 0175 precedent) before
+  relying on the plan.
+- No configuration change is required.
+
+### Known limitations
+
+- Counts, unread counts, category counts and threaded lists deliberately keep the set-based
+  membership: the ordered form measured slower for whole-set aggregation (INBOX count
+  ~1.18 s -> ~1.33 s) and it loses the label-driven plan for rare labels.
+- A rare label page can cost ~120 ms on the 300k mailbox because the ordered scan walks dates
+  until it finds matches (the set plan was ~1 ms). The INBOX page remains sub-millisecond.
+- The unified inbox across several accounts does not benefit: `account_id = ANY(...)` cannot
+  produce a global date order from the account-leading index, so it stays at the previous
+  ~1.2-1.4 s.
+
+### Validation
+
+- Differential PostgreSQL test: the new predicate and the frozen legacy tuple-union predicate
+  return the same rows for INBOX, Sent, Trash, Archive, a custom label and a missing folder across
+  account, account-set and user scopes, covering folder+label, label-only, folder-only, duplicate
+  labels, NULL `folder_path`, archived INBOX rows, malformed cross-account labels, disabled
+  accounts and unified scope.
+- `npx tsc --noEmit`, ESLint on the touched files and the focused vitest suites pass; the
+  integration suite ran against `postgres:16-alpine`.
 ## OIDC token exchange Content-Length
 
 The token exchange that completes an SSO login now sends an explicit

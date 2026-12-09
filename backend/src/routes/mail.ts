@@ -1,6 +1,6 @@
 import { AttachmentReadLimitError, AttachmentByteBudget } from '../services/attachmentRead.js';
 import { approveAttachmentPreview } from '../services/attachments/scan.js';
-import { messageFolderMembershipSql } from '../services/messageFolderMembership.js';
+import { messageFolderMembershipSetSql } from '../services/messageFolderMembership.js';
 import { listThreadMessages, ThreadAccountNotFoundError } from '../services/mailThreadService.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
@@ -3662,7 +3662,7 @@ router.get('/category-counts', async (req, res) => {
            COUNT(*) FILTER (WHERE m.is_read = false)::int AS unread_count
     FROM messages m
     WHERE m.account_id = ANY($1)
-      AND ${messageFolderMembershipSql({ accountIdsParam: 1 })}
+      AND ${messageFolderMembershipSetSql({ accountIdsParam: 1 })}
       AND m.is_deleted = false AND m.is_archived = false
       AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
     GROUP BY COALESCE(m.category, 'primary')
