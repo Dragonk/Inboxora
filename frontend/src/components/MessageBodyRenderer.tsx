@@ -114,7 +114,7 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
       let measureFrame: number | null = null;
       let observer: ResizeObserver | null = null;
       let lastObservedSignature = '';
-      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.documentElement?.scrollWidth ?? 0}`;
+      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.documentElement?.scrollWidth ?? 0}:${doc.documentElement?.clientWidth ?? 0}:${doc.body?.clientWidth ?? 0}`;
       const measureExpanded = () => {
         measureFrame = null;
         // Measuring writes inline styles, and an observer notification for
@@ -127,7 +127,13 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
         expander.expand();
         measure();
         lastObservedSignature = contentSignature();
-        if (observer && doc.documentElement) observer.observe(doc.documentElement);
+        // Observe both the body and the root: the body tracks the layout
+        // viewport used by the fit calculation, the root catches document-level
+        // growth (e.g. a long email) that does not resize the body box.
+        if (observer) {
+          if (doc.body) observer.observe(doc.body);
+          if (doc.documentElement) observer.observe(doc.documentElement);
+        }
       };
       // Image loads, quote toggles and resize notifications arrive in bursts;
       // coalesce them into one measurement per animation frame.
@@ -182,7 +188,7 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
         image.addEventListener('error', scheduleMeasure);
       }
       if (typeof ResizeObserver !== 'undefined' && doc.documentElement) {
-        // Observe the layout root, not body: the fit pass transforms the body,
+        // Observe the layout root and the body: the fit pass transforms the body,
         // while the root's box tracks every content reflow. Re-observing after a
         // measure echoes the current size once; the signature check ignores that
         // echo so the observer cannot drive itself in a loop.
@@ -190,6 +196,7 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
           if (contentSignature() === lastObservedSignature) return;
           scheduleMeasure();
         });
+        if (doc.body) observer.observe(doc.body);
         observer.observe(doc.documentElement);
         lastObservedSignature = contentSignature();
       }

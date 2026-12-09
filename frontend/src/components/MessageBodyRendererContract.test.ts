@@ -109,12 +109,14 @@ describe('message body pipeline performance contract', () => {
     assert.match(layout, /for \(let depth = levels\.length - 1; depth >= 0; depth -= 1\)/);
   });
 
-  it('observes the layout root and batches measurements into animation frames', () => {
+  it('observes the layout root and the body, and batches measurements into animation frames', () => {
     const pane = read('MessagePane.tsx');
     const renderer = read('MessageBodyRenderer.tsx');
     for (const source of [pane, renderer]) {
       assert.match(source, /observe\(doc\.documentElement\)/);
-      assert.doesNotMatch(source, /observe\(doc\.body\)/);
+      // The body tracks the layout viewport used by the fit calculation; the
+      // pinch-zoom regression showed that observing only the root misses it.
+      assert.match(source, /observe\(doc\.body\)/);
       assert.doesNotMatch(source, /observe\(root\)/);
     }
     assert.match(renderer, /measureFrame = requestAnimationFrame\(measureExpanded\)/);

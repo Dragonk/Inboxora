@@ -723,7 +723,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       // re-check and grow containers as lazy images add height.
       const expander = createScrollContainerExpander(doc);
       let lastObservedSignature = '';
-      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.body?.scrollHeight ?? 0}`;
+      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.body?.scrollHeight ?? 0}:${doc.documentElement?.clientWidth ?? 0}:${doc.body?.clientWidth ?? 0}`;
       const measureNow = () => {
         rafId = undefined;
         // Measuring writes inline styles; disconnect the observer for the pass
@@ -732,6 +732,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         expander.expand();
         setHeight();
         lastObservedSignature = contentSignature();
+        if (doc.body) roRef.current?.observe(doc.body);
         roRef.current?.observe(doc.documentElement);
       };
       // Image loads and resize notifications arrive in bursts; coalesce them
@@ -797,14 +798,16 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       });
 
       // Watch for content that reflows after load (web fonts, dynamic content).
-      // Observe the layout root rather than body (the body is what the fit pass
-      // transforms), and ignore the re-observe echo by comparing the signature.
+      // Observe the layout root and the body (the body tracks the layout
+      // viewport the fit calculation follows; the root catches content reflow),
+      // and ignore the re-observe echo by comparing the signature.
       // setHeight only grows, so a residual loop stalls once height stabilises.
       if (window.ResizeObserver && doc.documentElement) {
         roRef.current = new ResizeObserver(() => {
           if (contentSignature() === lastObservedSignature) return;
           scheduleMeasure();
         });
+        if (doc.body) roRef.current.observe(doc.body);
         roRef.current.observe(doc.documentElement);
         lastObservedSignature = contentSignature();
       }
