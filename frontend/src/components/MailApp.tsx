@@ -5,7 +5,7 @@ import { requestMailRefresh, mailListNeedsRefresh } from '../utils/mailRefresh.t
 import { syncMailIndicators, clearMailIndicators } from '../utils/mailIndicators.ts';
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
 import type { TFunction } from 'i18next';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import { api } from '../utils/api.ts';
@@ -102,22 +102,52 @@ const lazyFallback = (
 type SelectedConversationCopy = NonNullable<NonNullable<Parameters<typeof MessagePane>[0]>['selectedConversationCopy']>;
 
 /** Render the authenticated mail workspace and defer queued composers until accounts are ready. */
-export default function MailApp() {
+function MailApp() {
   const { t } = useTranslation();
   const [mobileHeaderHost, setMobileHeaderHost] = useState<HTMLElement | null>(null);
-  const {
-    setAccounts, setUnreadCounts, showAdmin,
-    setShowAdmin, setAdminTab, composing, composeSessionId, sidebarCollapsed, layout,
-    unreadCounts, selectedAccountId, openCompose, setSelectedAccount, accountsReady,
-    shortcuts, selectedMessageId, setSelectedMessage,
-    mobileSidebarOpen, setMobileSidebarOpen, mobileNavigationPosition, mobileSidebarSwipeEnabled, addNotification,
-    fontSize, showAppBadge,
-    sidebarWidth, setSidebarWidth, setIsSidebarResizing,
-    showContacts, showCalendar, showScheduled, setShowScheduled, setShowContacts, setShowCalendar, setTodoistConnected,
-    accounts, rightSidebarWidth, setRightSidebarWidth, isRightSidebarResizing, setIsRightSidebarResizing,
-    rightSidebarHidden, toggleRightSidebarHidden,
-    conversationReaderViewEnabled, authEpoch,
-  } = useStore();
+  const setAccounts = useStore((s) => s.setAccounts);
+  const setUnreadCounts = useStore((s) => s.setUnreadCounts);
+  const showAdmin = useStore((s) => s.showAdmin);
+  const setShowAdmin = useStore((s) => s.setShowAdmin);
+  const setAdminTab = useStore((s) => s.setAdminTab);
+  const composing = useStore((s) => s.composing);
+  const composeSessionId = useStore((s) => s.composeSessionId);
+  const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
+  const layout = useStore((s) => s.layout);
+  const unreadCounts = useStore((s) => s.unreadCounts);
+  const selectedAccountId = useStore((s) => s.selectedAccountId);
+  const openCompose = useStore((s) => s.openCompose);
+  const setSelectedAccount = useStore((s) => s.setSelectedAccount);
+  const accountsReady = useStore((s) => s.accountsReady);
+  const shortcuts = useStore((s) => s.shortcuts);
+  const selectedMessageId = useStore((s) => s.selectedMessageId);
+  const setSelectedMessage = useStore((s) => s.setSelectedMessage);
+  const mobileSidebarOpen = useStore((s) => s.mobileSidebarOpen);
+  const setMobileSidebarOpen = useStore((s) => s.setMobileSidebarOpen);
+  const mobileNavigationPosition = useStore((s) => s.mobileNavigationPosition);
+  const mobileSidebarSwipeEnabled = useStore((s) => s.mobileSidebarSwipeEnabled);
+  const addNotification = useStore((s) => s.addNotification);
+  const fontSize = useStore((s) => s.fontSize);
+  const showAppBadge = useStore((s) => s.showAppBadge);
+  const sidebarWidth = useStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useStore((s) => s.setSidebarWidth);
+  const setIsSidebarResizing = useStore((s) => s.setIsSidebarResizing);
+  const showContacts = useStore((s) => s.showContacts);
+  const showCalendar = useStore((s) => s.showCalendar);
+  const showScheduled = useStore((s) => s.showScheduled);
+  const setShowScheduled = useStore((s) => s.setShowScheduled);
+  const setShowContacts = useStore((s) => s.setShowContacts);
+  const setShowCalendar = useStore((s) => s.setShowCalendar);
+  const setTodoistConnected = useStore((s) => s.setTodoistConnected);
+  const accounts = useStore((s) => s.accounts);
+  const rightSidebarWidth = useStore((s) => s.rightSidebarWidth);
+  const setRightSidebarWidth = useStore((s) => s.setRightSidebarWidth);
+  const isRightSidebarResizing = useStore((s) => s.isRightSidebarResizing);
+  const setIsRightSidebarResizing = useStore((s) => s.setIsRightSidebarResizing);
+  const rightSidebarHidden = useStore((s) => s.rightSidebarHidden);
+  const toggleRightSidebarHidden = useStore((s) => s.toggleRightSidebarHidden);
+  const conversationReaderViewEnabled = useStore((s) => s.conversationReaderViewEnabled);
+  const authEpoch = useStore((s) => s.authEpoch);
 
   const scheduled = useScheduledMail();
   const syncInterval = useStore((s: StoreState) => s.syncInterval);
@@ -127,6 +157,8 @@ export default function MailApp() {
   const compactLayout = useCompactLayout();
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [mobileProfileOpen, setMobileProfileOpen] = useState(false);
+  const openMobileProfile = useCallback(() => setMobileProfileOpen(true), []);
+  const closeMobileProfile = useCallback(() => setMobileProfileOpen(false), []);
   const [targetLogicalMessageId, setTargetLogicalMessageId] = useState<string | null>(null);
   const [selectedConversationCopy, setSelectedConversationCopy] = useState<SelectedConversationCopy | null>(null);
   const [conversationResolutionError, setConversationResolutionError] = useState<string | null>(null);
@@ -342,6 +374,7 @@ export default function MailApp() {
 
   const [showShortcutHelp, setShowShortcutHelp] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
   type PanelDragHandlers = { onMouseMove: (mv: MouseEvent) => void; onMouseUp: () => void };
   const sidebarResizeRef = useRef<PanelDragHandlers | null>(null);
   const listResizeRef = useRef<(() => void) | null>(null);
@@ -939,7 +972,7 @@ export default function MailApp() {
               boxShadow: mobileSidebarOpen ? 'var(--shadow-drawer)' : 'none',
             }}
           >
-            <Sidebar onEditProfile={() => setMobileProfileOpen(true)} />
+            <Sidebar onEditProfile={openMobileProfile} />
           </div>
           {showScheduled && <ScheduledMail controller={scheduled} direction={currentLayoutDirection} compact={compactMail} onListResize={handleListResizeMouseDown} />}
           {showContacts && <div data-testid="mobile-contacts-page" style={{ display: 'flex', flex: 1, minWidth: 0, overflow: 'hidden', height: '100%' }}>
@@ -956,7 +989,7 @@ export default function MailApp() {
           <div data-ce-reader-pane="true" data-mobile-gesture-ignore="true" style={{ flex: 1, display: !showContacts && !showCalendar && !showScheduled && (selectedMessageId || (conversationReaderViewEnabled && conversationId)) ? 'flex' : 'none', overflow: 'hidden', height: '100%', minWidth: 0 }}>
             <MessagePane mode={conversationReaderViewEnabled && (conversationId || nativeThreadId) ? 'conversation' : 'single'} conversationId={conversationId} targetLogicalMessageId={targetLogicalMessageId} selectedConversationCopy={selectedConversationCopy} nativeThreadId={nativeThreadId} nativeFolder={nativeFolder} onReply={replyFromConversation} onNativeThreadUnavailable={handleNativeThreadUnavailable} onMobileBack={closeReader} />
           </div>
-          {mobileProfileOpen && <ProfileModal onClose={() => setMobileProfileOpen(false)} />}
+          {mobileProfileOpen && <ProfileModal onClose={closeMobileProfile} />}
           </div>
         </div></MobileHeaderHost.Provider>
       ) : (
@@ -1082,7 +1115,7 @@ export default function MailApp() {
       <ScheduledDialogs controller={scheduled} />
       <NotificationToasts />
       <PluginRuntime />
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette open={paletteOpen} onClose={closePalette} />
 
       {/* Keyboard shortcut help overlay — toggled by the '?' key */}
       {showShortcutHelp && (
@@ -1245,3 +1278,5 @@ const kbdStyle = {
   fontSize: 11, fontFamily: 'monospace', fontWeight: 600,
   color: 'var(--text-primary)',
 };
+
+export default memo(MailApp);

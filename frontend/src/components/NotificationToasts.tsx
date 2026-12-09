@@ -5,7 +5,8 @@ import { useMobile } from '../hooks/useMobile.ts';
 import { UNDO_WINDOW_MS } from '../utils/undoableAction.ts';
 
 export default function NotificationToasts() {
-  const { notifications, removeNotification } = useStore();
+  const notifications = useStore((s) => s.notifications);
+  const removeNotification = useStore((s) => s.removeNotification);
   const isMobile = useMobile();
 
   const undoable = notifications.filter(notification => notification.onUndo);

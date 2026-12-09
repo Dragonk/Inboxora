@@ -163,7 +163,9 @@ export function useWebSocket() {
   // reconnectAttempt can't be used for this: revive() resets it to 0 before
   // reconnecting, which made a wake-triggered reconnect look like a first connect.
   const hasConnectedBefore = useRef(false);
-  const { addNotification, updateAccount, setBackfillProgress } = useStore();
+  const addNotification = useStore((s) => s.addNotification);
+  const updateAccount = useStore((s) => s.updateAccount);
+  const setBackfillProgress = useStore((s) => s.setBackfillProgress);
   // A language change gives `t` a new identity. Keep it in a ref so it never
   // re-creates handleMessage/connect and tears down a healthy socket (the
   // cleanup cancels mail refresh and invalidates in-flight unread requests).

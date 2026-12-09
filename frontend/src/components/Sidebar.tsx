@@ -1,7 +1,7 @@
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
 import { useBackLayer } from '../hooks/useBackNavigation.ts';
 import { folderLabel } from '../utils/folderLabels.ts';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import type { StoreMessageRow, StoreState } from '../store/index.ts';
@@ -271,25 +271,53 @@ function CtxMenuItem({ icon, label, onClick, danger = false, disabled = false }:
 }
 
 // ─── Main Sidebar ─────────────────────────────────────────────────────────────
-export default function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null }) {
+function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null }) {
   const { t } = useTranslation();
   const uiScale = useUiScale();
-  const {
-    accounts, unreadCounts, selectedAccountId, selectedFolder,
-    setSelectedAccount, setShowAdmin, setAdminTab, openCompose,
-    folders, setFolders, setAccounts, user, setUser, lockScreen, sidebarCollapsed: sidebarCollapsedPref, toggleSidebar,
-    blockRemoteImages, setBlockRemoteImages, setMobileSidebarOpen, addNotification,
-    searchAllFolders, setSearchAllFolders,
-    hiddenFolders, setHiddenFolders,
-    folderOrder, setFolderOrder,
-    favoriteFolders, addFavoriteFolder, removeFavoriteFolder, renameFavoriteFolder, reorderFavoriteFolders,
-    expandedAccounts, setExpandedAccounts,
-    collapsedFolders, toggleCollapsedFolder,
-    accountsReady,
-    sidebarWidth,
-    isSidebarResizing,
-    showContacts, setShowContacts, showCalendar, setShowCalendar, showScheduled, setShowScheduled,
-  } = useStore();
+  const accounts = useStore((s) => s.accounts);
+  const unreadCounts = useStore((s) => s.unreadCounts);
+  const selectedAccountId = useStore((s) => s.selectedAccountId);
+  const selectedFolder = useStore((s) => s.selectedFolder);
+  const setSelectedAccount = useStore((s) => s.setSelectedAccount);
+  const setShowAdmin = useStore((s) => s.setShowAdmin);
+  const setAdminTab = useStore((s) => s.setAdminTab);
+  const openCompose = useStore((s) => s.openCompose);
+  const folders = useStore((s) => s.folders);
+  const setFolders = useStore((s) => s.setFolders);
+  const setAccounts = useStore((s) => s.setAccounts);
+  const user = useStore((s) => s.user);
+  const setUser = useStore((s) => s.setUser);
+  const lockScreen = useStore((s) => s.lockScreen);
+  const sidebarCollapsedPref = useStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
+  const blockRemoteImages = useStore((s) => s.blockRemoteImages);
+  const setBlockRemoteImages = useStore((s) => s.setBlockRemoteImages);
+  const setMobileSidebarOpen = useStore((s) => s.setMobileSidebarOpen);
+  const addNotification = useStore((s) => s.addNotification);
+  const searchAllFolders = useStore((s) => s.searchAllFolders);
+  const setSearchAllFolders = useStore((s) => s.setSearchAllFolders);
+  const hiddenFolders = useStore((s) => s.hiddenFolders);
+  const setHiddenFolders = useStore((s) => s.setHiddenFolders);
+  const folderOrder = useStore((s) => s.folderOrder);
+  const setFolderOrder = useStore((s) => s.setFolderOrder);
+  const favoriteFolders = useStore((s) => s.favoriteFolders);
+  const addFavoriteFolder = useStore((s) => s.addFavoriteFolder);
+  const removeFavoriteFolder = useStore((s) => s.removeFavoriteFolder);
+  const renameFavoriteFolder = useStore((s) => s.renameFavoriteFolder);
+  const reorderFavoriteFolders = useStore((s) => s.reorderFavoriteFolders);
+  const expandedAccounts = useStore((s) => s.expandedAccounts);
+  const setExpandedAccounts = useStore((s) => s.setExpandedAccounts);
+  const collapsedFolders = useStore((s) => s.collapsedFolders);
+  const toggleCollapsedFolder = useStore((s) => s.toggleCollapsedFolder);
+  const accountsReady = useStore((s) => s.accountsReady);
+  const sidebarWidth = useStore((s) => s.sidebarWidth);
+  const isSidebarResizing = useStore((s) => s.isSidebarResizing);
+  const showContacts = useStore((s) => s.showContacts);
+  const setShowContacts = useStore((s) => s.setShowContacts);
+  const showCalendar = useStore((s) => s.showCalendar);
+  const setShowCalendar = useStore((s) => s.setShowCalendar);
+  const showScheduled = useStore((s) => s.showScheduled);
+  const setShowScheduled = useStore((s) => s.setShowScheduled);
 
   const isMobile = useMobile();
   // On mobile the sidebar is always expanded (shown as an overlay drawer)
@@ -2113,3 +2141,5 @@ function NavItem({ testId, icon, label, active, collapsed, badge = 0, onClick }:
     </div>
   );
 }
+
+export default memo(Sidebar);

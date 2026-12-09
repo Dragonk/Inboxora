@@ -11,7 +11,7 @@ import MobileFloatingAction from './MobileFloatingAction.tsx';
 import { useBackLayer } from '../hooks/useBackNavigation.ts';
 import i18n from '../i18n.ts';
 import { folderLabel } from '../utils/folderLabels.ts';
-import { useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import { api, isAbortError } from '../utils/api.ts';
@@ -168,32 +168,80 @@ function pageHasMore(data: { messages: unknown[]; total?: number; hasMore?: bool
   return data.messages.length >= limit;
 }
 
-export default function MessageList() {
+function MessageList() {
   const { t } = useTranslation();
   const uiScale = useUiScale();
-  const {
-    authEpoch, selectedAccountId, selectedFolder, messages, setMessages,
-    appendMessages, messagesTotal, setMessagesTotal,
-    setMessagesOffset, hasMoreMessages, setHasMoreMessages,
-    loadingMessages, setLoadingMessages, selectedMessageId, lastViewedMessageId,
-    setSelectedMessage, updateMessage, removeMessage, removeMessages,
-    decrementUnread, incrementUnread, addNotification, notifications, removeNotification,
-    searchQuery, setSearchQuery, setIsSearching,
-    searchResults, setSearchResults, openCompose, accountsReady, accounts,
-    messagesRefreshToken, layout, setLayout, pageSize, setPageSize, scrollMode,
-    setMobileSidebarOpen, unreadCounts,
-    threadedView, expandedThreadId, setExpandedThreadId,
-    threadMessages, setThreadMessages, clearThreadMessages, loadingThread, setLoadingThread,
-    hoverQuickActions, showMobileAvatars, showMessagePreviews,
-    swipeActions,
-    folders, favoriteFolders, addFavoriteFolder, removeFavoriteFolder, setSelectedAccount,
-    categorizationEnabled, categoryCounts, setCategoryCounts, adjustCategoryCount,
-    markReadBehavior, markReadDelay, conversationReaderViewEnabled,
-    searchAllFolders,
-    activeGtdTab, setActiveGtdTab, gtdSections, enabledPlugins,
-    openMessageWindow,
-    mobileNavigationPosition,
-  } = useStore();
+  const authEpoch = useStore((s: StoreState) => s.authEpoch);
+  const selectedAccountId = useStore((s: StoreState) => s.selectedAccountId);
+  const selectedFolder = useStore((s: StoreState) => s.selectedFolder);
+  const messages = useStore((s: StoreState) => s.messages);
+  const setMessages = useStore((s: StoreState) => s.setMessages);
+  const appendMessages = useStore((s: StoreState) => s.appendMessages);
+  const messagesTotal = useStore((s: StoreState) => s.messagesTotal);
+  const setMessagesTotal = useStore((s: StoreState) => s.setMessagesTotal);
+  const setMessagesOffset = useStore((s: StoreState) => s.setMessagesOffset);
+  const hasMoreMessages = useStore((s: StoreState) => s.hasMoreMessages);
+  const setHasMoreMessages = useStore((s: StoreState) => s.setHasMoreMessages);
+  const loadingMessages = useStore((s: StoreState) => s.loadingMessages);
+  const setLoadingMessages = useStore((s: StoreState) => s.setLoadingMessages);
+  const selectedMessageId = useStore((s: StoreState) => s.selectedMessageId);
+  const lastViewedMessageId = useStore((s: StoreState) => s.lastViewedMessageId);
+  const setSelectedMessage = useStore((s: StoreState) => s.setSelectedMessage);
+  const updateMessage = useStore((s: StoreState) => s.updateMessage);
+  const removeMessage = useStore((s: StoreState) => s.removeMessage);
+  const removeMessages = useStore((s: StoreState) => s.removeMessages);
+  const decrementUnread = useStore((s: StoreState) => s.decrementUnread);
+  const incrementUnread = useStore((s: StoreState) => s.incrementUnread);
+  const addNotification = useStore((s: StoreState) => s.addNotification);
+  const notifications = useStore((s: StoreState) => s.notifications);
+  const removeNotification = useStore((s: StoreState) => s.removeNotification);
+  const searchQuery = useStore((s: StoreState) => s.searchQuery);
+  const setSearchQuery = useStore((s: StoreState) => s.setSearchQuery);
+  const setIsSearching = useStore((s: StoreState) => s.setIsSearching);
+  const searchResults = useStore((s: StoreState) => s.searchResults);
+  const setSearchResults = useStore((s: StoreState) => s.setSearchResults);
+  const openCompose = useStore((s: StoreState) => s.openCompose);
+  const accountsReady = useStore((s: StoreState) => s.accountsReady);
+  const accounts = useStore((s: StoreState) => s.accounts);
+  const messagesRefreshToken = useStore((s: StoreState) => s.messagesRefreshToken);
+  const layout = useStore((s: StoreState) => s.layout);
+  const setLayout = useStore((s: StoreState) => s.setLayout);
+  const pageSize = useStore((s: StoreState) => s.pageSize);
+  const setPageSize = useStore((s: StoreState) => s.setPageSize);
+  const scrollMode = useStore((s: StoreState) => s.scrollMode);
+  const setMobileSidebarOpen = useStore((s: StoreState) => s.setMobileSidebarOpen);
+  const unreadCounts = useStore((s: StoreState) => s.unreadCounts);
+  const threadedView = useStore((s: StoreState) => s.threadedView);
+  const expandedThreadId = useStore((s: StoreState) => s.expandedThreadId);
+  const setExpandedThreadId = useStore((s: StoreState) => s.setExpandedThreadId);
+  const threadMessages = useStore((s: StoreState) => s.threadMessages);
+  const setThreadMessages = useStore((s: StoreState) => s.setThreadMessages);
+  const clearThreadMessages = useStore((s: StoreState) => s.clearThreadMessages);
+  const loadingThread = useStore((s: StoreState) => s.loadingThread);
+  const setLoadingThread = useStore((s: StoreState) => s.setLoadingThread);
+  const hoverQuickActions = useStore((s: StoreState) => s.hoverQuickActions);
+  const showMobileAvatars = useStore((s: StoreState) => s.showMobileAvatars);
+  const showMessagePreviews = useStore((s: StoreState) => s.showMessagePreviews);
+  const swipeActions = useStore((s: StoreState) => s.swipeActions);
+  const folders = useStore((s: StoreState) => s.folders);
+  const favoriteFolders = useStore((s: StoreState) => s.favoriteFolders);
+  const addFavoriteFolder = useStore((s: StoreState) => s.addFavoriteFolder);
+  const removeFavoriteFolder = useStore((s: StoreState) => s.removeFavoriteFolder);
+  const setSelectedAccount = useStore((s: StoreState) => s.setSelectedAccount);
+  const categorizationEnabled = useStore((s: StoreState) => s.categorizationEnabled);
+  const categoryCounts = useStore((s: StoreState) => s.categoryCounts);
+  const setCategoryCounts = useStore((s: StoreState) => s.setCategoryCounts);
+  const adjustCategoryCount = useStore((s: StoreState) => s.adjustCategoryCount);
+  const markReadBehavior = useStore((s: StoreState) => s.markReadBehavior);
+  const markReadDelay = useStore((s: StoreState) => s.markReadDelay);
+  const conversationReaderViewEnabled = useStore((s: StoreState) => s.conversationReaderViewEnabled);
+  const searchAllFolders = useStore((s: StoreState) => s.searchAllFolders);
+  const activeGtdTab = useStore((s: StoreState) => s.activeGtdTab);
+  const setActiveGtdTab = useStore((s: StoreState) => s.setActiveGtdTab);
+  const gtdSections = useStore((s: StoreState) => s.gtdSections);
+  const enabledPlugins = useStore((s: StoreState) => s.enabledPlugins);
+  const openMessageWindow = useStore((s: StoreState) => s.openMessageWindow);
+  const mobileNavigationPosition = useStore((s: StoreState) => s.mobileNavigationPosition);
   // GTD's UI surfaces (pills, rail, per-row "done") gate on the GTD plugin being activated for the
   // user, on top of each account's gtd_enabled — deactivating hides them entirely.
   const gtdPluginActive = enabledPlugins.includes('gtd');
@@ -351,16 +399,16 @@ export default function MessageList() {
   // folder listing. Same visibility envelope as the tab strip (INBOX, no search).
   const showGtdTab = gtdActive && !!activeGtdTab && selectedFolder === 'INBOX' && !searchQuery.trim();
   // Unread badge per GTD tab, from the shared sections store (Waiting merged).
-  const gtdTabUnread = (() => {
+  const gtdTabUnread = useMemo(() => {
     const map: Record<string, number> = {};
     for (const s of buildGtdDisplaySections(gtdSections)) map[s.key] = s.unread;
     return map;
-  })();
+  }, [gtdSections]);
 
   // Fetch unread counts per category for the tab bar badges.
   // Re-fetches whenever the account/folder changes or new mail arrives.
   const categorizationActive = categorizationEnabled || (!isUnified && selectedAccount?.categorization_enabled);
-  archiveViewKeyRef.current = archiveViewKey({
+  const currentArchiveViewKey = useMemo(() => archiveViewKey({
     selectedAccountId,
     selectedFolder,
     searchQuery,
@@ -376,7 +424,8 @@ export default function MessageList() {
     accountCategorizationEnabled: selectedAccount?.categorization_enabled,
     unifiedInboxAccountKey,
     showGtdTab,
-  });
+  }), [selectedAccountId, selectedFolder, searchQuery, threadedView, unreadOnly, activeCategory, currentPage, searchAllFolders, activeGtdTab, pageSize, scrollMode, categorizationEnabled, selectedAccount?.categorization_enabled, unifiedInboxAccountKey, showGtdTab]);
+  archiveViewKeyRef.current = currentArchiveViewKey;
   useEffect(() => {
     if (!categorizationActive || selectedFolder !== 'INBOX') {
       setCategoryCounts({});
@@ -1641,7 +1690,7 @@ export default function MessageList() {
 
   // Folder search results — shown at the top when searching with a plain query
   // (no special operator prefixes like from:, to:, subject:, has:, is:)
-  const folderSearchResults = (() => {
+  const folderSearchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
     if (/(?:^|\s)-?(?:from|to|subject|has|is|cc|bcc|in|after|before):/.test(q)) return [];
@@ -1658,7 +1707,7 @@ export default function MessageList() {
       }
     }
     return results;
-  })();
+  }, [searchQuery, folders, accounts, t]);
   // Keep scRef in sync so scheduleDelete can read displayMessages without a stale closure
   scRef.current.displayMessages = displayMessages;
 
@@ -2839,13 +2888,46 @@ export default function MessageList() {
 
   // Derived bulk-selection values (computed fresh each render, no stale closure risk)
   const selectionMode = selectedIds.size > 0 || selectionModeActive;
-  const selectedMsgs = displayMessages.filter(m => selectedIds.has(m.id));
+  const selectedMsgs = useMemo(() => displayMessages.filter(m => selectedIds.has(m.id)), [displayMessages, selectedIds]);
   const selectedCount = selectedIds.size;
   const allSelected = displayMessages.length > 0 && selectedIds.size === displayMessages.length;
-  const selectedAccountIds = [...new Set(selectedMsgs.map(m => m.account_id))];
+  const selectedAccountIds = useMemo(() => [...new Set(selectedMsgs.map(m => m.account_id))], [selectedMsgs]);
   const canMove = selectedAccountIds.length === 1;
   const pickerFolderMappings = accounts.find(account => account.id === selectedAccountIds[0])?.folder_mappings;
   const bulkMarkAsRead = selectedMsgs.some(m => !m.is_read);
+
+  // Rows are memoized: the handlers below close over a lot of list state, so keep
+  // the latest implementations in refs and hand the rows stable wrappers. A parent
+  // render that does not change a row's data then cannot invalidate every row.
+  const rowHandlersRef = useRef({
+    handleSelect, handleMarkRead, handleStar, handleDelete,
+    handleThreadMarkRead, handleOpenInWindow, handleThreadClick, handleThreadSwipeAction,
+  });
+  rowHandlersRef.current = {
+    handleSelect, handleMarkRead, handleStar, handleDelete,
+    handleThreadMarkRead, handleOpenInWindow, handleThreadClick, handleThreadSwipeAction,
+  };
+  const swipeActionsRef = useRef({ left: 'archive', right: 'markRead' });
+  swipeActionsRef.current = {
+    left: swipeActions?.left || 'archive',
+    right: swipeActions?.right || 'markRead',
+  };
+  const onRowSelect = useCallback((message: StoreMessageRow) => { void rowHandlersRef.current.handleSelect(message); }, []);
+  const onRowOpenWindow = useCallback((message: StoreMessageRow) => rowHandlersRef.current.handleOpenInWindow(message), []);
+  const onRowMarkRead = useCallback((event: React.MouseEvent, message: StoreMessageRow) => rowHandlersRef.current.handleMarkRead(event, message), []);
+  const onRowStar = useCallback((event: React.MouseEvent, message: StoreMessageRow) => rowHandlersRef.current.handleStar(event, message), []);
+  const onRowDelete = useCallback((event: React.MouseEvent, message: StoreMessageRow) => rowHandlersRef.current.handleDelete(event, message), []);
+  const onThreadMarkRead = useCallback((event: React.MouseEvent, message: StoreMessageRow) => rowHandlersRef.current.handleThreadMarkRead(event, message), []);
+  const onRowContextMenu = useCallback((event: React.MouseEvent, message: StoreMessageRow) => {
+    event.preventDefault();
+    setContextMenu({ x: event.clientX, y: event.clientY, message });
+  }, []);
+  const onThreadRowClick = useCallback((message: StoreMessageRow) => { void rowHandlersRef.current.handleThreadClick(message); }, []);
+  const onRowSwipeLeft = useCallback((message: StoreMessageRow) => { void rowHandlersRef.current.handleThreadSwipeAction(swipeActionsRef.current.left, message); }, []);
+  const onRowSwipeRight = useCallback((message: StoreMessageRow) => { void rowHandlersRef.current.handleThreadSwipeAction(swipeActionsRef.current.right, message); }, []);
+  const onRowLongPress = useCallback((id: string) => { setSelectionModeActive(true); toggleSelect(id); }, [toggleSelect]);
+  const swipeLeftAction = swipeActions?.left || 'archive';
+  const swipeRightAction = swipeActions?.right || 'markRead';
 
 
   // Grouping always uses the native threaded MessageList and ThreadRow below.
@@ -3870,8 +3952,6 @@ export default function MessageList() {
         {threadedView && !searchQuery.trim() ? (
           displayMessages.map(message => {
             const tid = message.thread_id || message.id;
-            const swipeLeftAction = swipeActions?.left || 'archive';
-            const swipeRightAction = swipeActions?.right || 'markRead';
             return (
               <ThreadRow
                 key={tid}
@@ -3883,38 +3963,33 @@ export default function MessageList() {
                 lastViewedMessageId={lastViewedMessageId}
                 showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
                 isNarrow={isNarrow}
-                onThreadClick={() => handleThreadClick(message)}
+                onThreadClick={onThreadRowClick}
                 showMobileAvatars={showMobileAvatars}
                 showMessagePreviews={showMessagePreviews}
-                onSelect={handleSelect}
-                onOpenWindow={!isMobile ? handleOpenInWindow : undefined}
-                onMarkRead={handleThreadMarkRead}
-                onStar={handleStar}
-                onDelete={handleDelete}
+                onSelect={onRowSelect}
+                onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
+                onMarkRead={onThreadMarkRead}
+                onStar={onRowStar}
+                onDelete={onRowDelete}
                 hoverQuickActions={hoverQuickActions}
-                onContextMenu={(e, msg) => {
-                  e.preventDefault();
-                  setContextMenu({ x: e.clientX, y: e.clientY, message: msg });
-                }}
+                onContextMenu={onRowContextMenu}
                 onMove={handleRowMove}
                 isMobile={isMobile}
                 swipeLeftAction={swipeLeftAction}
                 swipeRightAction={swipeRightAction}
-                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : (msg: StoreMessageRow) => handleThreadSwipeAction(swipeLeftAction, msg)}
-                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : (msg: StoreMessageRow) => handleThreadSwipeAction(swipeRightAction, msg)}
+                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
+                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
                 isChecked={selectedIds.has(message.id)}
                 selectionMode={selectionMode}
                 onToggleSelect={handleRowToggleSelect}
                 onRangeSelect={handleRangeSelect}
-                onLongPress={isMobile ? (id: string) => { setSelectionModeActive(true); toggleSelect(id); } : undefined}
+                onLongPress={isMobile ? onRowLongPress : undefined}
                 accounts={accounts}
               />
             );
           })
         ) : (
           displayMessages.map(message => {
-            const swipeLeftAction = swipeActions?.left || 'archive';
-            const swipeRightAction = swipeActions?.right || 'markRead';
             return (
               <MessageRow
                 key={message.id}
@@ -3925,29 +4000,26 @@ export default function MessageList() {
                 selectionMode={selectionMode}
                 showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
                 isNarrow={isNarrow}
-                onSelect={handleSelect}
-                onOpenWindow={!isMobile ? handleOpenInWindow : undefined}
+                onSelect={onRowSelect}
+                onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
                 onToggleSelect={handleRowToggleSelect}
                 onRangeSelect={handleRangeSelect}
                 onAvatarClick={!isMobile ? handleAvatarClick : undefined}
                 showMobileAvatars={showMobileAvatars}
                 showMessagePreviews={showMessagePreviews}
-                onMarkRead={handleMarkRead}
-                onStar={handleStar}
-                onDelete={handleDelete}
+                onMarkRead={onRowMarkRead}
+                onStar={onRowStar}
+                onDelete={onRowDelete}
                 hoverQuickActions={hoverQuickActions}
-                onContextMenu={(e, msg) => {
-                  e.preventDefault();
-                  setContextMenu({ x: e.clientX, y: e.clientY, message: msg });
-                }}
+                onContextMenu={onRowContextMenu}
                 onMove={handleRowMove}
                 onDragStart={handleRowDragStart}
                 isMobile={isMobile}
                 swipeLeftAction={swipeLeftAction}
                 swipeRightAction={swipeRightAction}
-                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : (msg: StoreMessageRow) => handleThreadSwipeAction(swipeLeftAction, msg)}
-                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : (msg: StoreMessageRow) => handleThreadSwipeAction(swipeRightAction, msg)}
-                onLongPress={isMobile ? (id: string) => { setSelectionModeActive(true); toggleSelect(id); } : undefined}
+                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
+                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
+                onLongPress={isMobile ? onRowLongPress : undefined}
               />
             );
           })
@@ -4373,7 +4445,7 @@ interface ThreadRowProps {
   lastViewedMessageId?: string | null;
   showAccount?: boolean;
   isNarrow?: boolean;
-  onThreadClick?: () => void;
+  onThreadClick?: (message: StoreMessageRow) => void;
   showMobileAvatars?: boolean;
   showMessagePreviews?: boolean;
   onSelect?: (message: StoreMessageRow) => void | Promise<void>;
@@ -4428,7 +4500,7 @@ interface MessageRowProps {
 }
 
 
-function ThreadRow({ message, isExpanded, threadMsgs, isLoadingThread, selectedMessageId, lastViewedMessageId, showAccount, isNarrow, onThreadClick, showMobileAvatars, showMessagePreviews, onSelect, onOpenWindow, onMarkRead, onStar, onDelete, hoverQuickActions, onContextMenu, onMove, isMobile, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight, isChecked, selectionMode, onToggleSelect, onRangeSelect, onLongPress, accounts }: ThreadRowProps) {
+const ThreadRow = memo(function ThreadRow({ message, isExpanded, threadMsgs, isLoadingThread, selectedMessageId, lastViewedMessageId, showAccount, isNarrow, onThreadClick, showMobileAvatars, showMessagePreviews, onSelect, onOpenWindow, onMarkRead, onStar, onDelete, hoverQuickActions, onContextMenu, onMove, isMobile, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight, isChecked, selectionMode, onToggleSelect, onRangeSelect, onLongPress, accounts }: ThreadRowProps) {
   const { t } = useTranslation();
   const [hovered, setHovered] = useState(false);
   // Cached membership is exact. Until interaction resolves it, retain aggregate
@@ -4500,11 +4572,11 @@ function ThreadRow({ message, isExpanded, threadMsgs, isLoadingThread, selectedM
         onClick={selectionMode ? (e) => {
           if (e.shiftKey && onRangeSelect) { onRangeSelect(message.id); }
           else { onToggleSelect?.(message.id); }
-        } : () => { if (tappedRef.current) { tappedRef.current = false; return; } onThreadClick?.(); }}
+        } : () => { if (tappedRef.current) { tappedRef.current = false; return; } onThreadClick?.(message); }}
         onKeyDown={selectionMode ? undefined : (e => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
           e.preventDefault();
-          onThreadClick?.();
+          onThreadClick?.(message);
         })}
         onContextMenu={!isMobile ? (e => onContextMenu?.(e, message)) : undefined}
         style={{
@@ -4588,7 +4660,7 @@ function ThreadRow({ message, isExpanded, threadMsgs, isLoadingThread, selectedM
                   type="button"
                   aria-expanded={isExpanded}
                   aria-label={`${isExpanded ? t('message.aiCollapse') : t('messageList.showAll')} (${messageCount})`}
-                  onClick={(e) => { e.stopPropagation(); onThreadClick?.(); }}
+                  onClick={(e) => { e.stopPropagation(); onThreadClick?.(message); }}
                   style={{
                   display: 'inline-flex', alignItems: 'center', gap: isMobile ? 4 : 3,
                   fontFamily: 'var(--font-mono, ui-monospace, monospace)',
@@ -4678,85 +4750,46 @@ function ThreadRow({ message, isExpanded, threadMsgs, isLoadingThread, selectedM
               msg={msg}
               idx={idx}
               isMobile={isMobile}
+              selectedMessageId={selectedMessageId}
+              lastViewedMessageId={lastViewedMessageId}
+              selectionMode={selectionMode}
+              showMessagePreviews={showMessagePreviews}
+              accounts={accounts}
+              onSelect={onSelect}
+              onOpenWindow={onOpenWindow}
+              onContextMenu={onContextMenu}
               swipeLeftAction={swipeLeftAction}
               swipeRightAction={swipeRightAction}
               onSwipeLeft={onSwipeLeft}
               onSwipeRight={onSwipeRight}
-            >
-            <div
-              data-thread-row-child={msg.id}
-              data-unread={!msg.is_read}
-              onClick={e => { e.stopPropagation(); if (!selectionMode) onSelect?.(msg); }}
-              onDoubleClick={onOpenWindow ? (e => { e.stopPropagation(); onOpenWindow(msg); }) : undefined}
-              onContextMenu={!isMobile ? (e => { e.preventDefault(); onContextMenu?.(e, msg); }) : undefined}
-              style={{
-                display: 'flex', alignItems: 'flex-start', gap: 8,
-                padding: '9px 14px 9px 44px',
-                cursor: 'pointer', position: 'relative',
-                background: selectedMessageId === msg.id || lastViewedMessageId === msg.id ? 'var(--accent-glow)' : 'transparent',
-                borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
-                transition: 'background 0.1s',
-              }}
-              onMouseEnter={e => { if (selectedMessageId !== msg.id) e.currentTarget.style.background = 'var(--bg-tertiary)'; }}
-              onMouseLeave={e => { e.currentTarget.style.background = selectedMessageId === msg.id || lastViewedMessageId === msg.id ? 'var(--accent-glow)' : 'transparent'; }}
-            >
-              {!msg.is_read && (
-                <div style={{
-                  position: 'absolute', left: 28, top: '50%', transform: 'translateY(-50%)',
-                  width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)',
-                }} />
-              )}
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{
-                    fontSize: 12, fontWeight: msg.is_read ? 400 : 600,
-                    color: msg.is_read ? 'var(--text-secondary)' : 'var(--text-primary)',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1,
-                  }}>
-                    {(() => {
-                      const childAccount = accounts.find(account => account.id === msg.account_id);
-                      const childDirection = directionFromAddress(msg.from_email, accountOwnAddresses(childAccount, msg));
-                      const childOutgoing = childDirection === 'outgoing';
-                      return <>
-                        {childDirection && <span style={{ marginRight: 5 }}><MessageDirection direction={childDirection} label={childOutgoing ? t('conversation.outgoingMessage') : t('conversation.incomingMessage')} /></span>}
-                        {childOutgoing ? t('conversation.you') : (msg.from_name || msg.from_email || t('common.unknown', 'Unknown'))}
-                      </>;
-                    })()}
-                  </span>
-                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', flexShrink: 0, marginLeft: 8 }}>
-                    {formatDate(msg.date, i18n.resolvedLanguage || i18n.language)}
-                  </span>
-                </div>
-                {showMessagePreviews && (
-                <div style={{
-                  fontSize: 11, color: 'var(--text-tertiary)',
-                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1,
-                }}>
-                  {msg.snippet || ''}
-                </div>)}
-              </div>
-            </div>
-            </ThreadChildRow>
+            />
           ))}
         </div>
       )}
     </div>
   );
-}
+});
 
 /** A single message rendered under an expanded thread. */
 interface ThreadChildRowProps {
   msg: StoreMessageRow;
   idx: number;
   isMobile: boolean;
+  selectedMessageId?: string | null;
+  lastViewedMessageId?: string | null;
+  selectionMode?: boolean;
+  showMessagePreviews?: boolean;
+  accounts: Array<{ id: string; [key: string]: unknown }>;
+  onSelect?: (message: StoreMessageRow) => void | Promise<void>;
+  onOpenWindow?: (message: StoreMessageRow) => void;
+  onContextMenu?: (event: React.MouseEvent, message: StoreMessageRow) => void;
   swipeLeftAction?: string | null;
   swipeRightAction?: string | null;
   onSwipeLeft?: (message: StoreMessageRow) => void;
   onSwipeRight?: (message: StoreMessageRow) => void;
-  children?: React.ReactNode;
 }
 
-function ThreadChildRow({ msg, idx, isMobile, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight, children }: ThreadChildRowProps) {
+const ThreadChildRow = memo(function ThreadChildRow({ msg, idx, isMobile, selectedMessageId, lastViewedMessageId, selectionMode, showMessagePreviews, accounts, onSelect, onOpenWindow, onContextMenu, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight }: ThreadChildRowProps) {
   const { t } = useTranslation();
   const { contentRef, swipeBgLeftRef, swipeBgRightRef, tappedRef } = useSwipeRow({
     isMobile, message: msg, onSwipeLeft, onSwipeRight,
@@ -4766,16 +4799,66 @@ function ThreadChildRow({ msg, idx, isMobile, swipeLeftAction, swipeRightAction,
   });
   const leftActionView = getSwipeActionView(swipeRightAction, msg, t);
   const rightActionView = getSwipeActionView(swipeLeftAction, msg, t);
+  const childAccount = accounts.find(account => account.id === msg.account_id);
+  const childDirection = directionFromAddress(msg.from_email, accountOwnAddresses(childAccount, msg));
+  const childOutgoing = childDirection === 'outgoing';
   return <div style={{ position: 'relative', overflow: 'hidden', borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none' }}>
     {isMobile && <SwipeBackground side="left" actionView={leftActionView} innerRef={swipeBgLeftRef} />}
     {isMobile && <SwipeBackground side="right" actionView={rightActionView} innerRef={swipeBgRightRef} />}
     <div ref={isMobile ? contentRef : undefined} className={isMobile ? 'no-callout' : undefined} style={{ willChange: isMobile ? 'transform' : undefined }} onClickCapture={event => { if (tappedRef.current) { tappedRef.current = false; event.stopPropagation(); } }} onClick={event => { if (tappedRef.current) { tappedRef.current = false; event.stopPropagation(); } }}>
-      {children}
+      <div
+        data-thread-row-child={msg.id}
+        data-unread={!msg.is_read}
+        onClick={e => { e.stopPropagation(); if (!selectionMode) onSelect?.(msg); }}
+        onDoubleClick={onOpenWindow ? (e => { e.stopPropagation(); onOpenWindow(msg); }) : undefined}
+        onContextMenu={!isMobile ? (e => { e.preventDefault(); onContextMenu?.(e, msg); }) : undefined}
+        style={{
+          display: 'flex', alignItems: 'flex-start', gap: 8,
+          padding: '9px 14px 9px 44px',
+          cursor: 'pointer', position: 'relative',
+          background: selectedMessageId === msg.id || lastViewedMessageId === msg.id ? 'var(--accent-glow)' : 'transparent',
+          borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+          transition: 'background 0.1s',
+        }}
+        onMouseEnter={e => { if (selectedMessageId !== msg.id) e.currentTarget.style.background = 'var(--bg-tertiary)'; }}
+        onMouseLeave={e => { e.currentTarget.style.background = selectedMessageId === msg.id || lastViewedMessageId === msg.id ? 'var(--accent-glow)' : 'transparent'; }}
+      >
+        {!msg.is_read && (
+          <div style={{
+            position: 'absolute', left: 28, top: '50%', transform: 'translateY(-50%)',
+            width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)',
+          }} />
+        )}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{
+              fontSize: 12, fontWeight: msg.is_read ? 400 : 600,
+              color: msg.is_read ? 'var(--text-secondary)' : 'var(--text-primary)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1,
+            }}>
+              <>
+                {childDirection && <span style={{ marginRight: 5 }}><MessageDirection direction={childDirection} label={childOutgoing ? t('conversation.outgoingMessage') : t('conversation.incomingMessage')} /></span>}
+                {childOutgoing ? t('conversation.you') : (msg.from_name || msg.from_email || t('common.unknown', 'Unknown'))}
+              </>
+            </span>
+            <span style={{ fontSize: 11, color: 'var(--text-tertiary)', flexShrink: 0, marginLeft: 8 }}>
+              {formatDate(msg.date, i18n.resolvedLanguage || i18n.language)}
+            </span>
+          </div>
+          {showMessagePreviews && (
+          <div style={{
+            fontSize: 11, color: 'var(--text-tertiary)',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 1,
+          }}>
+            {msg.snippet || ''}
+          </div>)}
+        </div>
+      </div>
     </div>
   </div>;
-}
+});
 
-function MessageRow({ message, selected, lastViewed, isChecked, selectionMode, showAccount, isNarrow, onSelect, onOpenWindow, onToggleSelect, onRangeSelect, onAvatarClick, showMobileAvatars, showMessagePreviews, onMarkRead, onStar, onDelete, hoverQuickActions, onContextMenu, onMove, onDragStart, isMobile, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight, onLongPress }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({ message, selected, lastViewed, isChecked, selectionMode, showAccount, isNarrow, onSelect, onOpenWindow, onToggleSelect, onRangeSelect, onAvatarClick, showMobileAvatars, showMessagePreviews, onMarkRead, onStar, onDelete, hoverQuickActions, onContextMenu, onMove, onDragStart, isMobile, swipeLeftAction, swipeRightAction, onSwipeLeft, onSwipeRight, onLongPress }: MessageRowProps) {
   const { t } = useTranslation();
   const [hovered, setHovered] = useState(false);
   const [avatarHovered, setAvatarHovered] = useState(false);
@@ -5007,7 +5090,7 @@ function MessageRow({ message, selected, lastViewed, isChecked, selectionMode, s
       </div>
     </div>
   );
-}
+});
 
 function BulkBtn({ children, onClick, title, disabled = false, danger = false }: BulkBtnProps) {
   const [hov, setHov] = useState(false);
@@ -5056,3 +5139,5 @@ function RowMenuButton({ onOpen, label }: RowMenuButtonProps) {
     </button>
   );
 }
+
+export default memo(MessageList);

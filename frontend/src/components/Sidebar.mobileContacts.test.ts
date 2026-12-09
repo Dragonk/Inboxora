@@ -83,7 +83,10 @@ describe('mobile profile editing contract', () => {
     const mailApp = await readFile(new URL('./MailApp.tsx', import.meta.url), 'utf8');
 
     assert.match(mailApp, /import ProfileModal from '\.\/ProfileModal\.tsx';/);
-    assert.match(mailApp, /<Sidebar onEditProfile=\{\(\) => setMobileProfileOpen\(true\)\} \/>/);
-    assert.match(mailApp, /\{mobileProfileOpen && <ProfileModal onClose=\{\(\) => setMobileProfileOpen\(false\)\} \/>\}/);
+    // Stable callbacks keep the memoized Sidebar from re-rendering on every MailApp render.
+    assert.match(mailApp, /const openMobileProfile = useCallback\(\(\) => setMobileProfileOpen\(true\), \[\]\);/);
+    assert.match(mailApp, /const closeMobileProfile = useCallback\(\(\) => setMobileProfileOpen\(false\), \[\]\);/);
+    assert.match(mailApp, /<Sidebar onEditProfile=\{openMobileProfile\} \/>/);
+    assert.match(mailApp, /\{mobileProfileOpen && <ProfileModal onClose=\{closeMobileProfile\} \/>\}/);
   });
 });
