@@ -22,13 +22,15 @@ Element.prototype.scrollIntoView = () => {};
 // that depends on them is imported after global-jsdom has registered the DOM.
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const React = await import('react');
-await import('../i18n.ts');
+const { initI18n } = await import('../i18n.ts');
+await initI18n();
 const { useStore } = await import('../store/index.ts');
 const { api } = await import('../utils/api.ts');
 const { mailListCache } = await import('../utils/mailListCache.ts');
 const { default: MessageList } = await import('./MessageList.tsx');
 
 type MailListSnapshot = import('../utils/mailListCache.ts').MailListSnapshot;
+type QueryParams = import('../utils/api.ts').QueryParams;
 type StoreMessageRow = import('../store/index.ts').StoreMessageRow;
 
 const account = {
@@ -43,13 +45,15 @@ const row = (id: string, index = 0): StoreMessageRow => ({
 });
 const rows = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => row(`${prefix}-${index}`, index));
 
-type Pending = {
+type PendingRequest = {
+  params: QueryParams;
   limit: number;
   offset: number;
   promise: Promise<MailListSnapshot>;
   resolve: (value: MailListSnapshot) => void;
+  settled: boolean;
 };
-let pending: Pending[] = [];
+let requests: PendingRequest[] = [];
 const originalGetMessages = api.getMessages;
 const pristine = useStore.getState();
 
@@ -66,11 +70,14 @@ function seed(overrides: Partial<typeof pristine> = {}) {
 }
 
 beforeEach(() => {
-  pending = [];
-  api.getMessages = ((params: { limit?: unknown; offset?: unknown }) => {
+  requests = [];
+  api.getMessages = ((params: QueryParams) => {
     let resolve!: (value: MailListSnapshot) => void;
     const promise = new Promise<MailListSnapshot>(settle => { resolve = settle; });
-    pending.push({ limit: Number(params.limit) || 50, offset: Number(params.offset) || 0, promise, resolve });
+    requests.push({
+      params, limit: Number(params.limit) || 50, offset: Number(params.offset) || 0,
+      promise, resolve, settled: false,
+    });
     return promise;
   }) as unknown as typeof api.getMessages;
   mailListCache.clear();
@@ -83,25 +90,41 @@ afterEach(() => {
   api.getMessages = originalGetMessages;
 });
 
-async function mount(overrides: Partial<typeof pristine> = {}) {
-  seed(overrides);
-  render(React.createElement(MessageList));
-  await waitFor(() => assert.equal(pending.length, 1));
+/** The next unsettled request matching the predicate, regardless of its position. */
+async function nextRequest(match: (request: PendingRequest) => boolean): Promise<PendingRequest> {
+  return waitFor(() => {
+    const request = requests.find(item => !item.settled && match(item));
+    assert.ok(request);
+    return request;
+  }, { timeout: 3000 });
 }
 
-async function respond(index: number, value: MailListSnapshot) {
+async function respond(request: PendingRequest, value: MailListSnapshot) {
+  request.settled = true;
   await act(async () => {
-    pending[index].resolve(value);
-    await pending[index].promise;
+    request.resolve(value);
+    await request.promise;
   });
 }
 
-async function nextRequest(count: number) {
-  await waitFor(() => assert.equal(pending.length, count), { timeout: 3000 });
+async function mount() {
+  render(React.createElement(MessageList));
+  return nextRequest(request => request.offset === 0);
 }
 
-function fullPage(index: number, prefix: string, extra: Partial<MailListSnapshot> = {}): MailListSnapshot {
-  return { messages: rows(pending[index].limit, prefix), ...extra };
+/** Mount, answer the initial page and wait until it is in the store. */
+async function mountAndSettle(initial: MailListSnapshot, overrides: Partial<typeof pristine> = {}) {
+  seed(overrides);
+  const request = await mount();
+  await respond(request, initial);
+  await waitFor(() => {
+    assert.equal(useStore.getState().loadingMessages, false);
+    assert.equal(useStore.getState().messages.length, initial.messages.length);
+  });
+}
+
+function fullPage(request: PendingRequest, prefix: string, extra: Partial<MailListSnapshot> = {}): MailListSnapshot {
+  return { messages: rows(request.limit, prefix), ...extra };
 }
 
 type Variant = { name: string; page: { total?: number; hasMore: boolean }; hasMore: boolean };
@@ -116,48 +139,51 @@ const expectedTotal = (variant: Variant, previous: number) =>
 
 for (const variant of variants) {
   test(`initial load ${variant.name}`, async () => {
-    await mount();
-    await respond(0, { messages: [row('first')], ...variant.page });
+    const request = await mount();
+    await respond(request, { messages: [row('first')], ...variant.page });
     await waitFor(() => {
       assert.equal(useStore.getState().hasMoreMessages, variant.hasMore);
       assert.equal(useStore.getState().messagesTotal, expectedTotal(variant, 77));
     });
+    assert.equal(requests.length, 1);
   });
 
   test(`loadMore ${variant.name}`, async () => {
-    await mount();
-    await respond(0, { messages: [row('first')], total: 100, hasMore: true });
+    await mountAndSettle({ messages: [row('first')], total: 100, hasMore: true });
     fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
-    await nextRequest(2);
-    await respond(1, { messages: [row('second')], ...variant.page });
+    const request = await nextRequest(item => item.offset === 1);
+    await respond(request, { messages: [row('second')], ...variant.page });
     await waitFor(() => {
       assert.equal(useStore.getState().hasMoreMessages, variant.hasMore);
       assert.equal(useStore.getState().messagesTotal, expectedTotal(variant, 100));
     });
+    assert.equal(requests.filter(item => !item.settled).length, 0);
   });
 
   test(`background refresh ${variant.name}`, async () => {
-    await mount();
-    await respond(0, { messages: [row('first')], total: 100, hasMore: true });
+    await mountAndSettle({ messages: [row('first')], total: 100, hasMore: true });
     await act(async () => { window.dispatchEvent(new window.Event('inboxora:refresh')); });
-    await nextRequest(2);
-    await respond(1, fullPage(1, 'refresh', variant.page));
+    const request = await nextRequest(item => item.offset === 0);
+    await respond(request, fullPage(request, 'refresh', variant.page));
     await waitFor(() => {
       assert.equal(useStore.getState().hasMoreMessages, variant.hasMore);
       assert.equal(useStore.getState().messagesTotal, expectedTotal(variant, 100));
     });
+    assert.equal(requests.filter(item => !item.settled).length, 0);
   });
 }
 
 test('paginated navigation keeps page-local hasMore beyond the retained total', async () => {
-  await mount({ pageSize: 2, scrollMode: 'paginated', messagesTotal: 0, hasMoreMessages: false });
-  await respond(0, { messages: rows(2, 'page-1'), total: 4, hasMore: true });
+  await mountAndSettle(
+    { messages: rows(2, 'page-1'), total: 4, hasMore: true },
+    { pageSize: 2, scrollMode: 'paginated', messagesTotal: 0, hasMoreMessages: false },
+  );
   const next = await screen.findByRole('button', { name: /Next/ });
   assert.equal((next as HTMLButtonElement).disabled, false);
 
   fireEvent.click(next);
-  await nextRequest(2);
-  await respond(1, { messages: [row('page-2')], hasMore: true });
+  const page2 = await nextRequest(request => request.offset === 2);
+  await respond(page2, { messages: [row('page-2')], hasMore: true });
   await waitFor(() => {
     assert.equal(useStore.getState().messagesTotal, 4);
     assert.equal(useStore.getState().hasMoreMessages, true);
@@ -165,8 +191,9 @@ test('paginated navigation keeps page-local hasMore beyond the retained total', 
   assert.equal((screen.getByRole('button', { name: /Next/ }) as HTMLButtonElement).disabled, false);
 
   await act(async () => { window.dispatchEvent(new window.Event('inboxora:refresh')); });
-  await nextRequest(3);
-  await respond(2, fullPage(2, 'page-2-refresh', { hasMore: true }));
+  const refreshed = await nextRequest(request => request.offset === 2);
+  await respond(refreshed, fullPage(refreshed, 'page-2-refresh', { hasMore: true }));
   await waitFor(() => assert.equal(useStore.getState().hasMoreMessages, true));
   assert.equal((screen.getByRole('button', { name: /Next/ }) as HTMLButtonElement).disabled, false);
+  assert.equal(requests.filter(item => !item.settled).length, 0);
 });
