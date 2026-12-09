@@ -593,6 +593,34 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     expect(state.rows[0]).toMatchObject({ cursor: '1000', page_checkpoint: null, last_error_code: null });
   });
 
+  it('fetches a baseline thread once when two labels and All Mail all list it', async () => {
+    // The durable `gmail_baseline_seen` check is what this proves: the same thread is
+    // listed under INBOX, Work and All Mail, and only the first listing may cost a GET.
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+
+    const shared = message('m1', 't1', ['UNREAD', 'INBOX', 'Label_1']);
+    const provider = fakeGmail([
+      { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+      { match: /\/messages$/, handle: url => {
+        const label = url.searchParams.get('labelIds');
+        // INBOX, the user label Work and the account-wide All Mail pass.
+        return json(label === 'INBOX' || label === 'Label_1' || label === null
+          ? { messages: [{ id: 'm1', threadId: 't1' }] }
+          : { messages: [] });
+      } },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', historyId: '1000', messages: [shared] }) },
+    ]);
+
+    const result = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl,
+    });
+    expect(result).toMatchObject({ mode: 'baseline', incomplete: false, created: 1, deleted: 0 });
+
+    const threadGets = provider.urls.filter(raw => new URL(raw).pathname.endsWith('/threads/t1'));
+    expect(threadGets).toHaveLength(1);
+  });
+
   it('moves a blocked sender’s freshly stored inbox mail to the trash on Gmail (MAIL-01)', async () => {
     // The block list ran only for IMAP accounts until the engine was given a transport port. This is the
     // end-to-end evidence that a native account now honours it: the message arrives through an ordinary baseline

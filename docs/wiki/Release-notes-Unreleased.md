@@ -7,6 +7,101 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Worker backlog indexes and deferred-rule retention
+
+Five background workers had queries that no index matched, so each tick could
+walk a growing table: deferred provider-rule hydration, the global
+conversation-ingest retry, the snippet indexer, scheduled-mail receipt
+recovery and the DAV journal prune. Migration
+`0182_worker_backlog_indexes.sql` adds one partial index per query (after
+`0181`, additive only, `-- no-transaction`, every index
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`). No query or worker behaviour
+changes; the planner can now start each claim at the rows the worker actually
+wants.
+
+Storage maintenance also prunes `provider_rule_deferred_messages` rows that
+reached a terminal state (`completed` or `refused`) more than 30 days ago.
+Rows in `outcome_unknown` state are never age-pruned, and neither are rows
+whose lease has not expired: they can still describe a provider action whose
+outcome is unknown, and erasing them would erase the evidence an operator
+needs. The 30-day terminal retention is fixed, not a setting.
+
+### Upgrade and rollout
+
+Apply the migration before restarting the backend workers (the app works
+without the indexes, but the point of the change is lost until they exist).
+Each `CONCURRENTLY` build scans its table twice without blocking writes, so on
+a large mailbox expect minutes of background I/O and temporary disk for the
+index files rather than downtime. If a build is interrupted it can leave an
+`INVALID` index that `IF NOT EXISTS` will not replace; repair it with a
+follow-up migration that drops and rebuilds the index (the `0175` precedent).
+
+### Validation
+
+The migration-integrity suite pins every index statement and the
+`-- no-transaction` marker. Unit tests prove the claim predicate and the
+partial index predicate agree, and that the retention prune only targets
+terminal, unleased rows. The storage-maintenance PostgreSQL integration test
+inserts terminal, `outcome_unknown`, leased and pending rows and asserts that
+only the old terminal ones are removed. The full chain was applied to a fresh
+PostgreSQL 16 database and every new index was verified valid.
+## Gmail baseline dedupe
+
+A Gmail baseline re-fetched the same thread once for every folder-bearing label
+it carries and once more in the All Mail pass, and every duplicate consumed the
+run's thread budget. A baseline listing page now checks its message ids against
+the durable `gmail_baseline_seen` set of the current baseline generation in one
+bounded query, and a thread whose listed messages were all already applied is
+skipped: no Gmail thread fetch and no budget. A thread with any unseen message
+is still fetched. The All Mail pass, the final reconciliation, the per-folder
+INBOX ingest behaviour and the resume checkpoint are unchanged.
+
+### Known safe limitations
+
+- The decision uses the message ids the listing page names for a thread. If a
+  thread gains a message between two pages, the new message is listed in All
+  Mail (the last pass), so it is fetched there; a label page that ran earlier
+  cannot skip it permanently.
+- A thread stays re-fetchable when the provider lists a message without an id,
+  when a message cannot be projected locally, or when the checkpoint predates
+  baseline generations (the run restarts).
+
+### Validation
+
+`backend/src/services/providers/google/gmailMailSync.baselineDedupe.test.ts`
+covers a thread listed under two labels and All Mail (fetched once), a budget
+that duplicates used to exhaust (three unique threads now fit), a partially
+seen thread (still fetched), a fully seen thread at zero budget and a page that
+omits a message id. The same two-label/All-Mail case is added to
+`gmailMailSync.integration.test.ts` against real PostgreSQL. Backend
+`tsc --noEmit`, ESLint on the changed files and the Gmail sync integration suite
+(34 tests) pass.
+## Conversation list paging
+
+`GET /api/mail/conversations` now selects the requested page of conversation ids first and builds
+the message aggregates and logical-message previews only for those rows. The entry filters are
+unchanged: a conversation still qualifies through its messages (folder, unread, category, search),
+the account scope, the unified-inbox account list and the alias exclusion, and the cursor predicate
+is applied in the same page query. This removes the previous work of aggregating every matching
+conversation, including two lateral preview joins and `COUNT(*) OVER()`, before `LIMIT`.
+
+The cursor, the page boundary and `ORDER BY` now use one key:
+`COALESCE(last_message_at, created_at)` with the conversation id as tie-breaker. The cursor is
+opaque and keeps microsecond precision, so a conversation with no `last_message_at` pages by its
+`created_at` consistently. A row whose key changes between two requests (for example a new message
+arrives) can still be skipped or duplicated; the cursor is a page marker, not a snapshot.
+
+The response no longer carries `total`. The frontend does not call this endpoint today; a client
+that needs a total should request it explicitly rather than making every page pay for a full count.
+
+### Validation
+
+`conversations.listScope.test.ts` checks that the page CTE contains the `LIMIT`, that
+`COUNT(*) OVER()` is gone, that every entry filter is still present and that a cursor with
+microseconds round-trips (including the `created_at` fallback for a NULL `last_message_at`). The
+query was also exercised against a migrated PostgreSQL 16 database through
+`conversations.visibility.integration.test.ts`; backend typecheck and ESLint pass.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
@@ -288,6 +383,50 @@ upgrade to `Secure` on HTTPS in production without a downgrade over cleartext, a
 that a session past its absolute deadline is destroyed and its cookie cleared.
 Backend `tsc --noEmit` and ESLint pass.
 
+## On-demand language catalogs
+
+The frontend no longer ships all nine interface catalogs in its first-paint bundle. English, the
+fallback, stays bundled; German, French, Spanish, Italian, Russian, Simplified Chinese, Polish and
+Czech are downloaded as separate chunks when the saved or selected language needs them. The store
+chunk that carried every catalog dropped from about 463 kB gzip to about 93 kB gzip, and each
+catalog is now a 44-54 kB gzip chunk fetched only by users of that language.
+
+The app waits for the saved language before the first render, so a non-English user does not see
+an English flash while the catalog loads. If the catalog chunk cannot be downloaded, the app
+renders with the bundled English fallback instead of staying blank. Returning to a language whose
+chunk was already downloaded costs no additional request, and a language whose download failed is
+retried the next time it is selected.
+
+### Offline limitation
+
+A language whose catalog has not been downloaded yet needs the frontend assets (or their HTTP
+cache) to be reachable. Offline, the lock screen, login and every already-downloaded language keep
+working, and anything not available falls back to English; a newly selected language that is not
+cached stays in English until it can be fetched. English is always available.
+
+### Validation
+
+`frontend/src/locales/i18n-source.test.ts` covers loading a catalog on demand, English staying
+bundled, a newer language pick superseding a pending switch, retrying a failed download, and
+rejecting inherited object properties (`constructor`) as language codes. Frontend typecheck,
+ESLint, the i18n suite and the full unit suite pass, and the production build emits the eight
+catalogs as separate lazy chunks that are not preloaded in `index.html`.
+
+## Language change keeps the live mail socket connected
+
+Changing the interface language used to re-run the WebSocket effect: the hook's notification
+strings came from the `t` function returned by `useTranslation`, whose identity changes with the
+language, and it was part of the socket lifecycle dependencies. The cleanup cancelled the pending
+mail refresh and invalidated in-flight unread-count requests, so a language switch could interrupt
+live mail updates and unread counts. The hook now reads those strings from the stable i18n
+singleton, so the interface updates without reconnecting a healthy socket.
+
+### Validation
+
+`frontend/src/hooks/useWebSocket.notification.test.ts` asserts that the socket lifecycle
+dependencies no longer include a hook-bound translation function. Frontend typecheck, ESLint and
+the full unit suite pass.
+
 ## Known safe limitations
 
 - Android cleartext is limited to `localhost`, `127.0.0.1` and `10.0.2.2`; IPv6 loopback `::1` and
@@ -421,6 +560,45 @@ formats (images, fonts) are deliberately excluded.
   `nginx:alpine` (nginx 1.31.10).
 - Frontend typecheck and the focused test file pass.
 
+## Mail list paging
+
+The flat mail list now matches a folder through an ordered predicate: the owning account's
+`folder` is checked directly, and Gmail labels are matched with an `EXISTS` semi-join. Two
+additive concurrent indexes on `messages (account_id, date DESC NULLS LAST, id DESC)` back it:
+one partial for `is_deleted = false AND is_archived = false`, and one `is_deleted`-only for the
+Archive view, whose `(folder = 'Archive' OR is_archived = true)` filter does not imply the partial
+predicate. On a seeded 300,000-message PostgreSQL 16 mailbox the specific-account INBOX page went
+from ~1.16 s to 0.2 ms and the Archive page from 16 ms to 0.23 ms.
+
+### Operator impact
+
+- Migration `0181_mail_list_order_index.sql` is additive and runs outside a transaction with
+  `CREATE INDEX CONCURRENTLY`; it rewrites no rows. It follows 0180, so apply the earlier chain first. As with
+  every concurrent index build, an interrupted run can leave an INVALID index that
+  `IF NOT EXISTS` keeps; rebuild it with a forward-repair migration (the 0175 precedent) before
+  relying on the plan.
+- No configuration change is required.
+
+### Known limitations
+
+- Counts, unread counts, category counts and threaded lists deliberately keep the set-based
+  membership: the ordered form measured slower for whole-set aggregation (INBOX count
+  ~1.18 s -> ~1.33 s) and it loses the label-driven plan for rare labels.
+- A rare label page can cost ~120 ms on the 300k mailbox because the ordered scan walks dates
+  until it finds matches (the set plan was ~1 ms). The INBOX page remains sub-millisecond.
+- The unified inbox across several accounts does not benefit: `account_id = ANY(...)` cannot
+  produce a global date order from the account-leading index, so it stays at the previous
+  ~1.2-1.4 s.
+
+### Validation
+
+- Differential PostgreSQL test: the new predicate and the frozen legacy tuple-union predicate
+  return the same rows for INBOX, Sent, Trash, Archive, a custom label and a missing folder across
+  account, account-set and user scopes, covering folder+label, label-only, folder-only, duplicate
+  labels, NULL `folder_path`, archived INBOX rows, malformed cross-account labels, disabled
+  accounts and unified scope.
+- `npx tsc --noEmit`, ESLint on the touched files and the focused vitest suites pass; the
+  integration suite ran against `postgres:16-alpine`.
 ## OIDC token exchange Content-Length
 
 The token exchange that completes an SSO login now sends an explicit
@@ -459,3 +637,212 @@ The calendar's month and time grids no longer re-render while an event is edited
 ### Validation
 
 - Frontend `tsc --noEmit`, ESLint on the touched files, the focused calendar suites (117 tests), the full frontend unit suite (4031 passed) and the production build pass.
+## Mail search predicate indexes (migration 0180)
+
+`0180_mail_search_predicate_indexes.sql` runs after `0179` and adds six GIN
+indexes built with `CREATE INDEX CONCURRENTLY`, so that every arm of the
+per-term mail-search OR is index-supported:
+
+- trigram (`pg_trgm`) on `to_addresses::text`, `cc_addresses::text`, `snippet`,
+  `body_text` and on the capped html-stripped body
+  `regexp_replace(LEFT(coalesce(body_html,''), 600000), '<[^>]*>', ' ', 'g')`;
+- `to_tsvector('english', LEFT(coalesce(body_text,''), 600000))`.
+
+Existing trigram indexes already covered `from_name`, `from_email` and
+`subject`, and a GIN index covered the stored `search_vector`. The search query
+itself is unchanged: the indexes mirror its expressions byte for byte, so
+matching semantics stay exactly the same (substring `ILIKE`, not FTS-only).
+
+### Why this approach
+
+Two directions were measured on a throwaway PostgreSQL 16 with 300k messages
+and 1.65 GB of realistic body text:
+
+- **Indexes for every arm (chosen).** All six selective benchmark cases
+  (`invoice` in a folder, all folders, two terms, a Polish inflected term, a
+  negated term and `in:Archive`) went from the 30 s `statement_timeout` to
+  96-1034 ms, and the plans use `BitmapOr` over all ten arms with no
+  `Seq Scan` on `messages`.
+- **Normalized stored columns plus a restructured query.** Simulating its
+  cheaper recheck (stored stripped text and stored tsvector) still took 10.5 s
+  for a common term, which remains over the timeout, while requiring a schema
+  change, a trigger, a batched backfill, retention integration and a guard for
+  the 1 MB tsvector limit. It was rejected.
+
+The new indexes add about 570 MB on a 1.85 GB mailbox and GIN write
+amplification on `messages`; the build took about 9 minutes for 300k messages.
+
+### Operator impact
+
+- Apply the migration before deploying the application version that expects
+  it. It is additive: no row is rewritten and no existing index is dropped.
+- `CONCURRENTLY` does not block mail writes, but it is slower than a plain
+  build, uses disk roughly equal to the final index size and produces WAL. On a
+  large mailbox run it in a low-traffic window; plan for minutes and for
+  temporary I/O.
+- If a build is interrupted, `IF NOT EXISTS` keeps the resulting INVALID
+  index. A repair migration (the `0175` precedent: `DROP INDEX`, then rebuild)
+  must handle it; the runner will not re-run the same migration.
+
+### Known limitations
+
+- Very common terms can still exceed `statement_timeout`: the bitmap recheck
+  has to evaluate the exact predicate on many candidate rows. This was already
+  the case before the change and is not made worse by it; early-terminating
+  ranked search is a separate improvement.
+- Terms shorter than three characters have no trigrams and cannot use the
+  trigram indexes; they fall back to a scan, as before.
+- The FTS arm keeps the 600k-character cap on the body text (the existing
+  1 MB tsvector guard). The `ILIKE` body arm reads the full column, so a match
+  beyond the cap is still found.
+
+### Validation
+
+- Measured with the real `searchMail()` on PostgreSQL 16: p50 of five warm runs
+  per case, before (all cases timed out at 30 s) and after (96-1034 ms for the
+  selective cases). The captured plans show `BitmapOr` over the ten arms.
+- `mailSearch.test.ts` cross-checks every positive-term arm against the index
+  definitions in the migration chain, pins the exact arm expressions, and
+  asserts the account/soft-delete/folder/trash/access scope and the unchanged
+  negation rule.
+- `mailSearch.integration.test.ts` adds Polish inflected bodies, an html-only
+  body, a mid-word substring and a body longer than the FTS cap.
+- `migrationIntegrity.test.ts` pins `0180` after `0179`, the `-- no-transaction`
+  marker and the concurrent index statements.
+
+## Performance diagnostics include transactions and pool waits
+
+The in-memory performance baseline used by the diagnostics report previously
+timed only statements issued through the pool-level query helper. Statements run
+inside a transaction - most writes and all conversation ingest - were invisible,
+and there was no metric for time spent waiting for a pooled connection.
+
+Transaction clients are now wrapped in a timing proxy, and the wait for
+`pool.connect()` is recorded in a separate histogram (`db.poolWait` in the
+snapshot), including the wait that ends in a connection timeout. All metrics
+remain bounded histograms with route patterns only, no ids or message content,
+and are reset on restart.
+
+### Operator impact
+
+- No configuration change. The diagnostics report gains `poolWait` (count, mean,
+  p50, p95, max) next to query latency, and query latency now covers writes and
+  ingest it previously omitted.
+- Slightly more per-query overhead (one `process.hrtime` pair per statement and
+  one per pool acquisition); it is measurement only and does not change queries.
+
+### Known limitations
+
+- Percentiles are estimated from histogram buckets (upper bound of the bucket).
+- Metrics are per process and lost on restart; with several backend replicas each
+  has its own view.
+- `pool.connect()` timeouts are recorded, but the request still fails with the
+  original error.
+
+### Validation
+
+- Unit tests cover transaction-client timing (elapsed milliseconds recorded only
+  after settlement) and full pool-wait aggregation/reset.
+- `tsc --noEmit` and ESLint on the touched files pass; the backend suite passes.
+
+## Mail flag worker throughput and counter maintenance
+
+The durable worker that confirms read/star changes used to process one global
+FIFO: 25 intents every 15 seconds, one at a time, and every confirmed intent
+recounted the whole folder and emitted three WebSocket broadcasts per message.
+A 500-message bulk action therefore left 475 intents queued and starved every
+other account, while connected clients received hundreds of redundant events.
+
+Dispatch is now bounded but parallel: 6 intents at once globally, with at most
+2 per IMAP account (the account's two pooled connections) and 4 per Graph/Gmail
+account, and due intents are picked round-robin across accounts so one bulk
+action cannot take every slot. The per-account advisory-lock ordering and the
+journal-before-network rule are unchanged: an intent is still persisted and
+claimed before any provider call, and the provider call still happens outside
+the final transaction.
+
+Folder unread counters are updated by a signed delta inside the transaction
+that confirms the intent rather than by a full recount afterwards. Star-only
+changes do not touch unread counts at all. To keep the cached counter honest, a
+touched folder is recounted from the `messages` table at most once per five
+minutes (immediately when a delta had to be clamped at zero), and any corrected
+drift is reported as `mail_flag_unread_reconciled`; a clamp is reported as
+`mail_flag_unread_clamp` with the dropped amount. Both appear in the existing
+diagnostics sync signals.
+
+Notifications are coalesced per account over 250 ms: one `message_flags` event
+carrying every changed message, one `sync_complete`, one `folders_synced` and
+one plugin section invalidation per batch. Sibling readback obligations are
+inserted with one set-based statement instead of one round trip per copy, and
+the Graph immutable-id preference is read once per connection per batch.
+
+### Operator impact
+
+- No configuration change and no migration. The worker keeps its 15-second
+  cadence and 25-intent tick; the work inside a tick is what is parallel now.
+- Provider load stays bounded by the same per-account limits as before (the
+  IMAP pool of two connections is not exceeded), while other accounts get their
+  turn in every tick.
+- Connected clients receive far fewer WebSocket events for bulk actions. The
+  payload of `message_flags` is unchanged (an array of changes).
+
+### Known limitations
+
+- The folder unread count is a cache. A delta can still be clamped if the cache
+  was already below the true value; the clamp is reported and triggers a
+  recount, but the count is repaired on that path rather than instantly for
+  every folder.
+- The periodic reconciliation only covers folders touched by a flag change.
+  Drift introduced by other code paths remains the responsibility of their own
+  sync/recount logic.
+
+### Validation
+
+- `mailFlagState.integration.test.ts` covers star-only changes not touching
+  unread counts, a 12-message bulk read producing one broadcast batch per
+  account with an exact final count, a delta clamped at zero with its
+  diagnostic, and reconciliation restoring a drifted count.
+- `mailFlagState.test.ts` covers the per-account caps (2 IMAP, 4 HTTP), the
+  global bound, stop handling and error propagation.
+- `tsc --noEmit` and ESLint on the touched files pass; the focused PostgreSQL
+  suites (`mailFlagState`, `imapManager.flags`, Graph and Gmail sync) pass.
+## Microsoft Graph page ingest batching
+
+A Microsoft Graph mail delta page used to do its bookkeeping one message at a
+time: a location read, a SAVEPOINT, the upsert, the header update, a legacy
+binding lookup and a pending-removal delete for every message (roughly seven
+statements each, about 1400 for a 200-message page). The page now reads each of
+those once: one location read for every identity on the page (including the
+move-receipt projection), one read of the compatibility UIDs of the folder, one
+upsert per message with the header hydration folded in, one legacy-binding
+candidate join and one pending-removal delete. UID collisions are resolved from
+the folder read before the insert, so the ordinary insert needs no SAVEPOINT.
+The projection of a page into the conversation engine also runs in one
+SERIALIZABLE transaction under the existing per-account serialize key, with a
+SAVEPOINT per row, instead of one serialized transaction and commit per message;
+a row that fails is rolled back alone and recorded by the same failure
+bookkeeping, and if the page transaction itself cannot commit the single-row
+path runs instead.
+
+### Impact
+
+- No identity, threading or visibility rule changed: the same rows are written
+  with the same provider identity, flags, UID selection, legacy bindings and
+  tombstone ordering as before.
+- No migration or configuration change. Existing Graph accounts pick the
+  batching up on their next sync.
+
+### Validation
+
+- `graphMailSync.pageBatching.test.ts` counts the statements of a 200-message
+  page with a fake client (205, against roughly 1400 before) and pins one
+  location read, one UID read, one binding join, one pending-removal delete and
+  no SAVEPOINT on the ordinary path.
+- `conversationRowIngest.batch.test.ts` proves one transaction per page under
+  the per-account key, a SAVEPOINT per row with the failed row rolled back
+  alone, and the single-row fallback when the page transaction cannot commit.
+- `graphMailSync.integration.test.ts` compares the final messages, logical
+  messages and conversation copies of the batched page against the old per-row
+  loop on a real PostgreSQL 16 database; the Graph integration suites (46
+  tests) pass.
+>>>>>>> 58d23d9b (perf(graph): batch page ingest and conversation projection)

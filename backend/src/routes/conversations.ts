@@ -28,13 +28,18 @@ function decodeCursor(value: unknown) {
   if (!value) return null;
   try {
     const parsed = JSON.parse(Buffer.from(String(value), 'base64url').toString('utf8'));
-    if (!parsed?.date || !parsed?.id) return null;
+    // The cursor is opaque, but both parts must be present strings: the date is
+    // a microsecond-precision timestamp and the id is a UUID.
+    if (typeof parsed?.date !== 'string' || !parsed.date || typeof parsed?.id !== 'string' || !parsed.id) return null;
     return parsed;
   } catch { return null; }
 }
 
 function encodeCursor(row: Record<string, unknown>) {
-  return Buffer.from(JSON.stringify({ date: row.sort_date, id: row.conversation_id })).toString('base64url');
+  // sort_date_cursor keeps the database's microsecond precision (a JS Date
+  // would truncate it to milliseconds); sort_date is the fallback for callers
+  // that only have the JSON-facing value.
+  return Buffer.from(JSON.stringify({ date: row.sort_date_cursor ?? row.sort_date, id: row.conversation_id })).toString('base64url');
 }
 
 router.get('/conversations', async (req: Request, res: Response) => {
@@ -85,6 +90,11 @@ router.get('/conversations', async (req: Request, res: Response) => {
   let cursorFilter = '';
   if (cursorValue) {
     values.push(cursorValue.date, cursorValue.id);
+    // Cursor, ORDER BY and the page boundary use this one key expression.
+    // COALESCE keeps the key non-null (created_at is NOT NULL), so the tuple
+    // comparison needs no NULLS FIRST/LAST clause. A row whose key changes
+    // between two requests (for example a new message arrives) can still be
+    // skipped or duplicated; the cursor is an opaque page marker, not a snapshot.
     cursorFilter = `AND (COALESCE(c.last_message_at, c.created_at), c.id) < ($${values.length - 1}::timestamptz, $${values.length}::uuid)`;
   }
   values.push(parseLimit(limit));
@@ -94,8 +104,19 @@ router.get('/conversations', async (req: Request, res: Response) => {
     : `CASE WHEN m_copy.folder = 'INBOX' THEN 0 WHEN LOWER(m_copy.folder) = 'sent' THEN 1 ELSE 2 END,`;
 
   const result = await query(`
+    WITH page AS MATERIALIZED (
+      SELECT c.id AS conversation_id
+        FROM conversations c
+        JOIN email_accounts a ON a.id = c.account_id AND a.user_id = $1
+       WHERE c.user_id = $1
+         AND (${accountId ? 'c.account_id = $2' : 'true'})
+         AND EXISTS (SELECT 1 FROM messages m_entry WHERE ${entryFilters.join(' AND ')})
+         AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.user_id = $1 AND ca.account_id = c.account_id AND ca.alias_conversation_id = c.id)
+         ${cursorFilter}
+       ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC
+       LIMIT $${limitParam}
+    )
     SELECT c.id AS conversation_id, c.account_id, c.kind, c.canonical_subject,
-           COUNT(*) OVER()::int AS total_count,
            MIN(m.date) AS first_message_at, MAX(m.date) AS last_message_at,
            COUNT(DISTINCT m.logical_message_id)::int AS logical_message_count,
            COUNT(m.id)::int AS copy_count,
@@ -103,7 +124,8 @@ router.get('/conversations', async (req: Request, res: Response) => {
            c.threading_confidence,
            COALESCE(BOOL_OR(m.is_starred), false) AS is_starred,
            COUNT(DISTINCT m.id)::int AS visible_copy_count,
-           COALESCE(MAX(m.date), c.created_at) AS sort_date,
+           COALESCE(c.last_message_at, c.created_at) AS sort_date,
+           to_char(COALESCE(c.last_message_at, c.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS sort_date_cursor,
            BOOL_OR(COALESCE(m.has_attachments, false)) AS has_attachments,
            top_latest.direction IN ('outgoing', 'self') AS latest_message_is_mine,
            COALESCE(preview.logical_messages, '[]'::jsonb) AS logical_messages,
@@ -113,8 +135,8 @@ router.get('/conversations', async (req: Request, res: Response) => {
            top_latest.from_name AS from_name, top_latest.from_email AS from_email,
            top_latest.is_read AS is_read, top_latest.is_starred AS latest_copy_is_starred,
            top_latest.has_attachments AS latest_copy_has_attachments
-      FROM conversations c
-      JOIN email_accounts a ON a.id = c.account_id AND a.user_id = $1
+      FROM page p
+      JOIN conversations c ON c.id = p.conversation_id AND c.user_id = $1
       JOIN messages m ON m.conversation_id = c.id AND m.account_id = c.account_id AND m.is_deleted = false AND (${visiblePhysicalMessageSql})
       LEFT JOIN LATERAL (
         SELECT m_copy.id, m_copy.folder, m_copy.date, m_copy.subject, m_copy.snippet,
@@ -171,21 +193,22 @@ router.get('/conversations', async (req: Request, res: Response) => {
            LIMIT 1
         ) top_latest_logical ON true
       ) preview ON true
-     WHERE c.user_id = $1
-       AND (${accountId ? 'c.account_id = $2' : 'true'})
-       AND EXISTS (SELECT 1 FROM messages m_entry WHERE ${entryFilters.join(' AND ')})
-       AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.user_id = $1 AND ca.account_id = c.account_id AND ca.alias_conversation_id = c.id)
-       ${cursorFilter}
      GROUP BY c.id, top_latest.id, top_latest.folder, top_latest.date, top_latest.subject,
               top_latest.snippet, top_latest.from_name, top_latest.from_email,
               top_latest.is_read, top_latest.is_starred, top_latest.has_attachments,
               top_latest.direction, preview.logical_messages
-     ORDER BY COALESCE(MAX(m.date), c.created_at) DESC, c.id DESC
-     LIMIT $${limitParam}
+     ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC
   `, values);
   for (const row of result.rows) row.latestCopyId = row.latest_copy_id;
-  const nextCursor = result.rows.length === parseLimit(limit) ? encodeCursor(result.rows[result.rows.length - 1]) : null;
-  res.json({ conversations: result.rows, nextCursor, total: result.rows[0]?.total_count || 0 });
+  const lastRow = result.rows[result.rows.length - 1];
+  const nextCursor = result.rows.length === parseLimit(limit) && lastRow ? encodeCursor(lastRow) : null;
+  // Internal cursor column: keep the public row shape unchanged.
+  for (const row of result.rows) delete row.sort_date_cursor;
+  // `total` is intentionally no longer returned: the old COUNT(*) OVER() forced
+  // the aggregation of every matching conversation before LIMIT. The frontend
+  // does not call this endpoint today; a consumer that needs a count should ask
+  // for it explicitly instead of paying for it on every page.
+  res.json({ conversations: result.rows, nextCursor });
 });
 
 router.get('/conversations/:id', async (req: Request, res: Response) => {
