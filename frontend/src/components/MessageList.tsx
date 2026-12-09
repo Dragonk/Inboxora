@@ -4,6 +4,7 @@ import { MailListHeader, MailListTitle, MailRowHeading, MailRowSubject, MailRowS
 import { noteMailListLoaded, requestMailRefresh } from '../utils/mailRefresh.ts';
 import { createCoalescedTask } from '../utils/coalescedTask.ts';
 import { readMailWindow } from '../utils/mailWindow.ts';
+import type { MailListSnapshot } from '../utils/mailListCache.ts';
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
 import { MobileModuleHeader, HeaderAction } from './MobileModuleHeader.tsx';
 import MobileFloatingAction from './MobileFloatingAction.tsx';
@@ -525,23 +526,25 @@ export default function MessageList() {
         // view fresh or restore an old thread expansion.
         const cached = api.getCachedMessages(params);
         if (cached) {
-          setMessagesTotal(cached.total);
+          if (cached.total !== undefined) setMessagesTotal(cached.total);
           setMessages(applyReadGuard(cached.messages));
           setMessagesOffset(cached.messages.length);
-          setHasMoreMessages(cached.messages.length < cached.total);
+          if (cached.hasMore !== undefined) setHasMoreMessages(cached.hasMore);
+          else if (cached.total !== undefined) setHasMoreMessages(cached.messages.length < cached.total);
         }
         const __t0 = Date.now();
         await refreshRequest.run(
           () => api.getMessages(params, { signal: controller.signal }),
-          (data: { messages: StoreMessageRow[]; total: number }) => {
+          (data: MailListSnapshot) => {
             if (cancelled || !isCurrentListScope()) return;
-            console.info(`[perf] messages load ${Date.now() - __t0}ms unified=${!selectedAccountId} count=${data.messages.length} total=${data.total}`);
+            console.info(`[perf] messages load ${Date.now() - __t0}ms unified=${!selectedAccountId} count=${data.messages.length} total=${data.total ?? '-'} hasMore=${data.hasMore}`);
             noteMailListLoaded();
             threadListGenerationRef.current += 1;
-            setMessagesTotal(data.total);
+            if (data.total !== undefined) setMessagesTotal(data.total);
             setMessages(applyReadGuard(data.messages));
             setMessagesOffset(data.messages.length);
-            setHasMoreMessages(data.messages.length < data.total);
+            if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
+            else if (data.total !== undefined) setHasMoreMessages(data.messages.length < data.total);
 
             // If a specific non-INBOX folder opened empty, trigger an on-demand IMAP sync.
             // The backend will broadcast sync_complete → inboxora:refresh once done.
@@ -588,11 +591,14 @@ export default function MessageList() {
       // callback is stale and cannot append rows into the new scope.
       await refreshRequest.run(
         () => api.getMessages(params, { signal }),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: MailListSnapshot) => {
           if (!isCurrentListScope()) return;
           appendMessages(applyDeleteGuard(applyReadGuard(data.messages)));
           setMessagesOffset(currentOffset + data.messages.length);
-          setHasMoreMessages(currentOffset + data.messages.length < data.total);
+          // Offset pages carry no exact total; the server's hasMore is the
+          // page-boundary signal (LIMIT+1) and must not fall back to `total`.
+          if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
+          else if (data.total !== undefined) setHasMoreMessages(currentOffset + data.messages.length < data.total);
         },
       );
     } catch (err) {
@@ -641,11 +647,13 @@ export default function MessageList() {
           (limit, offset) => api.getMessages({ ...params, limit, offset }, { signal }),
           Number(params.limit), Number(params.offset),
         ),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: { messages: StoreMessageRow[]; total?: number; hasMore?: boolean }) => {
           if (!isCurrent()) return;
           noteMailListLoaded();
           threadListGenerationRef.current += 1;
-          setMessagesTotal(data.total);
+          // A later paginated page has no exact total; keep the last known one so
+          // the footer does not lose its page count.
+          if (data.total !== undefined) setMessagesTotal(data.total);
           let msgs = applyDeleteGuard(applyReadGuard(data.messages));
           const activeId = useStore.getState().selectedMessageId;
           if (unreadOnly && activeId && !msgs.some(message => message.id === activeId)) {
@@ -656,7 +664,8 @@ export default function MessageList() {
           if (sm === 'paginated') setHasMoreMessages(false);
           else {
             setMessagesOffset(data.messages.length);
-            setHasMoreMessages(data.messages.length < data.total);
+            if (data.hasMore !== undefined) setHasMoreMessages(data.hasMore);
+            else if (data.total !== undefined) setHasMoreMessages(data.messages.length < data.total);
           }
         },
       );
@@ -822,11 +831,13 @@ export default function MessageList() {
       if (selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) params.category = activeCategory;
       await refreshRequest.run(
         () => api.getMessages(params, { signal }),
-        (data: { messages: StoreMessageRow[]; total: number }) => {
+        (data: MailListSnapshot) => {
           if (!isCurrentListScope()) return;
           noteMailListLoaded();
           threadListGenerationRef.current += 1;
-          setMessagesTotal(data.total);
+          // Paginated navigation keeps the first page's exact total: later pages
+          // only carry hasMore and must not reset the footer's page count.
+          if (data.total !== undefined) setMessagesTotal(data.total);
           setMessages(applyReadGuard(data.messages));
           setMessagesOffset((pageNum - 1) * pageSize + data.messages.length);
           setHasMoreMessages(false);

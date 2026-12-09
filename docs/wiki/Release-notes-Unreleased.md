@@ -7,6 +7,36 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Mail list paging without a per-page count
+
+The message list no longer runs an exact `COUNT(*)` over the mailbox on every
+request. The list query fetches one row beyond the page (`LIMIT n+1`) and
+returns `hasMore`; the exact `total` is computed only for the first page. In
+the threaded view the page query fetches one extra thread and the thread count
+runs only for the first page. Later pages omit `total` from
+`GET /api/mail/messages`, and the web client keeps the last known value, so the
+message/thread header and the paginated footer do not reset. Infinite scroll
+and background window refreshes follow `hasMore` instead of a possibly stale
+total. No migration or configuration change is involved.
+
+### Known safe limitations
+
+- `total` is absent on pages after the first; a consumer must keep the previous
+  value rather than treating the absence as zero.
+- Threaded `hasMore` comes from the extra paged thread and trimming uses that
+  thread's paged rank, so a page stays exact when several threads share the same
+  newest date; the representative rows keep their existing `(date, id)` order.
+
+### Validation
+
+- Backend: `messageService.test.ts` covers first-page totals, later pages
+  without the COUNT and the fewer / exactly-limit / limit+1 boundaries in flat
+  and threaded modes; `mail.messages.test.ts` covers the route JSON. Focused
+  Vitest files, `tsc --noEmit` and ESLint pass.
+- Frontend: `mailWindow.test.ts`, `mailListCache.test.ts`,
+  `mailListCacheApi.test.ts` and `MessageList.loadMore.test.ts` pass;
+  `tsc --noEmit` and ESLint pass.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as

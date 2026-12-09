@@ -22,6 +22,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 
 ### Changed
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
+- Mail list paging no longer runs an exact `COUNT(*)` on every request. The list query fetches one row beyond the page to return `hasMore`, and the exact `total` (messages, or threads in threaded view) is computed only for the first page; later pages omit it. The web client keeps the last known total and prefers `hasMore` for infinite scroll and window refreshes, so the paginated footer and thread header stay correct.
 
 ## [4.4.8] - 2026-12-08
 
