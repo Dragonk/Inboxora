@@ -76,6 +76,27 @@ describe('migration integrity', () => {
     expect(sql).toMatch(/resolved_at IS NULL AND message_row_id IS NOT NULL/);
   });
 
+  it('adds concurrent hot-path support indexes in 0177 after 0176 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0176_retention_prune_indexes.sql') + 1]).toBe('0177_mail_hot_path_support_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0177_mail_hot_path_support_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // Full statements: a substring check would still pass if a partial
+    // `WHERE is_deleted = false` predicate came back (RI cannot use it).
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_resource_idx
+  ON provider_operations (resource_id, user_id, account_id)
+  WHERE resource_id IS NOT NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_provider_message_idx
+  ON provider_operations (user_id, account_id, (payload->>'providerMessageId'))
+  WHERE (payload->>'providerMessageId') IS NOT NULL;`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_fk_conversation_owner_idx
+  ON messages (conversation_id, conversation_user_id, account_id);`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_fk_logical_owner_idx
+  ON messages (logical_message_id, conversation_user_id, account_id);`);
+    expect(sql).not.toMatch(/messages_fk_(conversation|logical)_owner_idx[\s\S]{0,300}is_deleted/);
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('keeps historical 0002 byte-identical to upstream checkout', () => {
     const current = readFileSync(join(process.cwd(), 'migrations/0002_subject_threading.sql'));
     expect(createHash('sha256').update(current).digest('hex')).toBe('b38fc30e6626f4e8a75819263b31531945a164f36e6a86f1ce0d301b3b421116');

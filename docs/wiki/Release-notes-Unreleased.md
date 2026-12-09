@@ -346,6 +346,43 @@ n
   `tmpfs`. The full stack was not started as part of the change.
 n
 
+## Hot-path support indexes (migration 0177)
+
+`0177_mail_hot_path_support_indexes.sql` runs after `0176` and adds four indexes
+built with `CREATE INDEX CONCURRENTLY`:
+
+- `provider_operations (resource_id, user_id, account_id) WHERE resource_id IS NOT NULL`
+  and `provider_operations (user_id, account_id, (payload->>'providerMessageId'))`
+  - the visibility reconciliation and the body-cache retention probe filter on
+  these columns, and the journal had no index for them;
+- `messages (conversation_id, conversation_user_id, account_id)` and
+  `messages (logical_message_id, conversation_user_id, account_id)` - the
+  composite tenant foreign keys are checked by RI triggers on every parent
+  delete, and the existing supporting indexes are partial (`is_deleted = false`),
+  which RI cannot use.
+
+### Operator impact
+
+- Apply the migration before deploying the application version that expects it.
+  It is additive: no row is rewritten and no existing index is dropped.
+- `CONCURRENTLY` does not block mail writes, but it is slower than a plain build,
+  uses disk roughly equal to the final index size and produces WAL. On a large
+  mailbox plan for minutes and for temporary I/O; run it in a low-traffic window.
+- If a build is interrupted, `IF NOT EXISTS` keeps the resulting INVALID index.
+  A repair migration (the `0175` precedent) must drop and rebuild it; the runner
+  will not re-run the same migration.
+
+### Known limitations
+
+- The indexes accelerate lookups; they do not reduce the number of rows scanned
+  by the mailbox list, which is addressed separately.
+
+### Validation
+
+- `migrationIntegrity.test.ts` pins the complete statements (including the
+  absence of a partial `is_deleted` predicate on the FK indexes).
+- The full migration chain was applied to a throwaway PostgreSQL 16 database and
+  all four indexes report `indisvalid = true`.
 ## Edge compression for text responses
 
 The bundled edge configurations now compress text responses with gzip. nginx

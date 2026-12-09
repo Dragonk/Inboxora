@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- Add concurrent supporting indexes for provider-operation lookups (`resource_id`, provider message id in the payload) and for the composite tenant foreign keys on `messages`. The journal and the RI triggers previously scanned tables that only grow; no row or existing index is changed.
 - The bundled nginx and Caddy edge configurations now compress text responses (JavaScript, CSS, JSON, XML, SVG) with gzip. nginx defaults to `gzip off`, so the frontend bundle and API JSON were previously transferred uncompressed; already-compressed binary formats (images, woff2) stay uncompressed. A regression test pins the directive on both the Docker and native nginx configurations and the Caddy profile.
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
