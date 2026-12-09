@@ -23,6 +23,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { pool } from './db.js';
+import { splitSqlStatements } from '../utils/sqlStatements.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
 const describeOrSkip = hasPg ? describe : describe.skip;
@@ -43,7 +44,9 @@ const migrationFiles = () => readdirSync(MIGRATIONS_DIR).filter(name => name.end
 async function applyFile(client: { query: (sql: string) => Promise<unknown> }, name: string) {
   const sql = readFileSync(join(MIGRATIONS_DIR, name), 'utf8');
   if (/^--\s*no-transaction\b/im.test(sql)) {
-    for (const statement of sql.replace(/^--[^\n]*$/gm, '').split(';').map(s => s.trim()).filter(Boolean)) {
+    // The same splitter as the runner: a naive split(';') breaks on the
+    // dollar-quoted function bodies that migrations now contain.
+    for (const statement of splitSqlStatements(sql)) {
       await client.query(statement);
     }
     return;

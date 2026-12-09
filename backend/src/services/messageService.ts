@@ -1,4 +1,4 @@
-import { messageFolderMembershipSql } from './messageFolderMembership.js';
+import { messageFolderMembershipSetSql, messageFolderMembershipSql } from './messageFolderMembership.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from './messageVisibility.js';
 import { query } from './db.js';
 import type { UnifiedInboxAccount } from './unifiedInbox.js';
@@ -21,6 +21,10 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
 
   const isSpecificAccount = resolvedAccountId !== null;
   let displayFolderExpr: string;
+  // The ordered page can stop at LIMIT through the list index; counts and the
+  // threaded list aggregate the whole set and keep the set-based membership.
+  let orderedMembership: string | null = null;
+  let setMembership: string | null = null;
 
   if (isSpecificAccount) {
     whereConditions.push(`m.account_id = $${p++}`);
@@ -39,14 +43,16 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
       // MAIL-02: a Gmail message may carry several labels while the legacy row retains one primary folder. The
       // membership table makes it visible in every projected folder, but only for rows that actually have that
       // membership; IMAP rows and provider rows before migration 0116 retain the old `m.folder` behaviour.
-      whereConditions.push(messageFolderMembershipSql({ accountIdParam: 1 }, folderParam));
+      orderedMembership = messageFolderMembershipSql({ accountIdParam: 1 }, folderParam);
+      setMembership = messageFolderMembershipSetSql({ accountIdParam: 1 }, folderParam);
       displayFolderExpr = `(CASE WHEN m.folder = $${folderParam} THEN m.folder ELSE $${folderParam} END)`;
     }
   } else {
     whereConditions.push(`m.account_id = ANY($${p++})`);
     values.push(scopedAccountIds);
     whereConditions.push('m.is_archived = false');
-    whereConditions.push(messageFolderMembershipSql({ accountIdsParam: 1 }));
+    orderedMembership = messageFolderMembershipSql({ accountIdsParam: 1 });
+    setMembership = messageFolderMembershipSetSql({ accountIdsParam: 1 });
     displayFolderExpr = "'INBOX'";
   }
 
@@ -70,12 +76,27 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
   // `where`), so pagination and the threaded count stay consistent.
   whereConditions.push(populatedMessageSql);
 
-  const where = whereConditions.join(' AND ');
+  const baseWhere = whereConditions.join(' AND ');
+  const where = orderedMembership ? `${baseWhere} AND ${orderedMembership}` : baseWhere;
+  const setWhere = setMembership ? `${baseWhere} AND ${setMembership}` : baseWhere;
 
   const safeLimit  = Math.min(Math.max(Number(limit)  || 50, 1), 500);
   const safeOffset = Math.max(Number(offset) || 0, 0);
 
   const isThreaded = threaded === 'true' || threaded === true;
+  let total: number | undefined;
+  if (!isThreaded && safeOffset === 0) {
+    // The cached folder counters count only the legacy primary `folder`, while the membership predicate above can
+    // add a message to another projected label. Count from the same set-based predicate so pagination and the
+    // returned total describe the same set (MAIL-02); this is intentionally scoped to the query, not a destructive
+    // rewrite of the existing counters. Later pages derive hasMore from the extra row instead of paying this.
+    const countValues = [...values];
+    const r = await query<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM messages m WHERE ${setWhere}`,
+      countValues,
+    );
+    total = r.rows[0]?.n ?? 0;
+  }
 
   if (isThreaded) {
     const filterValues = [...values];
@@ -99,7 +120,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
         SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket,
                ROW_NUMBER() OVER (ORDER BY MAX(m.date) DESC, m.account_id, ${effectiveThreadExpr}) AS page_rank
         FROM messages m
-        WHERE ${where}
+        WHERE ${setWhere}
         GROUP BY m.account_id, ${effectiveThreadExpr}
         ORDER BY MAX(m.date) DESC, m.account_id, thread_bucket
         LIMIT $${p + 1} OFFSET $${p + 2}
@@ -127,7 +148,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
         JOIN paged_threads pt ON pt.account_id = m.account_id AND pt.thread_bucket = ${effectiveThreadExpr}
         JOIN email_accounts a ON m.account_id = a.id
 
-        WHERE ${where}
+        WHERE ${setWhere}
       ),
       thread_totals AS (
         SELECT ${threadIdentityExpr} AS thread_id,
@@ -189,7 +210,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
         FROM (
           SELECT m.account_id, ${effectiveThreadExpr} AS thread_bucket
           FROM messages m
-          WHERE ${where}
+          WHERE ${setWhere}
           GROUP BY m.account_id, ${effectiveThreadExpr}
         ) counted_threads
       `, filterValues);
@@ -226,22 +247,7 @@ export async function listMessages({ userId, accountId, folder = 'INBOX', limit 
   }
 
   // The exact total is only needed for the first page (header and paginated
-  // footer). Later pages already fetch LIMIT+1 rows below to tell whether another
-  // page exists, so counting the whole mailbox again would only add latency.
-  let total: number | undefined;
-  if (safeOffset === 0) {
-    // The cached folder counters count only the legacy primary `folder`, while the membership predicate above can
-    // add a message to another projected label. Count from the same predicate so pagination and the returned total
-    // describe the same set (MAIL-02); this is intentionally scoped to the query, not a destructive rewrite of the
-    // existing counters.
-    const countValues = [...values];
-    const r = await query<{ n: number }>(
-      `SELECT COUNT(*)::int AS n FROM messages m WHERE ${where}`,
-      countValues,
-    );
-    total = r.rows[0]?.n ?? 0;
-  }
-
+  // footer); it was computed above with the set-based membership predicate.
   const limitParam  = p;
   const offsetParam = p + 1;
   values.push(safeLimit + 1, safeOffset);
