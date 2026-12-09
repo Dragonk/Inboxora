@@ -66,8 +66,22 @@ describe('migration integrity', () => {
       "ON domain_outbox (updated_at) WHERE status = 'done'",
     ]) expect(sql).toContain(predicate);
   });
-  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
-    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
+  it('re-opens a completed Graph legacy binding repair when a legacy row is inserted', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0178_graph_legacy_repair_generation.sql'), 'utf8');
+    // A concurrent build keeps the write lock off the messages table.
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0');
+    // The partial index bounds the repair's own legacy-row lookup.
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_messages_legacy_null_provider');
+    expect(sql).toContain('ON messages (account_id)');
+    expect(sql).toContain('WHERE provider_message_id IS NULL');
+    // A late legacy insert invalidates the completion state atomically.
+    expect(sql).toContain('AFTER INSERT ON messages');
+    expect(sql).toContain("SET status = 'pending'");
+    expect(sql).toContain('checkpoint = NULL');
+    expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM/i);
+  });
+  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
     // An interrupted CONCURRENTLY build leaves an INVALID index, which
     // IF NOT EXISTS keeps and which breaks ON CONFLICT with 42P10.
     expect(sql).toMatch(/DROP INDEX IF EXISTS idx_conversation_ingest_failures_unresolved_lookup/);

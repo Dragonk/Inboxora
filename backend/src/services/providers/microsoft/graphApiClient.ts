@@ -1,4 +1,4 @@
-import { getMicrosoftAccessToken } from '../../providerTokenService.js';
+import { getMicrosoftAccessToken, invalidateAccessTokenCache } from '../../providerTokenService.js';
 import { microsoftConfigFromEnv, ProviderAuthError } from '../../providerAuthService.js';
 import type { FetchLike } from '../../providerAuthService.js';
 import type { ApiProblemCode } from '../contracts.js';
@@ -253,6 +253,8 @@ async function graphSendWithHeaders(
   let response = await send(await accessToken(options));
   signal.throwIfAborted();
   if (response.status === 401) {
+    // The provider rejected the token: never let the cache hand it back on the retry.
+    invalidateAccessTokenCache(options.connectionId);
     // At most one controlled refresh and retry: the cached token may have been
     // revoked between the validity check and the call.
     response = await send(await accessToken(options, 60 * 60 * 24 * 365));

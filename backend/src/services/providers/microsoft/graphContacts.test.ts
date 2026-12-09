@@ -7,7 +7,7 @@ const tokenMock = vi.hoisted(() => vi.fn(async (_input: { skewSeconds?: number }
   accessToken: 'graph-token-1', expiresAt: new Date(Date.now() + 3600_000), generation: 1, refreshed: false, scopes: [],
 })));
 
-vi.mock('../../providerTokenService.js', () => ({ getMicrosoftAccessToken: tokenMock }));
+vi.mock('../../providerTokenService.js', () => ({ getMicrosoftAccessToken: tokenMock, invalidateAccessTokenCache: vi.fn() }));
 vi.mock('../../providerAuthService.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../providerAuthService.js')>()),
   microsoftConfigFromEnv: () => ({ clientId: 'client-1', clientSecret: 'secret-1', redirectUri: 'https://x/cb', tenantId: 'common' }),
