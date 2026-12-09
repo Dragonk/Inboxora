@@ -21,6 +21,9 @@ import { BUILTIN_SUMMARIZE, summarizePromptForLocale } from '../aiActions.ts';
 import { getResults, saveResult, removeResult } from '../aiResults.ts';
 import { openReplyFromMessage } from '../utils/composeFromMessage.ts';
 import { sanitizeMessageHtml } from './MessageBodyRenderer.tsx';
+import { sanitizeMessageHtmlCached } from './messageBodySanitizeCache.ts';
+import { ByteLruCache, MESSAGE_BODY_CACHE_BUDGET_BYTES, estimateMessageBodyBytes } from '../utils/byteLruCache.ts';
+import { createScrollContainerExpander } from './messageBodyLayout.ts';
 import { getEmailSurface } from '../themes.ts';
 import MessageDetailContent from './MessageDetailContent.tsx';
 import { toAppError } from '../utils/errors.ts';
@@ -403,7 +406,13 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   // The div renderer bypasses the iframe, so it has to apply the same canvas contract
   // itself: the tone drives the colour adaptation the sanitiser performs.
   const paneTheme = useStore((state: StoreState) => state.theme);
-  const renderableHtml = useMemo(() => body?.html ? sanitizeMessageHtml(body.html, { remoteImages: allowRemoteImages, tone: getEmailSurface(paneTheme)?.tone }) : '', [body?.html, allowRemoteImages, paneTheme]);
+  // Only the div renderer consumes this projection; the iframe path sanitizes
+  // in MessageBodyRenderer with its own policy. The memo keeps the sanitized
+  // output for a message across collapse/expand and re-selection, keyed by
+  // message id plus every policy input that changes the result.
+  const renderableHtml = useMemo(() => USE_DIV_RENDER && body?.html
+    ? sanitizeMessageHtmlCached(String(message?.id ?? selectedMessageId ?? 'preview'), body.html, { remoteImages: allowRemoteImages, tone: getEmailSurface(paneTheme)?.tone })
+    : '', [body?.html, allowRemoteImages, paneTheme, message?.id, selectedMessageId]);
   const prepared = useMemo(() => {
     if (!USE_DIV_RENDER || !renderableHtml || !prepareEmailHtml) return null;
     return prepareEmailHtml(renderableHtml, windowMode ? `w${message?.id ?? 'preview'}` : String(message?.id ?? 'preview'));
@@ -411,8 +420,9 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   const outerRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
-  const bodyCache = useRef<Record<string, MessageBodyState>>({}); // messageId -> body, so revisiting is instant (capped at 50)
-  const bodyCacheOrder = useRef<string[]>([]); // insertion-order keys for LRU eviction
+  // messageId -> body, so revisiting is instant. Byte-bounded LRU: a count cap
+  // let fifty large newsletters retain unbounded memory.
+  const bodyCache = useRef(new ByteLruCache<MessageBodyState>(MESSAGE_BODY_CACHE_BUDGET_BYTES));
   // Ref holding the latest pane action handlers so shortcut subscriptions ([] deps) never go stale
   const paneActionsRef = useRef<{
     reply: () => void;
@@ -511,24 +521,23 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
     let evicted = false;
     if (tightened) {
-      for (const id of Object.keys(bodyCache.current)) {
-        if (!bodyCache.current[id]?.hasBlockedRemoteImages) {
-          delete bodyCache.current[id];
+      for (const [id, entry] of bodyCache.current.entries()) {
+        if (!entry?.hasBlockedRemoteImages) {
+          bodyCache.current.delete(id);
           imagesRequestedRef.current.delete(id); // clear "load once" so policy is respected
           evicted = true;
         }
       }
     }
     if (loosenedGlobally || loosenedViaWhitelist) {
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) {
-          delete bodyCache.current[id];
+      for (const [id, entry] of bodyCache.current.entries()) {
+        if (entry?.hasBlockedRemoteImages) {
+          bodyCache.current.delete(id);
           evicted = true;
         }
       }
     }
     if (evicted) {
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
       setRetryKey(k => k + 1);
     }
   }, [blockRemoteImages, imageWhitelist]);
@@ -545,7 +554,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     // Skip the cache (or clear a stale blocked entry) when the user has explicitly
     // requested images for this message so we re-fetch with ?remoteImages=1.
     const wantsImages = imagesRequestedRef.current.has(selectedMessageId);
-    const cached = bodyCache.current[selectedMessageId];
+    const cached = bodyCache.current.get(selectedMessageId);
     if (cached && (cached.html || cached.text)) {
       if (!wantsImages || !cached.hasBlockedRemoteImages) {
         void api.touchMessageBody(selectedMessageId).catch(() => console.warn('Could not record message cache access'));
@@ -555,7 +564,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         return;
       }
       // Cache has the blocked version but user wants images — evict and re-fetch
-      delete bodyCache.current[selectedMessageId];
+      bodyCache.current.delete(selectedMessageId);
     }
 
     // Clear previous content immediately so stale body never shows for a new message
@@ -589,13 +598,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         if (cancelled) return;
         // Only cache if there's real content — empty results can be retried
         if (data.html || data.text) {
-          bodyCache.current[selectedMessageId] = data;
-          bodyCacheOrder.current.push(selectedMessageId);
-          // Evict oldest entry when cache exceeds 50 messages
-          if (bodyCacheOrder.current.length > 50) {
-            const evicted = bodyCacheOrder.current.shift();
-            if (evicted) delete bodyCache.current[evicted];
-          }
+          bodyCache.current.set(selectedMessageId, data, estimateMessageBodyBytes(data));
         }
         setBody(data);
       })
@@ -713,37 +716,35 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       // instead of the outer pane container — leaving the sender card pinned like a
       // sticky header.
       //
-      // Process in REVERSE document order (deepest elements first) so that when we
-      // expand an inner scroll container, the outer container's scrollHeight already
-      // reflects the expanded child when we evaluate it — preventing missed outer
-      // containers in a single pass.
-      //
-      // expandedEls tracks which elements we've already expanded so that subsequent
-      // calls from image load handlers can re-check and grow them as lazy images add
-      // height (an element that was 1 000 px after the first pass may be 3 000 px
-      // once all images are loaded).
-      const expandedEls = new Set<HTMLElement>();
-      const dv = doc.defaultView;
-      const expandScrollContainers = () => {
-        if (!dv) return;
-        Array.from(doc.querySelectorAll<HTMLElement>('*')).reverse().forEach(el => {
-          const cs = dv.getComputedStyle(el);
-          const oy = cs.overflowY;
-          const isScrollContainer = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 2;
-          const grewAfterExpansion = expandedEls.has(el) && el.scrollHeight > el.clientHeight + 2;
-          if (isScrollContainer || grewAfterExpansion) {
-            expandedEls.add(el);
-            el.style.setProperty('overflow-y', 'hidden', 'important');
-            el.style.setProperty('max-height', 'none', 'important');
-            el.style.setProperty('height', el.scrollHeight + 'px', 'important');
-          }
-        });
+      // The shared expander walks the document deepest level first, so an outer
+      // container is read only after its children were expanded, and it batches
+      // reads and writes per level instead of forcing layout for every element.
+      // Its expanded map persists across calls, so image load handlers can
+      // re-check and grow containers as lazy images add height.
+      const expander = createScrollContainerExpander(doc);
+      let lastObservedSignature = '';
+      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.body?.scrollHeight ?? 0}:${doc.documentElement?.clientWidth ?? 0}:${doc.body?.clientWidth ?? 0}`;
+      const measureNow = () => {
+        rafId = undefined;
+        // Measuring writes inline styles; disconnect the observer for the pass
+        // so its own notifications cannot schedule the next one.
+        roRef.current?.disconnect();
+        expander.expand();
+        setHeight();
+        lastObservedSignature = contentSignature();
+        if (doc.body) roRef.current?.observe(doc.body);
+        roRef.current?.observe(doc.documentElement);
       };
-      expandScrollContainers();
+      // Image loads and resize notifications arrive in bursts; coalesce them
+      // into one expansion and one height measurement per animation frame.
+      const scheduleMeasure = () => {
+        if (rafId !== undefined) return;
+        rafId = requestAnimationFrame(measureNow);
+      };
 
       lastH = 0; // recalculate from scratch with the new scale
-      setHeight();
-      rafId = requestAnimationFrame(setHeight);
+      measureNow();
+      scheduleMeasure();
 
       // Intercept all link clicks so they always open in a real browser tab.
       // Without this, relative hrefs (e.g. href="/") resolve to the mailflow
@@ -787,22 +788,28 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       contextMenuDoc = doc;
       doc.addEventListener('contextmenu', iframeContextMenuHandler);
 
-      // Re-measure after each lazy-loaded image settles; also re-expand any
-      // scroll containers whose content has grown due to the newly loaded image.
+      // Re-measure after each lazy-loaded image settles; the coalesced measure
+      // also re-expands any scroll container whose content the image grew.
       doc.querySelectorAll('img').forEach(img => {
         if (!img.complete) {
-          img.addEventListener('load', () => { expandScrollContainers(); requestAnimationFrame(setHeight); }, { once: true });
-          img.addEventListener('error', () => requestAnimationFrame(setHeight), { once: true });
+          img.addEventListener('load', scheduleMeasure, { once: true });
+          img.addEventListener('error', scheduleMeasure, { once: true });
         }
       });
 
       // Watch for content that reflows after load (web fonts, dynamic content).
-      // Guard: only grow — never shrink on observer fires — so any residual loop
-      // stalls immediately once height stabilises.
-      const root = doc.body || doc.documentElement;
-      if (window.ResizeObserver && root) {
-        roRef.current = new ResizeObserver(() => requestAnimationFrame(setHeight));
-        roRef.current.observe(root);
+      // Observe the layout root and the body (the body tracks the layout
+      // viewport the fit calculation follows; the root catches content reflow),
+      // and ignore the re-observe echo by comparing the signature.
+      // setHeight only grows, so a residual loop stalls once height stabilises.
+      if (window.ResizeObserver && doc.documentElement) {
+        roRef.current = new ResizeObserver(() => {
+          if (contentSignature() === lastObservedSignature) return;
+          scheduleMeasure();
+        });
+        if (doc.body) roRef.current.observe(doc.body);
+        roRef.current.observe(doc.documentElement);
+        lastObservedSignature = contentSignature();
       }
     };
 
@@ -812,7 +819,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     }
 
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       if (roRef.current) { roRef.current.disconnect(); roRef.current = null; }
       if (contextMenuDoc && iframeContextMenuHandler) {
         contextMenuDoc.removeEventListener('contextmenu', iframeContextMenuHandler);
@@ -843,47 +850,13 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     if (!USE_DIV_RENDER || !prepared) return;
 
     let rafId: number | undefined = undefined;
-    const expandedEls = new Map<HTMLElement, { overflowY: string; overflowYPriority: string; height: string; heightPriority: string; maxHeight: string; maxHeightPriority: string }>();
-    const restoreScrollContainers = () => {
-      for (const [el, previous] of expandedEls) {
-        for (const [name, value, priority] of [
-          ['overflow-y', previous.overflowY, previous.overflowYPriority],
-          ['height', previous.height, previous.heightPriority],
-          ['max-height', previous.maxHeight, previous.maxHeightPriority],
-        ]) {
-          if (value) el.style.setProperty(name, value, priority);
-          else el.style.removeProperty(name);
-        }
-      }
-    };
-
     // Neutralize nested sender-created scroll containers (overflow:auto/scroll +
     // fixed height) so iOS scrolls the message pane instead of an inner block —
-    // the same fix the iframe renderer applies. Runs on the unscaled content and
-    // re-grows previously-expanded elements as lazy images add height.
-    const expandScrollContainers = (root: ParentNode | null) => {
-      if (!root) return;
-      Array.from(root.querySelectorAll<HTMLElement>('*')).reverse().forEach(el => {
-        const oy = window.getComputedStyle(el).overflowY;
-        const isScroll = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 2;
-        const grewAfterExpansion = expandedEls.has(el) && el.scrollHeight > el.clientHeight + 2;
-        if (isScroll || grewAfterExpansion) {
-          if (!expandedEls.has(el)) {
-            expandedEls.set(el, {
-              overflowY: el.style.getPropertyValue('overflow-y'),
-              overflowYPriority: el.style.getPropertyPriority('overflow-y'),
-              height: el.style.getPropertyValue('height'),
-              heightPriority: el.style.getPropertyPriority('height'),
-              maxHeight: el.style.getPropertyValue('max-height'),
-              maxHeightPriority: el.style.getPropertyPriority('max-height'),
-            });
-          }
-          el.style.setProperty('overflow-y', 'hidden', 'important');
-          el.style.setProperty('max-height', 'none', 'important');
-          el.style.setProperty('height', el.scrollHeight + 'px', 'important');
-        }
-      });
-    };
+    // the same shared fix the iframe renderer applies. Runs on the unscaled
+    // content and re-grows previously-expanded elements as lazy images add
+    // height. The content root itself is measured but never re-styled, keeping
+    // the previous descendant-only scope.
+    const expander = createScrollContainerExpander(innerRef.current?.ownerDocument ?? document, innerRef.current, { includeRoot: false });
 
     const applyScale = () => {
       const inner  = innerRef.current;
@@ -903,8 +876,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
       // Expand nested scroll containers before measuring so the outer height and
       // scale account for their full (un-scrolled) content.
-      restoreScrollContainers();
-      expandScrollContainers(inner);
+      expander.restore();
+      expander.expand();
 
       const containerW = outer.clientWidth;
       const contentW   = inner.scrollWidth; // unaffected by ancestor transforms
@@ -959,7 +932,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       if (rafId) cancelAnimationFrame(rafId);
       if (ro) ro.disconnect();
       imageListeners.forEach(({ img, handler }) => img.removeEventListener('load', handler));
-      restoreScrollContainers();
+      expander.restore();
     };
   }, [prepared]);
 
@@ -1711,7 +1684,7 @@ ${bodyContent}
 
   const handleLoadImages = () => {
     imagesRequestedRef.current.add(selectedMessageId);
-    if (selectedMessageId) delete bodyCache.current[selectedMessageId];
+    if (selectedMessageId) bodyCache.current.delete(selectedMessageId);
     setRetryKey(k => k + 1);
   };
 
@@ -1727,10 +1700,9 @@ ${bodyContent}
       // with the API response even while the global block setting remains enabled.
       if (selectedMessageId) imagesRequestedRef.current.add(selectedMessageId);
       // Evict all blocked cache entries so they re-fetch with images unblocked
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) delete bodyCache.current[id];
+      for (const [id, entry] of bodyCache.current.entries()) {
+        if (entry?.hasBlockedRemoteImages) bodyCache.current.delete(id);
       }
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
       setRetryKey(k => k + 1);
     } catch {
       addNotification({ title: t('message.whitelistFail.title'), body: t('message.whitelistFail.body') });
@@ -1805,10 +1777,9 @@ ${bodyContent}
       // renderer policy aligned with the newly fetched unblocked body.
       if (selectedMessageId) imagesRequestedRef.current.add(selectedMessageId);
       // Evict all blocked cache entries so they re-fetch with images unblocked
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) delete bodyCache.current[id];
+      for (const [id, entry] of bodyCache.current.entries()) {
+        if (entry?.hasBlockedRemoteImages) bodyCache.current.delete(id);
       }
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
       setRetryKey(k => k + 1);
     } catch {
       addNotification({ title: t('message.whitelistFail.title'), body: t('message.whitelistFail.body') });
@@ -1959,7 +1930,7 @@ ${bodyContent}
             body={body}
             status={{ loading: loadingBody, error: bodyError }}
             remoteImages={allowRemoteImages}
-            onLoadBody={() => { if (selectedMessageId) delete bodyCache.current[selectedMessageId]; setRetryKey(k => k + 1); }}
+            onLoadBody={() => { if (selectedMessageId) bodyCache.current.delete(selectedMessageId); setRetryKey(k => k + 1); }}
             onRemoteImages={handleLoadImages}
             onAllowSender={handleAllowSender}
             onAllowDomain={handleAllowDomain}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useMemo } from 'react';
 export { EMAIL_SANITIZE_POLICY, sanitizeMessageHtml, emailCsp, EMAIL_BASE_TAG, buildSrcDoc } from './messageBodySecurity.ts';
 import { sanitizeMessageHtml, buildSrcDoc, escapeMessageText } from './messageBodySecurity.ts';
 import { installMessageQuoteFolding } from './messageQuoteFolding.ts';
-import { scheduleInitialLayoutReady, measureMessageFrameHeight, fitMessageFrameToWidth } from './messageBodyLayout.ts';
+import { createScrollContainerExpander, scheduleInitialLayoutReady, measureMessageFrameHeight, fitMessageFrameToWidth } from './messageBodyLayout.ts';
 import { useStore } from '../store/index.ts';
 import { getEmailSurface } from '../themes.ts';
 
@@ -109,58 +109,43 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
     const install = () => {
       const doc = iframe.contentDocument;
       if (!doc) return;
-      const expanded = new Map<HTMLElement, { overflowY: string; overflowYPriority: string; height: string; heightPriority: string; maxHeight: string; maxHeightPriority: string }>();
+      const expander = createScrollContainerExpander(doc);
       let quoteResult = { count: 0 };
-      const expandScrollContainers = () => {
-        const elements = [...doc.querySelectorAll<HTMLElement>('*')].reverse();
-        for (const el of elements) {
-          const style = doc.defaultView?.getComputedStyle(el);
-          if (!style) continue;
-          const isScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll')
-            && el.scrollHeight > el.clientHeight + 2;
-          const grewAfterExpansion = expanded.has(el) && el.scrollHeight > el.clientHeight + 2;
-          if (!isScroll && !grewAfterExpansion) continue;
-          if (!expanded.has(el)) {
-            expanded.set(el, {
-              overflowY: el.style.getPropertyValue('overflow-y'),
-              overflowYPriority: el.style.getPropertyPriority('overflow-y'),
-              height: el.style.getPropertyValue('height'),
-              heightPriority: el.style.getPropertyPriority('height'),
-              maxHeight: el.style.getPropertyValue('max-height'),
-              maxHeightPriority: el.style.getPropertyPriority('max-height'),
-            });
-          }
-          el.style.setProperty('overflow-y', 'hidden', 'important');
-          el.style.setProperty('max-height', 'none', 'important');
-          el.style.setProperty('height', `${el.scrollHeight}px`, 'important');
-        }
-      };
-      const restoreScrollContainers = () => {
-        for (const [el, previous] of expanded) {
-          for (const [name, value, priority] of [
-            ['overflow-y', previous.overflowY, previous.overflowYPriority],
-            ['height', previous.height, previous.heightPriority],
-            ['max-height', previous.maxHeight, previous.maxHeightPriority],
-          ]) {
-            if (value) el.style.setProperty(name, value, priority);
-            else el.style.removeProperty(name);
-          }
-        }
-        expanded.clear();
-      };
+      let measureFrame: number | null = null;
+      let observer: ResizeObserver | null = null;
+      let lastObservedSignature = '';
+      const contentSignature = () => `${doc.documentElement?.scrollHeight ?? 0}:${doc.documentElement?.scrollWidth ?? 0}:${doc.documentElement?.clientWidth ?? 0}:${doc.body?.clientWidth ?? 0}`;
       const measureExpanded = () => {
+        measureFrame = null;
+        // Measuring writes inline styles, and an observer notification for
+        // those writes would schedule the next measure; disconnect for the pass.
+        observer?.disconnect();
         // Restore scroll containers to their natural state FIRST so that after a
         // quote collapse the iframe SHRINKS. Without this, the height overrides
         // applied during expand persist and the card retains ~2900px of empty space.
-        restoreScrollContainers();
-        expandScrollContainers();
+        expander.restore();
+        expander.expand();
         measure();
+        lastObservedSignature = contentSignature();
+        // Observe both the body and the root: the body tracks the layout
+        // viewport used by the fit calculation, the root catches document-level
+        // growth (e.g. a long email) that does not resize the body box.
+        if (observer) {
+          if (doc.body) observer.observe(doc.body);
+          if (doc.documentElement) observer.observe(doc.documentElement);
+        }
+      };
+      // Image loads, quote toggles and resize notifications arrive in bursts;
+      // coalesce them into one measurement per animation frame.
+      const scheduleMeasure = () => {
+        if (measureFrame !== null) return;
+        measureFrame = requestAnimationFrame(measureExpanded);
       };
       if (quoteFolding) {
         quoteResult = installMessageQuoteFolding(doc, {
           showLabel: showQuotedTextLabel,
           hideLabel: hideQuotedTextLabel,
-          onChange: measureExpanded,
+          onChange: scheduleMeasure,
         });
       }
       onQuoteDetected?.(quoteResult.count > 0);
@@ -199,28 +184,39 @@ export default function MessageBodyRenderer({ html = '', text = '', remoteImages
       doc.addEventListener('click', onDocumentClick);
       doc.addEventListener('contextmenu', onDocumentContextMenu);
       for (const image of images) {
-        image.addEventListener('load', measureExpanded);
-        image.addEventListener('error', measureExpanded);
+        image.addEventListener('load', scheduleMeasure);
+        image.addEventListener('error', scheduleMeasure);
       }
-      let observer = null;
-      if (typeof ResizeObserver !== 'undefined' && doc.body) {
-        observer = new ResizeObserver(measureExpanded);
-        observer.observe(doc.body);
+      if (typeof ResizeObserver !== 'undefined' && doc.documentElement) {
+        // Observe the layout root and the body: the fit pass transforms the body,
+        // while the root's box tracks every content reflow. Re-observing after a
+        // measure echoes the current size once; the signature check ignores that
+        // echo so the observer cannot drive itself in a loop.
+        observer = new ResizeObserver(() => {
+          if (contentSignature() === lastObservedSignature) return;
+          scheduleMeasure();
+        });
+        if (doc.body) observer.observe(doc.body);
+        observer.observe(doc.documentElement);
+        lastObservedSignature = contentSignature();
       }
       const onKeyDown = (event: KeyboardEvent) => onFrameKeyDown?.(event);
       doc.addEventListener('keydown', onKeyDown);
+      // The first pass stays synchronous so the initial height is available to
+      // onLoad, exactly as it was before the batching.
       measureExpanded();
       onLoad?.();
       return () => {
+        if (measureFrame !== null) cancelAnimationFrame(measureFrame);
         doc.removeEventListener('keydown', onKeyDown);
         doc.removeEventListener('click', onDocumentClick);
         doc.removeEventListener('contextmenu', onDocumentContextMenu);
         for (const image of images) {
-          image.removeEventListener('load', measureExpanded);
-          image.removeEventListener('error', measureExpanded);
+          image.removeEventListener('load', scheduleMeasure);
+          image.removeEventListener('error', scheduleMeasure);
         }
         observer?.disconnect();
-        restoreScrollContainers();
+        expander.restore();
       };
     };
     let cleanup: (() => void) | null = null;

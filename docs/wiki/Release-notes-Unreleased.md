@@ -655,6 +655,28 @@ sent intact; requests without a body are unchanged.
   `Transfer-Encoding`.
 - The backend unit suite (379 files), backend typecheck and backend lint pass.
 
+## Message body rendering performance
+
+Opening, collapsing, re-expanding and re-selecting a message no longer repeats the expensive
+steps of the body pipeline:
+
+- The div-render sanitization projection runs only when the div renderer is enabled (`VITE_EMAIL_DIV_RENDER`), and its output is memoized per message id and policy (remote images, canvas tone) in a byte-bounded cache. The iframe renderer no longer pays for a second DOMPurify + PostCSS pass over the same HTML.
+- Nested sender-created scroll containers are expanded by one shared helper that reads a whole document level before writing it, deepest level first, so the result is identical to the old reverse-document walk while a level costs one forced layout instead of one per element. Image loads, quote toggles and resize notifications are coalesced into one animation frame, the `ResizeObserver` watches the layout root instead of `body`, and it is disconnected while a measurement runs.
+- The dark-canvas adaptation walks the message once in document order with a stack of the painted background, so every inline style attribute is parsed once instead of once per descendant, and each `<style>` block is parsed once for both sanitizing and re-theming.
+- The single-message body cache and the conversation reader's body cache are LRUs bounded by an estimated 32 MiB instead of an entry count (single message) or nothing (conversation). Entries larger than the budget are not cached.
+- Quote-marker detection stops after the visible lines it needs instead of materializing `textContent` for every nested ancestor.
+
+There is no visual change and no sanitization-policy change: the DOMPurify policy, CSP,
+PostCSS rules and the scroll-container expansion result are unchanged. No configuration,
+migration or version change is part of this.
+
+### Validation
+
+- Equivalence tests compare the new dark-canvas walk and the folding groups against the old
+  implementations on nested fixtures, and the batched scroll expansion against the old
+  reverse walk (including a later growth pass).
+- Frontend typecheck, ESLint on the touched files, the full unit suite (4061 tests) and the
+  production build pass.
 ## Calendar rendering containment
 
 The calendar's month and time grids no longer re-render while an event is edited. The editor keeps its own draft, so each keystroke re-renders the dialog only, and the grids are memoized against stable day buckets, handlers and per-day layouts. The month agenda builds its per-day groups through the same shared day resolver as the grid instead of filtering and sorting every event once per day, and date formatters plus "today" are computed once per render instead of once per cell.

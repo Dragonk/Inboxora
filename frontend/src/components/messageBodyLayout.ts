@@ -1,3 +1,106 @@
+/** The inline declarations an expanded scroll container had before expansion. */
+export interface ScrollContainerStyleSnapshot {
+  overflowY: string;
+  overflowYPriority: string;
+  height: string;
+  heightPriority: string;
+  maxHeight: string;
+  maxHeightPriority: string;
+}
+
+/** Stateful, reusable scroll-container expansion for one frame document. */
+export interface ScrollContainerExpander {
+  readonly expanded: Map<HTMLElement, ScrollContainerStyleSnapshot>;
+  expand(): void;
+  restore(): void;
+}
+
+/**
+ * Neutralizes sender-created nested scroll containers (`overflow: auto/scroll`
+ * plus a fixed height) so the reader, not an inner block, owns scrolling.
+ *
+ * The old walk interleaved `getComputedStyle`/`scrollHeight` reads with inline
+ * style writes for every element in reverse document order: each write
+ * invalidated layout and the next read forced it again. The result only
+ * depends on ancestor/descendant order, never on sibling order, so the walk is
+ * now done level by level, deepest first:
+ *
+ *   - one read phase per level (computed style plus layout metrics, no writes),
+ *   - one write phase per level, using the height read in that phase.
+ *
+ * Every descendant level is fully processed before its ancestors are read, so
+ * an outer container still sees the expanded children exactly as before, and
+ * a whole level costs one forced layout instead of one per element.
+ */
+export function createScrollContainerExpander(doc: Document, root: Element | null = doc.documentElement, { includeRoot = true }: { includeRoot?: boolean } = {}): ScrollContainerExpander {
+  const expanded = new Map<HTMLElement, ScrollContainerStyleSnapshot>();
+
+  const snapshot = (element: HTMLElement): ScrollContainerStyleSnapshot => ({
+    overflowY: element.style.getPropertyValue('overflow-y'),
+    overflowYPriority: element.style.getPropertyPriority('overflow-y'),
+    height: element.style.getPropertyValue('height'),
+    heightPriority: element.style.getPropertyPriority('height'),
+    maxHeight: element.style.getPropertyValue('max-height'),
+    maxHeightPriority: element.style.getPropertyPriority('max-height'),
+  });
+
+  const restore = () => {
+    for (const [element, previous] of expanded) {
+      for (const [name, value, priority] of [
+        ['overflow-y', previous.overflowY, previous.overflowYPriority],
+        ['height', previous.height, previous.heightPriority],
+        ['max-height', previous.maxHeight, previous.maxHeightPriority],
+      ] as const) {
+        if (value) element.style.setProperty(name, value, priority);
+        else element.style.removeProperty(name);
+      }
+    }
+    expanded.clear();
+  };
+
+  const expand = () => {
+    const view = doc.defaultView;
+    const start = root;
+    if (!view || !start) return;
+    // Breadth-first levels, so a level is always processed after all of its
+    // descendants without ever walking a parent chain again.
+    const levels: Element[][] = [];
+    let current: Element[] = includeRoot ? [start] : [...start.children];
+    while (current.length) {
+      levels.push(current);
+      const next: Element[] = [];
+      for (const element of current) for (const child of element.children) next.push(child);
+      current = next;
+    }
+    for (let depth = levels.length - 1; depth >= 0; depth -= 1) {
+      const candidates: Array<{ element: HTMLElement; contentHeight: number }> = [];
+      for (const node of levels[depth]) {
+        const element = node as HTMLElement;
+        const style = view.getComputedStyle(element);
+        const contentHeight = element.scrollHeight;
+        const clientHeight = element.clientHeight;
+        // SVG and other non-box elements have no layout metrics; the old walk
+        // compared them as NaN and skipped them, which this keeps.
+        if (typeof contentHeight !== 'number' || typeof clientHeight !== 'number') continue;
+        const overflows = contentHeight > clientHeight + 2;
+        const isScroll = (style.overflowY === 'auto' || style.overflowY === 'scroll') && overflows;
+        const grewAfterExpansion = expanded.has(element) && overflows;
+        if (isScroll || grewAfterExpansion) candidates.push({ element, contentHeight });
+      }
+      // Writes only: the captured height cannot change from the writes below,
+      // because no element on this level is an ancestor of another.
+      for (const { element, contentHeight } of candidates) {
+        if (!expanded.has(element)) expanded.set(element, snapshot(element));
+        element.style.setProperty('overflow-y', 'hidden', 'important');
+        element.style.setProperty('max-height', 'none', 'important');
+        element.style.setProperty('height', `${contentHeight}px`, 'important');
+      }
+    }
+  };
+
+  return { expanded, expand, restore };
+}
+
 export function scheduleInitialLayoutReady(
   onReady: (value?: number) => void,
   requestFrame: (cb: FrameRequestCallback) => number = requestAnimationFrame,
