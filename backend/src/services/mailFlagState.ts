@@ -15,6 +15,7 @@ import { graphGet } from './providers/microsoft/graphApiClient.js';
 import { googleApiFetch } from './providers/google/googleApiClient.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { immutableIdsEnabled } from './providers/microsoft/graphMessageIdType.js';
+import { recordSyncSignal } from './diagnosticsRing.js';
 import type { ImapFlagPort } from './providerMailFlagWrite.js';
 export interface MailFlagOutcome {
     status: ProviderMutationStatus;
@@ -178,6 +179,18 @@ export interface MailFlagPorts {
         isRead: boolean;
         isStarred: boolean;
     } | null>;
+    /** Batch-scoped memo of the immutable-id preference per provider connection. */
+    immutableIds?: Map<string, Promise<boolean>>;
+}
+/** Resolve the immutable-id preference at most once per connection in a batch. */
+function immutableIdsFor(connectionId: string, ports: MailFlagPorts): Promise<boolean> {
+    if (!ports.immutableIds) return immutableIdsEnabled(connectionId);
+    let preference = ports.immutableIds.get(connectionId);
+    if (!preference) {
+        preference = immutableIdsEnabled(connectionId);
+        ports.immutableIds.set(connectionId, preference);
+    }
+    return preference;
 }
 async function writeFlag(state: MessageState, account: EmailAccountRow, intent: Intent, ports: MailFlagPorts): Promise<ProviderAdapterOutcome<void>> {
     if (ports.write)
@@ -190,7 +203,7 @@ async function writeFlag(state: MessageState, account: EmailAccountRow, intent: 
         if (!state.identity.providerId)
             return { status: 'permanent', code: 'RESOURCE_NOT_FOUND' };
         if (state.identity.transport === 'microsoft_graph')
-            return graphFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(state.identity.connection) } }).perform(payload, context);
+            return graphFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsFor(state.identity.connection, ports) } }).perform(payload, context);
         return gmailFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: googleConfigFromEnv() } }).perform(payload, context);
     }
     try {
@@ -217,7 +230,7 @@ async function readFlags(state: MessageState, account: EmailAccountRow, ports: M
             flag?: {
                 flagStatus?: string;
             };
-        }>({ userId: state.user_id, connectionId: identity.connection, immutableIds: await immutableIdsEnabled(identity.connection) }, `/me/messages/${encodeURIComponent(identity.providerId)}?$select=id,isRead,flag`);
+        }>({ userId: state.user_id, connectionId: identity.connection, immutableIds: await immutableIdsFor(identity.connection, ports) }, `/me/messages/${encodeURIComponent(identity.providerId)}?$select=id,isRead,flag`);
         if (result?.id !== identity.providerId || typeof result.isRead !== 'boolean' || !result.flag || !['flagged', 'notFlagged', 'complete'].includes(result.flag.flagStatus ?? ''))
             throw new Error('Invalid Graph flag readback');
         return { isRead: result.isRead, isStarred: result.flag.flagStatus === 'flagged' };
@@ -253,26 +266,194 @@ async function projectGmailFlagLabels(client: PoolClient, state: MessageState, r
 /** Folder copies can share a provider-wide flag, but RFC identity alone never
  * authorizes writing another copy. Observe each sibling independently instead. */
 async function deferFlagSiblings(client: PoolClient, state: MessageState): Promise<void> {
-    const siblings = await client.query<{id: string}>(`SELECT m.id FROM messages m
-      WHERE m.account_id=$1 AND m.id<>$2 AND m.is_deleted=false
+    // One set-based insert instead of a round trip per sibling: a bulk read can
+    // otherwise turn every confirmed intent into dozens of extra statements.
+    await client.query(`INSERT INTO mail_flag_readbacks(message_id,identity,next_attempt_at)
+      SELECT sibling.id,sibling.identity,NOW()+INTERVAL '31 seconds'
+      FROM (${STATE_SQL} WHERE m.account_id=$1 AND m.id<>$2 AND m.is_deleted=false
         AND NULLIF(btrim(m.message_id),'')=(SELECT NULLIF(btrim(message_id),'') FROM messages WHERE id=$2)
         AND (${visiblePhysicalMessageSql})
-        AND ($3='imap_smtp' OR NULLIF(btrim(m.provider_message_id),'') IS NOT NULL) ORDER BY m.id`, [state.account_id,state.id,state.identity.transport]);
-    for (const sibling of siblings.rows) await deferMailFlagReadback(sibling.id, client);
+        AND ($3='imap_smtp' OR NULLIF(btrim(m.provider_message_id),'') IS NOT NULL)) sibling
+      ON CONFLICT(message_id) DO UPDATE SET generation=mail_flag_readbacks.generation+1,identity=EXCLUDED.identity`,
+    [state.account_id,state.id,state.identity.transport]);
 }
 function sameIdentity(a: Identity, b: Identity): boolean {
     return Object.keys(a).every(key => a[key as keyof Identity] === b[key as keyof Identity]);
 }
-async function publish(state: MessageState, ports: MailFlagPorts, account: EmailAccountRow): Promise<void> {
-    // Recount under the same account/folder scope. Reconciliation may move either direction.
-    await query(`UPDATE folders f SET unread_count=(SELECT COUNT(*) FROM messages m WHERE m.account_id=f.account_id AND (m.folder=f.path OR EXISTS(SELECT 1 FROM message_labels ml WHERE ml.message_id=m.id AND ml.folder_path=f.path)) AND m.is_deleted=false AND m.is_read=false AND (${visiblePhysicalMessageSql}) AND (${populatedMessageSql}) AND (m.is_archived=false OR f.path<>'INBOX')) WHERE f.account_id=$1 AND (f.path=$2 OR EXISTS(SELECT 1 FROM message_labels ml WHERE ml.message_id=$3 AND ml.account_id=$1 AND ml.folder_path=f.path))`, [state.account_id, state.identity.folder, state.id]);
-    publishMailStateChanged({ userId: state.user_id, accountId: state.account_id });
-    ports.manager.broadcast?.({ type: 'message_flags', accountId: state.account_id, changes: [{ id: state.id, is_read: state.is_read, is_starred: state.is_starred }] }, state.user_id);
-    ports.manager.broadcast?.({ type: 'sync_complete', accountId: state.account_id }, state.user_id);
-    ports.manager.broadcast?.({ type: 'folders_synced', accountId: state.account_id }, state.user_id);
-    if (ports.manager.pluginFacade) await pluginRegistry.runHook('sectionsChanged', {
-        mgr: ports.manager.pluginFacade, account, changedCount: 1,
+const UNREAD_RECONCILE_INTERVAL_MS = 5 * 60_000;
+const unreadReconciledAt = new Map<string, number>();
+const unreadReconcileQueue = new Map<string, { accountId: string; path: string; force: boolean }>();
+interface UnreadDeltaResult {
+    paths: string[];
+    clamped: Array<{
+        path: string;
+        dropped: number;
+    }>;
+}
+function scheduleUnreadReconciliation(accountId: string, path: string, force: boolean): void {
+    const key = `${accountId}:${path}`;
+    const existing = unreadReconcileQueue.get(key);
+    unreadReconcileQueue.set(key, { accountId, path, force: force || existing?.force === true });
+}
+/**
+ * Apply a read-state change to the cached folder counters as a signed delta.
+ *
+ * Runs inside the transaction that owns the message row and the intent lease, so
+ * a confirmation and its counter update commit together. Star-only changes never
+ * reach this function. A clamp at zero means the cache had already drifted below
+ * the applied delta: it is reported and forces an immediate recount.
+ */
+async function applyUnreadDelta(client: PoolClient, state: MessageState, nextRead: boolean): Promise<UnreadDeltaResult | null> {
+    if (state.is_read === nextRead) return null;
+    const delta = nextRead ? -1 : 1;
+    const folders = (await client.query<{ path: string }>(`SELECT f.path FROM folders f
+      WHERE f.account_id=$1
+        AND (f.path=$2 OR EXISTS(SELECT 1 FROM message_labels ml WHERE ml.message_id=$3 AND ml.account_id=$1 AND ml.folder_path=f.path))
+        AND EXISTS(SELECT 1 FROM messages m
+          WHERE m.id=$3 AND m.account_id=f.account_id
+            AND (m.folder=f.path OR EXISTS(SELECT 1 FROM message_labels ml2 WHERE ml2.message_id=m.id AND ml2.folder_path=f.path))
+            AND m.is_deleted=false
+            AND (${visiblePhysicalMessageSql}) AND (${populatedMessageSql})
+            AND (m.is_archived=false OR f.path<>'INBOX'))`, [state.account_id, state.identity.folder, state.id])).rows.map(row => row.path);
+    if (!folders.length) return null;
+    const updated = (await client.query<{ path: string; clamped: boolean; dropped: number }>(`WITH prev AS (
+        SELECT path, unread_count FROM folders WHERE account_id=$1 AND path=ANY($2::text[])
+      )
+      UPDATE folders f SET unread_count=GREATEST(0, f.unread_count + $3::int)
+      FROM prev WHERE f.account_id=$1 AND f.path=prev.path
+      RETURNING f.path, (prev.unread_count + $3::int < 0) AS clamped, GREATEST(0, -(prev.unread_count + $3::int)) AS dropped`,
+    [state.account_id, folders, delta])).rows;
+    return {
+        paths: folders,
+        clamped: updated.filter(row => row.clamped).map(row => ({ path: row.path, dropped: Number(row.dropped) })),
+    };
+}
+/** Diagnostics and drift repair are settled only after the delta committed. */
+function settleUnreadDelta(accountId: string, result: UnreadDeltaResult): void {
+    const forced = new Set(result.clamped.map(clamp => clamp.path));
+    for (const clamp of result.clamped) {
+        recordSyncSignal('mail_flag_unread_clamp', { accountId, magnitude: clamp.dropped });
+        scheduleUnreadReconciliation(accountId, clamp.path, true);
+    }
+    for (const path of result.paths) scheduleUnreadReconciliation(accountId, path, forced.has(path));
+}
+/**
+ * Recount folders from the message table, the source of truth for the cached
+ * counter. This is the periodic drift repair for the flag worker's deltas: it
+ * runs at most once per folder per interval (or immediately after a clamp), and
+ * records any disagreement it corrected instead of fixing it silently.
+ */
+export async function reconcileMailFlagFolderCounts(accountId: string, folderPaths: readonly string[], options: { force?: boolean } = {}): Promise<void> {
+    const now = Date.now();
+    const due = [...new Set(folderPaths)].filter(path => options.force || now - (unreadReconciledAt.get(`${accountId}:${path}`) ?? 0) >= UNREAD_RECONCILE_INTERVAL_MS);
+    if (!due.length) return;
+    await withTransaction(async client => {
+        // Lock the folder rows first: a concurrent delta holds the message row and
+        // then waits here, so the recount never overwrites a delta it did not see.
+        const folders = (await client.query<{ path: string; unread_count: number | null }>(
+            'SELECT path, unread_count FROM folders WHERE account_id=$1 AND path=ANY($2::text[]) ORDER BY path FOR UPDATE',
+            [accountId, due])).rows;
+        for (const folder of folders) {
+            const exact = Number((await client.query<{ count: string }>(`SELECT COUNT(*) AS count FROM messages m
+              WHERE m.account_id=$1 AND (m.folder=$2 OR EXISTS(SELECT 1 FROM message_labels ml WHERE ml.message_id=m.id AND ml.folder_path=$2))
+                AND m.is_deleted=false AND m.is_read=false
+                AND (${visiblePhysicalMessageSql}) AND (${populatedMessageSql})
+                AND (m.is_archived=false OR $2<>'INBOX')`, [accountId, folder.path])).rows[0]?.count ?? 0);
+            if (!Number.isSafeInteger(exact) || exact < 0) throw new Error('Invalid unread recount');
+            const previous = Number(folder.unread_count ?? 0);
+            if (exact === previous) continue;
+            await client.query('UPDATE folders SET unread_count=$3 WHERE account_id=$1 AND path=$2', [accountId, folder.path, exact]);
+            recordSyncSignal('mail_flag_unread_reconciled', { accountId, magnitude: exact - previous });
+        }
     });
+    for (const path of due) unreadReconciledAt.set(`${accountId}:${path}`, now);
+}
+async function flushUnreadReconciliation(): Promise<void> {
+    if (unreadReconcileQueue.size) {
+        const queued = [...unreadReconcileQueue.values()];
+        unreadReconcileQueue.clear();
+        const byAccount = new Map<string, { forced: Set<string>; normal: Set<string> }>();
+        for (const entry of queued) {
+            const group = byAccount.get(entry.accountId) ?? { forced: new Set<string>(), normal: new Set<string>() };
+            (entry.force ? group.forced : group.normal).add(entry.path);
+            byAccount.set(entry.accountId, group);
+        }
+        for (const [accountId, group] of byAccount) {
+            try {
+                if (group.forced.size) await reconcileMailFlagFolderCounts(accountId, [...group.forced], { force: true });
+                const normal = [...group.normal].filter(path => !group.forced.has(path));
+                if (normal.length) await reconcileMailFlagFolderCounts(accountId, normal);
+            } catch (error) {
+                console.warn('Mail flag unread reconciliation failed:', error instanceof Error ? error.message : String(error));
+                // Keep the obligation for the next tick instead of losing it.
+                for (const path of group.forced) scheduleUnreadReconciliation(accountId, path, true);
+                for (const path of group.normal) if (!group.forced.has(path)) scheduleUnreadReconciliation(accountId, path, false);
+            }
+        }
+    }
+    const cutoff = Date.now() - UNREAD_RECONCILE_INTERVAL_MS * 2;
+    for (const [key, at] of unreadReconciledAt) if (at < cutoff) unreadReconciledAt.delete(key);
+}
+interface FlagBroadcastChange {
+    id: string;
+    is_read: boolean;
+    is_starred: boolean;
+}
+interface FlagBroadcastBatch {
+    userId: string;
+    accountId: string;
+    account: EmailAccountRow;
+    manager: MailFlagWorkerPort;
+    changes: Map<string, FlagBroadcastChange>;
+    timer?: ReturnType<typeof setTimeout>;
+}
+const FLAG_BROADCAST_COALESCE_MS = 250;
+const flagBroadcastBatches = new Map<string, FlagBroadcastBatch>();
+async function flushFlagBroadcast(key: string): Promise<void> {
+    const batch = flagBroadcastBatches.get(key);
+    if (!batch) return;
+    flagBroadcastBatches.delete(key);
+    if (batch.timer) clearTimeout(batch.timer);
+    const changes = [...batch.changes.values()];
+    if (!changes.length) return;
+    publishMailStateChanged({ userId: batch.userId, accountId: batch.accountId });
+    batch.manager.broadcast?.({ type: 'message_flags', accountId: batch.accountId, changes }, batch.userId);
+    batch.manager.broadcast?.({ type: 'sync_complete', accountId: batch.accountId }, batch.userId);
+    batch.manager.broadcast?.({ type: 'folders_synced', accountId: batch.accountId }, batch.userId);
+    if (batch.manager.pluginFacade) await pluginRegistry.runHook('sectionsChanged', {
+        mgr: batch.manager.pluginFacade, account: batch.account, changedCount: changes.length,
+    });
+}
+/** Deliver every queued flag notification now. The drains call this at their
+ * end; a standalone intent (HTTP path) is delivered by the 250 ms timer. */
+export async function flushMailFlagBroadcasts(): Promise<void> {
+    // Sequential: plugin hooks keep the delivery order they had per intent.
+    for (const key of [...flagBroadcastBatches.keys()]) await flushFlagBroadcast(key);
+}
+function queueFlagBroadcast(state: MessageState, ports: MailFlagPorts, account: EmailAccountRow): void {
+    const key = `${state.user_id}:${state.account_id}`;
+    const change = { id: state.id, is_read: state.is_read, is_starred: state.is_starred };
+    const existing = flagBroadcastBatches.get(key);
+    if (existing) {
+        existing.changes.set(state.id, change);
+        existing.account = account;
+        return;
+    }
+    const batch: FlagBroadcastBatch = {
+        userId: state.user_id, accountId: state.account_id, account, manager: ports.manager,
+        changes: new Map([[state.id, change]]),
+    };
+    batch.timer = setTimeout(() => {
+        batch.timer = undefined;
+        void flushFlagBroadcast(key).catch(error => console.warn('Mail flag broadcast failed:', error instanceof Error ? error.message : String(error)));
+    }, FLAG_BROADCAST_COALESCE_MS);
+    batch.timer.unref?.();
+    flagBroadcastBatches.set(key, batch);
+}
+async function publish(state: MessageState, ports: MailFlagPorts, account: EmailAccountRow): Promise<void> {
+    // The unread counter was already updated by the confirming transaction.
+    // Notifications are coalesced per account so one bulk action is one batch.
+    queueFlagBroadcast(state, ports, account);
 }
 export async function processMailFlagIntent(messageId: string, flag: string, ports: MailFlagPorts, expectedGeneration?: string): Promise<MailFlagOutcome> {
     const token = randomUUID();
@@ -353,16 +534,20 @@ export async function processMailFlagIntent(messageId: string, flag: string, por
             const value = observed ? (flag === '\\Seen' ? observed.isRead : observed.isStarred) : claim.value;
             const column = flag === '\\Seen' ? 'is_read' : 'is_starred';
             const changed = flag === '\\Seen' ? 'read_changed_at' : 'star_changed_at';
+            // Star-only intents never touch folder unread counters.
+            const unread = flag === '\\Seen' ? await applyUnreadDelta(client, current, value) : null;
             await client.query(`UPDATE messages SET ${column}=$2,${changed}=NOW() WHERE id=$1`, [messageId, value]);
             current[column] = value;
             await projectGmailFlagLabels(client, current, flag === '\\Seen' ? value : null, flag === '\\Flagged' ? value : null);
             if (status === 'confirmed') await deferFlagSiblings(client, current);
-            return current;
+            return { state: current, unread };
         }
         return null;
     });
-    if (applied && account)
-        await publish(applied, ports, account);
+    if (applied) {
+        if (applied.unread) settleUnreadDelta(applied.state.account_id, applied.unread);
+        if (account) await publish(applied.state, ports, account);
+    }
     if (observed)
         return applied ? { status: 'outcome_unknown', code: 'RECONCILED_PROVIDER_STATE' } : { status: 'pending', code: 'SUPERSEDED' };
     // A superseded response never acknowledges the newest intent.
@@ -411,6 +596,7 @@ export async function drainMailFlagReadbacks(ports: MailFlagPorts, limit = 25, a
                 const blocked = (flag: string, at: Date | null, previous: Date | null) => active.some(row => row.flag === flag) || at?.getTime() !== previous?.getTime() || !!(at && at.getTime() > Date.now() - 30000);
                 const readBlocked = blocked('\\Seen', current.read_changed_at, state.read_changed_at);
                 const starBlocked = blocked('\\Flagged', current.star_changed_at, state.star_changed_at);
+                const unread = readBlocked ? null : await applyUnreadDelta(client, current, flags.isRead);
                 await client.query('UPDATE messages SET is_read=$2,is_starred=$3 WHERE id=$1', [state.id, readBlocked ? current.is_read : flags.isRead, starBlocked ? current.is_starred : flags.isStarred]);
                 if (!readBlocked)
                     current.is_read = flags.isRead;
@@ -422,10 +608,12 @@ export async function drainMailFlagReadbacks(ports: MailFlagPorts, limit = 25, a
                     await client.query(`UPDATE provider_operations SET status='cancelled',error_code='RECONCILED_PROVIDER_STATE',result=jsonb_build_object('reconciled',true,'historicalOutcome','unknown'),updated_at=NOW()
             WHERE resource_id=$1 AND user_id=$2 AND account_id=$3 AND resource_type='message' AND operation='update' AND payload->>'flag' IN ('\\Seen','\\Flagged') AND (connection_id IS NULL OR connection_id=$4) AND payload->>'providerMessageId' IS NOT DISTINCT FROM $5::text AND status IN ('pending','outcome_unknown','in_flight') AND (lease_expires_at IS NULL OR lease_expires_at<NOW())`, [state.id, state.user_id, state.account_id, state.identity.connection, state.identity.providerId]);
                 }
-                return current;
+                return { state: current, unread };
             });
-            if (applied)
-                await publish(applied, ports, account);
+            if (applied) {
+                if (applied.unread) settleUnreadDelta(applied.state.account_id, applied.unread);
+                await publish(applied.state, ports, account);
+            }
         }
         catch (error) {
             console.warn('Mail flag readback deferred:', error instanceof Error ? error.message : String(error));
@@ -434,11 +622,58 @@ export async function drainMailFlagReadbacks(ports: MailFlagPorts, limit = 25, a
             await query(`UPDATE mail_flag_readbacks SET lease_token=NULL,lease_until=NULL,next_attempt_at=NOW()+INTERVAL '30 seconds' WHERE message_id=$1 AND lease_token=$2`, [candidate.message_id, token]);
         }
     }
+    // The caller may be a drain or a standalone worker pass; deliver what this
+    // pass produced as one batch per account instead of leaving timers behind.
+    await flushMailFlagBroadcasts();
+    await flushUnreadReconciliation();
+}
+const MAIL_FLAG_GLOBAL_CONCURRENCY = 6;
+const MAIL_FLAG_IMAP_ACCOUNT_CONCURRENCY = 2; // imapManager's per-account connection pool
+const MAIL_FLAG_HTTP_ACCOUNT_CONCURRENCY = 4;
+export interface MailFlagDispatchTask {
+    accountId: string;
+    transport?: string | null;
+}
+/** Per-account dispatch cap. IMAP intents share the account's two pooled
+ * connections; Graph/Gmail requests are throttled by their own clients. */
+export function mailFlagAccountConcurrency(transport: string | null | undefined): number {
+    return (transport ?? 'imap_smtp') === 'imap_smtp' ? MAIL_FLAG_IMAP_ACCOUNT_CONCURRENCY : MAIL_FLAG_HTTP_ACCOUNT_CONCURRENCY;
+}
+/** Run tasks in waves bounded globally and per account. Raising the global
+ * bound can therefore never overrun one provider account. */
+export async function runBoundedMailFlagTasks<T extends MailFlagDispatchTask>(tasks: readonly T[], run: (task: T) => Promise<void>, options: { globalConcurrency?: number; shouldStop?: () => boolean } = {}): Promise<void> {
+    const globalLimit = Math.max(1, Math.trunc(options.globalConcurrency ?? MAIL_FLAG_GLOBAL_CONCURRENCY));
+    const pending = [...tasks];
+    const errors: unknown[] = [];
+    while (pending.length && !options.shouldStop?.()) {
+        const wave: T[] = [];
+        const perAccount = new Map<string, number>();
+        for (let index = 0; index < pending.length && wave.length < globalLimit;) {
+            const task = pending[index]!;
+            const active = perAccount.get(task.accountId) ?? 0;
+            if (active >= mailFlagAccountConcurrency(task.transport)) {
+                index++;
+                continue;
+            }
+            perAccount.set(task.accountId, active + 1);
+            wave.push(task);
+            pending.splice(index, 1);
+        }
+        if (!wave.length) break;
+        const settled = await Promise.allSettled(wave.map(task => run(task)));
+        for (const result of settled) if (result.status === 'rejected') errors.push(result.reason);
+        if (errors.length) break;
+    }
+    if (errors.length) throw errors[0];
 }
 export async function drainMailFlagIntents(ports: MailFlagPorts, limit = 25, accountId?: string): Promise<void> {
-    // A rolling upgrade may leave old journal rows after migration 0156 seeded its
-    // first batch. Known flag operations are observations now, never old targets to replay.
-    await query(`INSERT INTO mail_flag_readbacks(message_id,next_attempt_at)
+    // One memo per tick: the immutable-id preference is a per-connection fact,
+    // not something to re-read for every Graph intent in a bulk action.
+    const batchPorts: MailFlagPorts = { ...ports, immutableIds: new Map<string, Promise<boolean>>() };
+    try {
+        // A rolling upgrade may leave old journal rows after migration 0156 seeded its
+        // first batch. Known flag operations are observations now, never old targets to replay.
+        await query(`INSERT INTO mail_flag_readbacks(message_id,next_attempt_at)
       SELECT DISTINCT m.id,NOW() FROM provider_operations o
       JOIN messages m ON m.id=o.resource_id AND m.account_id=o.account_id
       JOIN email_accounts a ON a.id=m.account_id AND a.user_id=o.user_id
@@ -452,15 +687,27 @@ export async function drainMailFlagIntents(ports: MailFlagPorts, limit = 25, acc
         AND NOT EXISTS(SELECT 1 FROM mail_flag_readbacks r WHERE r.message_id=m.id)
       LIMIT $2 ON CONFLICT DO NOTHING`, [accountId ?? null, limit]);
 
-    const due = await query<{
-        message_id: string;
-        flag: string;
-    }>(`SELECT message_id,flag FROM mail_flag_intents WHERE ($2::uuid IS NULL OR account_id=$2) AND status IN ('pending','writing','readback') AND next_attempt_at<=NOW() AND (lease_until IS NULL OR lease_until<NOW()) ORDER BY next_attempt_at LIMIT $1`, [limit, accountId ?? null]);
-    for (const row of due.rows) {
-        if (ports.shouldStop?.()) break;
-        await processMailFlagIntent(row.message_id, row.flag, ports);
+        // Round-robin by account: a 500-message bulk action cannot occupy every
+        // slot of the tick and starve the other accounts.
+        const due = await query<{
+            message_id: string;
+            flag: string;
+            account_id: string;
+            transport: string;
+        }>(`SELECT message_id,flag,account_id,transport FROM (
+          SELECT i.message_id,i.flag,i.account_id,COALESCE(a.mail_transport,'imap_smtp') AS transport,
+            i.next_attempt_at,
+            ROW_NUMBER() OVER (PARTITION BY i.account_id ORDER BY i.next_attempt_at,i.message_id,i.flag) AS account_rank
+          FROM mail_flag_intents i JOIN email_accounts a ON a.id=i.account_id
+          WHERE ($2::uuid IS NULL OR i.account_id=$2) AND i.status IN ('pending','writing','readback')
+            AND i.next_attempt_at<=NOW() AND (i.lease_until IS NULL OR i.lease_until<NOW())
+        ) ranked ORDER BY account_rank,next_attempt_at,message_id,flag LIMIT $1`, [limit, accountId ?? null]);
+        await runBoundedMailFlagTasks(due.rows.map(row => ({ ...row, accountId: row.account_id })), async row => { await processMailFlagIntent(row.message_id, row.flag, batchPorts); }, { shouldStop: ports.shouldStop });
+        await drainMailFlagReadbacks(batchPorts, limit, accountId);
+    } finally {
+        await flushMailFlagBroadcasts();
+        await flushUnreadReconciliation();
     }
-    await drainMailFlagReadbacks(ports, limit, accountId);
 }
 export function createMailFlagWorker(ports: MailFlagPorts) {
     let stopped = true;

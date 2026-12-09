@@ -20,12 +20,14 @@ import {
 import { acquireSyncLease, ensureSyncState } from '../../syncCoordinator.js';
 import { reconcileGraphMailVisibility, graphFolderIdForPath, syncGraphMailFolders, syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './graphMailSync.js';
 import { graphFlagIntent } from './graphMailMutations.js';
+import { persistConversationCopiesForRows, persistConversationCopyForRow } from '../../conversationRowIngest.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
 const describeOrSkip = hasPg ? describe : describe.skip;
 
 const USER_ID = '00000000-0000-0000-0000-0000000004b1';
 const ACCOUNT_ID = '00000000-0000-0000-0000-0000000004b2';
+const COMPARE_ACCOUNT_ID = '00000000-0000-0000-0000-0000000004b3';
 const CONFIG = { clientId: 'client-1', clientSecret: 'secret-1', redirectUri: 'https://x/cb', providerRedirectUri: 'https://x/oauth/provider/microsoft/callback', tenantId: 'common' };
 const originalKey = process.env.ENCRYPTION_KEY;
 
@@ -1384,6 +1386,57 @@ describeOrSkip('resolving a local folder path back to its Graph folder id (Postg
   });
 });
 
+/** The conversation-engine state a page produces, comparable across two accounts. */
+async function conversationProjection(accountId: string) {
+  const result = await autocommit(client => client.query<{
+    message_id: string; canonical_message_id: string | null; parent_canonical: string | null;
+    conversation_members: string[] | null; conversation_copies: number | null;
+    conversation_logical: number | null; conversation_unread: number | null;
+  }>(
+    `SELECT m.message_id,
+            lm.canonical_message_id,
+            parent.canonical_message_id AS parent_canonical,
+            members.members AS conversation_members,
+            c.copy_count::int AS conversation_copies,
+            c.logical_message_count::int AS conversation_logical,
+            c.unread_count::int AS conversation_unread
+       FROM messages m
+       LEFT JOIN logical_messages lm ON lm.id = m.logical_message_id
+       LEFT JOIN logical_messages parent ON parent.id = lm.parent_logical_message_id
+       LEFT JOIN conversations c ON c.id = lm.conversation_id
+       LEFT JOIN LATERAL (
+         SELECT array_agg(copy.message_id ORDER BY copy.message_id) AS members
+           FROM messages copy
+          WHERE copy.conversation_id = c.id AND copy.account_id = $1
+       ) members ON TRUE
+      WHERE m.account_id = $1
+      ORDER BY m.message_id`,
+    [accountId],
+  ));
+  return result.rows;
+}
+
+/** One small reply thread, so parent links and grouping are both exercised. */
+async function seedConversationThread(accountId: string): Promise<string[]> {
+  const definitions = [
+    { messageId: '<thread-1@example.test>', inReplyTo: null, subject: 'Quarterly plan', date: '2026-03-01T09:00:00Z', body: 'first' },
+    { messageId: '<thread-2@example.test>', inReplyTo: '<thread-1@example.test>', subject: 'Re: Quarterly plan', date: '2026-03-01T10:00:00Z', body: 'second' },
+    { messageId: '<thread-3@example.test>', inReplyTo: '<thread-2@example.test>', subject: 'Re: Quarterly plan', date: '2026-03-01T11:00:00Z', body: 'third' },
+  ];
+  const ids: string[] = [];
+  for (const [index, definition] of definitions.entries()) {
+    const id = crypto.randomUUID();
+    await autocommit(client => client.query(
+      `INSERT INTO messages (id, account_id, uid, folder, message_id, in_reply_to, subject, from_email, to_addresses, date, body_text, is_read)
+       VALUES ($1,$2,$3,'INBOX',$4,$5,$6,'ada@contoso.test',$7::jsonb,$8::timestamptz,$9,false)`,
+      [id, accountId, 9000 + index, definition.messageId, definition.inReplyTo, definition.subject,
+        JSON.stringify([{ name: null, address: 'sam@contoso.test' }]), definition.date, definition.body],
+    ));
+    ids.push(id);
+  }
+  return ids;
+}
+
 // The conversation projection runs after each page's transaction, and Graph's
 // `conversationId` is strong evidence — the property that makes it correct to group on.
 // Asserted on the real database, because the identity rule lives in a mapper but the
@@ -1433,6 +1486,34 @@ describeOrSkip('Graph conversations on PostgreSQL', () => {
       'SELECT copy_count FROM conversations WHERE account_id = $1 ORDER BY copy_count DESC', [ACCOUNT_ID],
     ));
     expect(conversations.rows.map(row => Number(row.copy_count))).toEqual([2, 1]);
+  });
+
+  it('projects a page in one transaction with the same final rows and copies as the per-row loop', async () => {
+    const connectionId = await seedConnection();
+    await autocommit(client => client.query(
+      `INSERT INTO email_accounts (id, user_id, name, email_address, protocol, imap_host, mail_transport, provider_connection_id)
+       VALUES ($1,$2,'Outlook compare','sam@contoso.test','imap','outlook.office365.com','microsoft_graph',$3)`,
+      [COMPARE_ACCOUNT_ID, USER_ID, connectionId],
+    ));
+    const accountFor = (id: string) => ({
+      id, user_id: USER_ID, imap_host: 'outlook.office365.com',
+      mail_transport: 'microsoft_graph', provider_connection_id: connectionId, folder_mappings: {},
+    });
+    const batched = await seedConversationThread(ACCOUNT_ID);
+    const oneByOne = await seedConversationThread(COMPARE_ACCOUNT_ID);
+
+    await persistConversationCopiesForRows(batched, accountFor(ACCOUNT_ID));
+    for (const rowId of oneByOne) await persistConversationCopyForRow(rowId, accountFor(COMPARE_ACCOUNT_ID));
+
+    const batchRows = await conversationProjection(ACCOUNT_ID);
+    expect(batchRows).toEqual(await conversationProjection(COMPARE_ACCOUNT_ID));
+    expect(batchRows).toHaveLength(3);
+    // All three replies share one conversation and one root logical message.
+    expect(batchRows.every(row => row.conversation_members?.length === 3)).toBe(true);
+    const logical = await autocommit(client => client.query<{ count: number }>(
+      'SELECT COUNT(*)::int AS count FROM logical_messages WHERE account_id = $1', [ACCOUNT_ID],
+    ));
+    expect(logical.rows[0]?.count).toBe(3);
   });
 
   it('runs durable legacy binding recovery after empty deltas in bounded resumable slices', async () => {
