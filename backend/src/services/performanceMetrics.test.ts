@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
-  recordHttp, recordDb, getPerformanceSnapshot, _resetPerformanceMetrics,
+  recordHttp, recordDb, recordPoolWait, getPerformanceSnapshot, _resetPerformanceMetrics,
 } from './performanceMetrics.js';
 
 describe('performanceMetrics', () => {
@@ -35,22 +35,30 @@ describe('performanceMetrics', () => {
     recordDb(5);
     recordDb(15);
     recordDb(300); // slow (>= 200ms)
+    recordPoolWait(2);
+    recordPoolWait(600); // a starved pool, kept separate from query time
     const snap = getPerformanceSnapshot();
     expect(snap.db.count).toBe(3);
     expect(snap.db.slowCount).toBe(1);
     expect(snap.db.slowThresholdMs).toBe(200);
     expect(snap.db.maxMs).toBe(300);
+    expect(snap.db.poolWait.count).toBe(2);
+    expect(snap.db.poolWait.maxMs).toBe(600);
   });
 
   it('ignores non-finite values and resets cleanly', () => {
     recordHttp('GET /x', NaN);
     recordDb(Infinity);
+    recordPoolWait(Infinity);
     expect(getPerformanceSnapshot().http.routeCount).toBe(0);
     expect(getPerformanceSnapshot().db.count).toBe(0);
+    expect(getPerformanceSnapshot().db.poolWait.count).toBe(0);
     recordHttp('GET /x', 10);
+    recordPoolWait(10);
     _resetPerformanceMetrics();
     const snap = getPerformanceSnapshot();
     expect(snap.http.routeCount).toBe(0);
     expect(snap.db.count).toBe(0);
+    expect(snap.db.poolWait.count).toBe(0);
   });
 });

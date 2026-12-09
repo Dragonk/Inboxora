@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- Performance diagnostics now time the statements run inside transactions and the wait for a pooled connection, separately from query time. Transaction clients were previously invisible to the baseline, which hid most writes and all conversation ingest.
 - CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
 
 ## [4.4.8] - 2026-12-08

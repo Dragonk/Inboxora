@@ -44,6 +44,7 @@ interface HttpRouteMetric { h: Histogram; errors: number }
 
 const httpRoutes: Record<string, HttpRouteMetric> = Object.create(null); // routeKey -> { h, errors }
 const db = newHisto();
+const poolWait = newHisto();
 let dbSlow = 0;
 
 export function recordHttp(routeKey: string, ms: number, isError = false) {
@@ -57,6 +58,12 @@ export function recordDb(ms: number) {
   if (!Number.isFinite(ms)) return;
   record(db, ms);
   if (ms >= DB_SLOW_MS) dbSlow += 1;
+}
+
+/** Time spent waiting for a pooled connection, separately from query time. */
+export function recordPoolWait(ms: number) {
+  if (!Number.isFinite(ms)) return;
+  record(poolWait, ms);
 }
 
 function summarize(h: Histogram) {
@@ -78,12 +85,13 @@ export function getPerformanceSnapshot({ topN = 12 } = {}) {
   routes.sort((a, b) => (b.p95Ms - a.p95Ms) || (b.count - a.count));
   return {
     http: { routeCount: routes.length, slowest: routes.slice(0, topN) },
-    db: { ...summarize(db), slowCount: dbSlow, slowThresholdMs: DB_SLOW_MS },
+    db: { ...summarize(db), poolWait: summarize(poolWait), slowCount: dbSlow, slowThresholdMs: DB_SLOW_MS },
   };
 }
 
 export function _resetPerformanceMetrics() {
   for (const k of Object.keys(httpRoutes)) delete httpRoutes[k];
   db.count = 0; db.sumMs = 0; db.maxMs = 0; db.buckets.fill(0);
+  poolWait.count = 0; poolWait.sumMs = 0; poolWait.maxMs = 0; poolWait.buckets.fill(0);
   dbSlow = 0;
 }
