@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- CI gives the Playwright browser shards a 25-minute budget. The suite has grown to the point where shards finish in 13–15 minutes, so the old 15-minute limit cancelled healthy shards and marked the whole run failed.
+
 ## [4.4.8] - 2026-12-08
 
 ### Fixed
