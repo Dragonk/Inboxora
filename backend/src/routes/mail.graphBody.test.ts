@@ -60,7 +60,7 @@ vi.mock('../services/providers/microsoft/graphMailBody.js', async (importOrigina
 });
 
 import express from 'express';
-import mailRoutes from './mail.js';
+import mailRoutes, { hasHttpImgSources } from './mail.js';
 import type { Server } from 'node:http';
 import { listeningPort } from '../test/net.js';
 
@@ -296,5 +296,50 @@ describe('the attachment zip asks the provider for each file', () => {
     const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`);
     expect(response.status).toBe(409);
     expect(mocks.fetchGraphAttachmentBytes).not.toHaveBeenCalled();
+  });
+});
+
+// ── hasHttpImgSources ─────────────────────────────────────────────────────
+// Linear replacement for /<img[^>]+src=["']http:\/\//i, which was quadratic on
+// hostile HTML (`<img` repeated without `>`).  It runs on every mail open to
+// decide whether a cached body must be re-fetched.
+
+describe('hasHttpImgSources', () => {
+  const legacy = (html: string) => /<img[^>]+src=["']http:\/\//i.test(html);
+
+  it('matches the legacy regex on a deterministic corpus', () => {
+    const tokens = ['<img', '<IMG', '<img ', '<image', ' ', 'src=', 'SRC=', 'src="', "src='", '"', "'", 'http://', 'HTTP://', 'https://', '>', 'x', 'a', 'src', '='];
+    let state = 0x7ea5;
+    const next = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 0x100000000; };
+    for (let i = 0; i < 2000; i++) {
+      const count = 1 + Math.floor(next() * 30);
+      let input = '';
+      for (let k = 0; k < count; k++) input += tokens[Math.floor(next() * tokens.length)];
+      expect(hasHttpImgSources(input)).toBe(legacy(input));
+    }
+    for (const input of [
+      '<img'.repeat(200),
+      '<img'.repeat(100) + ' src="http://x"',
+      '<img src="http://x">',
+      '<img src="https://x">',
+      '<imgsrc="http://x">',
+      '<img a>src="http://x"',
+      '<img '.repeat(100) + '> src="http://x"',
+    ]) {
+      expect(hasHttpImgSources(input)).toBe(legacy(input));
+    }
+  });
+
+  it('scales linearly on repeated <img without >', () => {
+    const best = (html: string) => {
+      let b = Infinity;
+      for (let i = 0; i < 3; i++) { const t = performance.now(); hasHttpImgSources(html); b = Math.min(b, performance.now() - t); }
+      return b;
+    };
+    // 16x the input: linear is ~16x, quadratic is ~256x.
+    const smallMs = best('<img'.repeat((64 * 1024) / 4));
+    const largeMs = best('<img'.repeat((1024 * 1024) / 4));
+    expect(largeMs).toBeLessThan(smallMs * 64 + 250);
+    expect(largeMs).toBeLessThan(2000);
   });
 });
