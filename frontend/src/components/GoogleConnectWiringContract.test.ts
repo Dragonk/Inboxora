@@ -5,11 +5,12 @@ import test from 'node:test';
 const read = (name: string) => readFile(new URL(`./${name}`, import.meta.url), 'utf8');
 
 test('provider callbacks and account-scoped contact sync remain wired', async () => {
-  const [mail, contacts, manager] = await Promise.all([read('MailApp.tsx'), read('ContactsPage.tsx'), read('ContactsBooksManager.tsx')]);
+  const [mail, contacts, bookSources, manager] = await Promise.all([read('MailApp.tsx'), read('ContactsPage.tsx'), read('useContactsBookSources.ts'), read('ContactsBooksManager.tsx')]);
   assert.match(mail, /googleConnected/);
   assert.match(mail, /microsoftGraphConnected/);
-  assert.match(contacts, /api\.googleContacts\.status\(\)/);
-  assert.match(contacts, /api\.microsoftContacts\.status\(\)/);
+  // The provider status reads live with the book sources; the page keeps the sync.
+  assert.match(bookSources, /api\.googleContacts\.status\(\)/);
+  assert.match(bookSources, /api\.microsoftContacts\.status\(\)/);
   assert.match(contacts, /syncAccountProviderFeature\(accountId, 'contacts'\)/);
   assert.match(manager, /ServiceSettingsView/);
 });
