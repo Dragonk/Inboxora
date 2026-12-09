@@ -830,7 +830,10 @@ export async function syncGraphMailMessagesForAccount(input: {
   const account = accountResult.rows[0];
   if (!account) return { accountId: input.accountId, folders: 0, created: 0, updated: 0, deleted: 0, skipped: 0, fullSyncFolders: 0, incompleteFolders: 0, failedFolders: 0 };
 
-  await reconcileGraphMailVisibility(input);
+  // Resolve the immutable-id preference once per account run and hand it to every
+  // folder/visibility/removal pass, instead of re-reading the connection per folder.
+  const immutableIds = await immutableIdsEnabled(input.connectionId);
+  await reconcileGraphMailVisibility({ ...input, immutableIds });
   const targets = await withTransaction(client => listGraphFolderTargets(client, input));
   const totals: GraphMailMessageSyncResult = {
     accountId: input.accountId, folders: 0, created: 0, updated: 0, deleted: 0, skipped: 0, fullSyncFolders: 0, incompleteFolders: 0, failedFolders: 0,
@@ -838,7 +841,7 @@ export async function syncGraphMailMessagesForAccount(input: {
 
   for (const target of targets) {
     try {
-      const result = await syncGraphMailMessagesForFolder({ ...input, account, target });
+      const result = await syncGraphMailMessagesForFolder({ ...input, account, target, immutableIds });
       totals.folders += 1;
       totals.created += result.created;
       totals.updated += result.updated;
@@ -877,6 +880,7 @@ export async function syncGraphMailMessagesForAccount(input: {
     userId: input.userId,
     connectionId: input.connectionId,
     accountId: input.accountId,
+    immutableIds,
     ...(input.config ? { config: input.config } : {}),
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
   });
@@ -917,6 +921,8 @@ export async function syncGraphMailMessagesForFolder(input: {
   owner?: string;
   /** The page cap for this folder's delta; see the account-level input. */
   maxPages?: number;
+  /** Resolved once by the account-level caller; omitted callers read the connection here. */
+  immutableIds?: boolean;
 }): Promise<FolderMessageSyncResult> {
   const syncStateId = await withTransaction(client => ensureSyncState(client, {
     userId: input.userId,
@@ -942,7 +948,7 @@ export async function syncGraphMailMessagesForFolder(input: {
     userId: input.userId,
     connectionId: input.connectionId,
     owner,
-    immutableIds: await immutableIdsEnabled(input.connectionId),
+    immutableIds: input.immutableIds ?? await immutableIdsEnabled(input.connectionId),
     ...(input.config ? { config: input.config } : {}),
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
   };

@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const tokenMock = vi.hoisted(() => vi.fn(async () => ({
+const tokenMock = vi.hoisted(() => vi.fn(async (_input: { connectionId?: string; skewSeconds?: number } = {}) => ({
   accessToken: 'graph-token-1', expiresAt: new Date(Date.now() + 3600_000), generation: 1, refreshed: false, scopes: [],
 })));
-vi.mock('../../providerTokenService.js', () => ({ getMicrosoftAccessToken: tokenMock }));
+const invalidateTokenMock = vi.hoisted(() => vi.fn());
+vi.mock('../../providerTokenService.js', () => ({
+  getMicrosoftAccessToken: tokenMock,
+  invalidateAccessTokenCache: invalidateTokenMock,
+}));
 vi.mock('../../providerAuthService.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../../providerAuthService.js')>()),
   microsoftConfigFromEnv: () => ({ clientId: 'client-1', clientSecret: 'secret-1', redirectUri: 'https://x/cb', tenantId: 'common' }),
@@ -11,7 +15,7 @@ vi.mock('../../providerAuthService.js', async importOriginal => ({
 
 import { graphGetWithHeaders, mergeGraphPrefer } from './graphApiClient.js';
 
-afterEach(() => tokenMock.mockClear());
+afterEach(() => { tokenMock.mockClear(); invalidateTokenMock.mockClear(); });
 
 describe('mergeGraphPrefer', () => {
   it('keeps immutable ids alongside paging and timezone preferences', () => {
@@ -51,5 +55,14 @@ describe('Graph Prefer HTTP transport', () => {
       'odata.maxpagesize=100, outlook.timezone="UTC", IdType="ImmutableId"',
     ]);
     expect(tokenMock).toHaveBeenCalledTimes(2);
+    // A 401 is the one signal that the cached token is unusable: it must be dropped before
+    // the retry obtains a token, or the retry could be handed the rejected token again.
+    expect(invalidateTokenMock).toHaveBeenCalledWith('connection-1');
+    expect(invalidateTokenMock.mock.invocationCallOrder[0])
+      .toBeLessThan(tokenMock.mock.invocationCallOrder[1]!);
+    // The retry deliberately asks past any plausible expiry so a refresh is forced.
+    expect(tokenMock.mock.calls[1]?.[0]).toMatchObject({
+      connectionId: 'connection-1', skewSeconds: 60 * 60 * 24 * 365,
+    });
   });
 });

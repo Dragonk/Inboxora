@@ -37,6 +37,9 @@ vi.mock('../index.js', () => ({
   },
 }));
 vi.mock('../services/providerMutationService.js', () => ({ runProviderMutation: mocks.runProviderMutation }));
+// The id form is not what this suite exercises; resolving it through the real service would
+// consume the sequenced account/message rows these route tests arrange.
+vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({ immutableIdsEnabled: vi.fn(async () => true) }));
 // SQL and rollback behavior are exercised with PostgreSQL in
 // graphMailContinuity.integration.test.ts. These route tests keep the real
 // Graph mover and assert its transaction/projector boundary explicitly.

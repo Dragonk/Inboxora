@@ -1,6 +1,4 @@
-import McpPage from './components/mcp/McpPage.tsx';
-import { pendingMcpReturn, rememberMcpReturn } from './utils/mcp.ts';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useStore } from './store/index.ts';
 import { api } from './utils/api.ts';
@@ -15,6 +13,12 @@ import RecoveryEmailConfirm from './components/RecoveryEmailConfirm.tsx';
 import DesktopTitleBar from './components/desktop/DesktopTitleBar.tsx';
 import { isElectronShell } from './utils/desktopShell.ts';
 import { cleanupDesktopWebPush } from './utils/desktopWebPushCleanup.ts';
+import { pendingMcpReturn, rememberMcpReturn } from './utils/mcp.ts';
+
+// The MCP pages pull in the editor (TipTap/ProseMirror) and the attachment
+// preview stack. They are only reachable on two routes, so keeping them out of
+// the entry chunk removes ~126 KB gzip from the first load.
+const McpPage = lazy(() => import('./components/mcp/McpPage.tsx'));
 
 function McpLogin() {
   const location = useLocation();
@@ -185,13 +189,15 @@ export default function App() {
       {/* Login and lock screens have no app toolbar, but the Electron window still
           needs a draggable strip because its native title bar is hidden. */}
       {(!user || isLocked) && <DesktopTitleBar variant="drag" />}
-      <Routes>
-        <Route path="/ai/mcp/authorize" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
-        <Route path="/ai/mcp/confirm/:id" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
-        <Route path="/login" element={user ? <PostLoginHome /> : <LoginPage />} />
-        <Route path="/register" element={user ? <PostLoginHome /> : <LoginPage />} />
-        <Route path="/*" element={user ? (isLocked ? <LockScreen /> : <McpLandingHome />) : <Navigate to="/login" replace />} />
-      </Routes>
+      <Suspense fallback={null}>
+        <Routes>
+          <Route path="/ai/mcp/authorize" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
+          <Route path="/ai/mcp/confirm/:id" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
+          <Route path="/login" element={user ? <PostLoginHome /> : <LoginPage />} />
+          <Route path="/register" element={user ? <PostLoginHome /> : <LoginPage />} />
+          <Route path="/*" element={user ? (isLocked ? <LockScreen /> : <McpLandingHome />) : <Navigate to="/login" replace />} />
+        </Routes>
+      </Suspense>
     </>
   );
 }
