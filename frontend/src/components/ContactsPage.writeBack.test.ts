@@ -6,8 +6,9 @@ const read = (name: string) => readFile(new URL(`./${name}`, import.meta.url), '
 
 test('address-book presentation carries collection ownership and write-back state', async () => {
   const source = await read('ContactsPage.tsx');
-  assert.match(source, /collection_id\?: string \| null/);
-  assert.match(source, /read_only\?: boolean/);
+  const bookSources = await read('useContactsBookSources.ts');
+  assert.match(bookSources, /collection_id\?: string \| null/);
+  assert.match(bookSources, /read_only\?: boolean/);
   assert.match(source, /writableContactTarget/);
 });
 
