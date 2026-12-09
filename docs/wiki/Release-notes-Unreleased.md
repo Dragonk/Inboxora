@@ -7,6 +7,32 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Conversation list paging
+
+`GET /api/mail/conversations` now selects the requested page of conversation ids first and builds
+the message aggregates and logical-message previews only for those rows. The entry filters are
+unchanged: a conversation still qualifies through its messages (folder, unread, category, search),
+the account scope, the unified-inbox account list and the alias exclusion, and the cursor predicate
+is applied in the same page query. This removes the previous work of aggregating every matching
+conversation, including two lateral preview joins and `COUNT(*) OVER()`, before `LIMIT`.
+
+The cursor, the page boundary and `ORDER BY` now use one key:
+`COALESCE(last_message_at, created_at)` with the conversation id as tie-breaker. The cursor is
+opaque and keeps microsecond precision, so a conversation with no `last_message_at` pages by its
+`created_at` consistently. A row whose key changes between two requests (for example a new message
+arrives) can still be skipped or duplicated; the cursor is a page marker, not a snapshot.
+
+The response no longer carries `total`. The frontend does not call this endpoint today; a client
+that needs a total should request it explicitly rather than making every page pay for a full count.
+
+### Validation
+
+`conversations.listScope.test.ts` checks that the page CTE contains the `LIMIT`, that
+`COUNT(*) OVER()` is gone, that every entry filter is still present and that a cursor with
+microseconds round-trips (including the `created_at` fallback for a NULL `last_message_at`). The
+query was also exercised against a migrated PostgreSQL 16 database through
+`conversations.visibility.integration.test.ts`; backend typecheck and ESLint pass.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
