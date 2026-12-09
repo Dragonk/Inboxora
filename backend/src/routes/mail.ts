@@ -950,12 +950,14 @@ async function emptyGraphFolder(userId: string, account: EmailAccountRow, path: 
     'SELECT id, provider_message_id FROM messages WHERE account_id = $1 AND folder = $2 AND provider_message_id IS NOT NULL',
     [account.id, path],
   );
+  // One connection-metadata read for the whole folder, not one per message.
+  const immutableIds = await immutableIdsEnabled(account.provider_connection_id);
   let refused = 0;
   for (const row of rows.rows) {
     if (!row.provider_message_id) continue;
     const removed = await deleteGraphMessagePermanently({
       userId, accountId: account.id, connectionId: account.provider_connection_id,
-      config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(account.provider_connection_id), resourceId: row.id, providerMessageId: row.provider_message_id,
+      config: microsoftConfigFromEnv(), immutableIds, resourceId: row.id, providerMessageId: row.provider_message_id,
     });
     if (!removed.deleted) {
       refused += 1;
@@ -1433,6 +1435,8 @@ async function moveMessagesOverGraph(input: {
   /** Only what a move needs: the local id and the provider identity to address. */
   messages: ReadonlyArray<{ id: string; provider_message_id?: string | null }>;
   destinationPath: string;
+  /** Resolved once by a caller that loops over messages; otherwise read here once for the whole batch. */
+  immutableIds?: boolean;
 }): Promise<{ movedIds: string[]; failedIds: string[]; newUids: Record<string, string>; failures: Array<{ id: string; code: string | null }> }> {
   const movedIds: string[] = [];
   const failedIds: string[] = [];
@@ -1444,6 +1448,7 @@ async function moveMessagesOverGraph(input: {
     return { movedIds, failedIds: input.messages.map(message => message.id), newUids, failures: input.messages.map(message => ({ id: message.id, code: null })) };
   }
 
+  const immutableIds = input.immutableIds ?? await immutableIdsEnabled(input.account.provider_connection_id);
   const movedCanonicalIds = new Set<string>();
   for (const message of input.messages) {
     const identity = await resolveGraphMessageIdentity({ query }, {
@@ -1464,7 +1469,7 @@ async function moveMessagesOverGraph(input: {
       accountId: input.accountId,
       connectionId: input.account.provider_connection_id,
       config: microsoftConfigFromEnv(),
-      immutableIds: await immutableIdsEnabled(input.account.provider_connection_id),
+      immutableIds,
       resourceId: identity.canonicalMessageId,
       providerMessageId: identity.providerMessageId,
       destinationPath: input.destinationPath,
@@ -2289,6 +2294,9 @@ router.post('/messages/bulk-delete', async (req, res) => {
       // helper itself, so they must stay out of the CTE below — it re-inserts under
       // an IMAP UID the provider does not have.
       if (account.mail_transport === 'microsoft_graph') {
+        // One connection-metadata read for the whole account batch, shared by the permanent
+        // removals and every trash move below.
+        const immutableIds = account.provider_connection_id ? await immutableIdsEnabled(account.provider_connection_id) : false;
         const expungedCanonicalIds = new Set<string>();
         for (const m of toExpunge) {
           const identity = await resolveGraphMessageIdentity({ query }, {
@@ -2301,7 +2309,7 @@ router.post('/messages/bulk-delete', async (req, res) => {
           }
           const removed = await deleteGraphMessagePermanently({
             userId: sessionUserId(req), accountId, connectionId: account.provider_connection_id ?? '',
-            config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(account.provider_connection_id!), resourceId: identity.canonicalMessageId, providerMessageId: identity.providerMessageId,
+            config: microsoftConfigFromEnv(), immutableIds, resourceId: identity.canonicalMessageId, providerMessageId: identity.providerMessageId,
           });
           if (removed.deleted) {
             expungedCanonicalIds.add(identity.canonicalMessageId);
@@ -2310,7 +2318,7 @@ router.post('/messages/bulk-delete', async (req, res) => {
         }
         for (const m of toMove) {
           const moved = await moveMessagesOverGraph({
-            userId: sessionUserId(req), accountId, account, messages: [m], destinationPath: trashPath,
+            userId: sessionUserId(req), accountId, account, messages: [m], destinationPath: trashPath, immutableIds,
           });
           if (moved.movedIds.length > 0) graphTrashMoved.push({ msg: m, trashPath, newUid: null });
           else console.error(`bulk-delete: Graph did not confirm the trash move of ${m.id}`);

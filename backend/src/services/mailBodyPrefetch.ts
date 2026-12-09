@@ -23,7 +23,7 @@ export interface PrefetchMessage {
 export interface PrefetchedBody {
   html: string | null; text: string | null; attachments?: unknown[]; gmailComplete?: boolean; graphComplete?: boolean;
 }
-export type BodyPrefetchReader = (message: PrefetchMessage) => Promise<PrefetchedBody | null>;
+export type BodyPrefetchReader = (message: PrefetchMessage, immutableIds?: boolean) => Promise<PrefetchedBody | null>;
 export function bodyPrefetchEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MAIL_BODY_PREFETCH !== 'off';
 }
@@ -33,7 +33,12 @@ export function prefetchRetrySeconds(error: unknown): number {
 }
 
 /** Native body reads never invoke IMAP/SMTP or mark the provider message read. */
-export async function readNativePrefetchBody(account: PrefetchAccount, message: PrefetchMessage): Promise<PrefetchedBody | null> {
+export async function readNativePrefetchBody(
+  account: PrefetchAccount,
+  message: PrefetchMessage,
+  /** Resolved once for the whole batch by `prefetchVisibleBodies`; omitted callers resolve it here. */
+  immutableIds?: boolean,
+): Promise<PrefetchedBody | null> {
   const connectionId = account.provider_connection_id;
   if (!connectionId || !message.provider_message_id) return null; // legacy binding is resolved on demand, not guessed
   if (account.mail_transport === 'gmail_api') {
@@ -50,7 +55,7 @@ export async function readNativePrefetchBody(account: PrefetchAccount, message: 
   }
   if (account.mail_transport === 'microsoft_graph') {
     const body = await fetchGraphMessageBody({ userId: account.user_id, connectionId,
-      config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(connectionId) }, message.provider_message_id);
+      config: microsoftConfigFromEnv(), immutableIds: immutableIds ?? await immutableIdsEnabled(connectionId) }, message.provider_message_id);
     if (!body) return null;
     // Do not fetch the attachment collection speculatively: Graph can include
     // contentBytes in it. The reader obtains attachments/CID data on demand.
@@ -112,9 +117,24 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
     client.release();
   }
   try {
+    // One connection-metadata read for the whole claimed batch: the immutable-id
+    // preference cannot change between the messages of one prefetch pass.
+    let immutableIds: boolean | undefined;
+    try {
+      immutableIds = transport === 'microsoft_graph' && account.provider_connection_id && claimed.length > 0
+        ? await immutableIdsEnabled(account.provider_connection_id)
+        : undefined;
+    } catch (error) {
+      // The claim already committed, so this failure owns the same account cooldown and
+      // logging as a failed message read; otherwise the batch would be silently skipped.
+      await pool.query(`UPDATE email_accounts SET body_prefetch_after=NOW()+$3*INTERVAL '1 second' WHERE id=$1 AND user_id=$2`,
+        [account.id, account.user_id, prefetchRetrySeconds(error)]);
+      console.warn('Visible body prefetch paused:', toAppError(error).code ?? 'READ_FAILED');
+      return;
+    }
     for (const message of claimed) {
       try {
-        const body = await read(message);
+        const body = await read(message, immutableIds);
         if (!body) continue;
         const clean = (s: string | null) => s === null ? null : s.replace(/\0/g,'');
         const html = body.html ? clean(sanitizeEmail(body.html)) : null;

@@ -66,8 +66,22 @@ describe('migration integrity', () => {
       "ON domain_outbox (updated_at) WHERE status = 'done'",
     ]) expect(sql).toContain(predicate);
   });
-  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {
-    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
+  it('re-opens a completed Graph legacy binding repair when a legacy row is inserted', () => {
+    const sql = readFileSync(join(process.cwd(), 'migrations/0178_graph_legacy_repair_generation.sql'), 'utf8');
+    // A concurrent build keeps the write lock off the messages table.
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0');
+    // The partial index bounds the repair's own legacy-row lookup.
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_messages_legacy_null_provider');
+    expect(sql).toContain('ON messages (account_id)');
+    expect(sql).toContain('WHERE provider_message_id IS NULL');
+    // A late legacy insert invalidates the completion state atomically.
+    expect(sql).toContain('AFTER INSERT ON messages');
+    expect(sql).toContain("SET status = 'pending'");
+    expect(sql).toContain('checkpoint = NULL');
+    expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM/i);
+  });
+  it('rebuilds the conversation ingest failures index instead of trusting IF NOT EXISTS', () => {    const sql = readFileSync(join(process.cwd(), 'migrations/0175_repair_conversation_ingest_failures_index.sql'), 'utf8');
     // An interrupted CONCURRENTLY build leaves an INVALID index, which
     // IF NOT EXISTS keeps and which breaks ON CONFLICT with 42P10.
     expect(sql).toMatch(/DROP INDEX IF EXISTS idx_conversation_ingest_failures_unresolved_lookup/);
@@ -97,11 +111,11 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
-  it('adds ordered mail-list indexes in 0179 after 0177 without rewriting rows', () => {
+  it('adds ordered mail-list indexes in 0181 after 0180 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
-    expect(files).toContain('0179_mail_list_order_index.sql');
-    expect(files.indexOf('0179_mail_list_order_index.sql')).toBeGreaterThan(files.indexOf('0177_mail_hot_path_support_indexes.sql'));
-    const sql = readFileSync(join(process.cwd(), 'migrations/0179_mail_list_order_index.sql'), 'utf8');
+    expect(files).toContain('0181_mail_list_order_index.sql');
+    expect(files.indexOf('0181_mail_list_order_index.sql')).toBeGreaterThan(files.indexOf('0180_mail_search_predicate_indexes.sql'));
+    const sql = readFileSync(join(process.cwd(), 'migrations/0181_mail_list_order_index.sql'), 'utf8');
     expect(sql).toMatch(/^--\s*no-transaction/m);
     // Complete statements: the list index must keep its archive predicate so
     // the ordered scan cannot return archived rows the caller filters anyway.
@@ -112,6 +126,23 @@ describe('migration integrity', () => {
   ON messages (account_id, date DESC NULLS LAST, id DESC)
   WHERE is_deleted = false;`);
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
+  it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0180_mail_search_predicate_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    for (const index of [
+      'messages_to_addresses_trgm_idx',
+      'messages_cc_addresses_trgm_idx',
+      'messages_snippet_trgm_idx',
+      'messages_body_text_trgm_idx',
+      'messages_body_fts_capped_idx',
+      'messages_body_html_stripped_trgm_idx',
+    ]) expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${index}`);
+    const statements = sql.split('\n').filter(line => !line.trim().startsWith('--')).join('\n');
+    expect(statements).not.toMatch(/DROP\s|DELETE FROM|UPDATE\s+\w+|ALTER TABLE/i);
   });
 
   it('keeps historical 0002 byte-identical to upstream checkout', () => {

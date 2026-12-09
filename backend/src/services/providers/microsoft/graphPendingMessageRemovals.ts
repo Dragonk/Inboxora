@@ -359,8 +359,10 @@ export async function processGraphPendingRemovals(input: {
   config?: GraphApiOptions['config'];
   fetchImpl?: GraphApiOptions['fetchImpl'];
   limit?: number;
+  /** Resolved once by the account-level sync; omitted callers read the connection here. */
+  immutableIds?: boolean;
 }): Promise<PendingRemovalSummary> {
-  const immutableIds = await immutableIdsEnabled(input.connectionId);
+  const immutableIds = input.immutableIds ?? await immutableIdsEnabled(input.connectionId);
   const rows = await claimDue(
     input.connectionId,
     input.accountId,
