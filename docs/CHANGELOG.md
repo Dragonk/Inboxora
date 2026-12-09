@@ -21,6 +21,7 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ## [Unreleased]
 
 ### Changed
+- IMAP sync and backfill persist each FETCH page in one database transaction instead of one per message (a SAVEPOINT per message keeps a malformed row isolated instead of discarding the page). Thread ids and categories are resolved once per page, the shared upsert returns its row id directly instead of a follow-up `SELECT`, and conversation projection stays in its own transaction after the page commits. The new-mail phase fetches at most one bounded UID page per tick instead of `maxKnownUid+1:*`, and the 55-second sync deadline now closes the connection and waits for the abandoned FETCH to unwind before the mailbox lock is released. On a 20-message page this measured 148 statements / 40 transactions before and 93 / 21 after.
 - The MCP pages are code-split out of the entry bundle and the composer is no longer preloaded right after sign-in. In the measured build the JavaScript preloaded by `index.html` dropped from 3.01 MB raw / 900 KB gzip to 1.86 MB / 585 KB gzip.
 - The scheduled-mail list polls every 5 s only while the queue has active work (a row that can still change state) or its view is open; an idle or history-only queue falls back to one request per minute and a hidden tab never polls. Change events still refresh immediately.
 - Returning to the tab no longer throws away the warm mail-list snapshot: the existing socket-revival refresh revalidates it without invalidating the cache.

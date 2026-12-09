@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn() }));
 
 import { pool, query } from './db.js';
-import { ImapManager, upsertIngestedMessageRow } from './imapManager.js';
+import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, type PreparedIngestMessage } from './imapManager.js';
 import { drainMailFlagReadbacks } from './mailFlagState.js';
 import type { EmailAccountRow } from './imapManager.js';
 import { mockImapClient, mockImapManager } from '../test/imapClient.js';
@@ -26,6 +26,21 @@ const manager = mockImapManager({
 
 async function message() {
   return (await query<{ is_read: boolean; is_starred: boolean }>('SELECT is_read, is_starred FROM messages WHERE id = $1', [messageId])).rows[0];
+}
+
+function preparedEntry(uid: number | null, messageId: string, subject: string, flags: string[]): PreparedIngestMessage {
+  return {
+    msg: {},
+    parsed: {
+      uid, messageId, subject, fromName: 'Sender', fromEmail: 'sender@example.test',
+      to: [], cc: [], replyTo: [], inReplyTo: null, references: null,
+      date: new Date('2026-01-01T00:00:00Z'), snippet: '',
+      isRead: false, isStarred: false, hasAttachments: false, flags,
+      deliveryAddresses: [], senderName: null, senderEmail: null,
+    },
+    opts: { sanitizeHtml: null, textBody: null, attachments: [] },
+    msgId: messageId, inReplyTo: '', references: '', threadId: null, category: null,
+  };
 }
 
 beforeAll(async () => {
@@ -116,6 +131,48 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     expect(await message()).toEqual({ is_read: false, is_starred: false });
     expect((await query("SELECT unread_count FROM folders WHERE account_id = $1 AND path = 'INBOX'", [accountId])).rows[0].unread_count).toBe(1);
     expect((await query('SELECT message_id FROM mail_flag_readbacks WHERE message_id = $1', [messageId])).rows).toHaveLength(0);
+  });
+
+  it('applies each row of a multi-row upsert with its own flags, not the first row\'s', async () => {
+    await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject,flags)
+      VALUES ($1,400,'INBOX','<bulk400@example.test>','old 400',$2::jsonb),
+             ($1,401,'INBOX','<bulk401@example.test>','old 401',$3::jsonb)`,
+    [accountId, JSON.stringify(['\\Seen']), JSON.stringify(['\\Flagged'])]);
+    try {
+      const outcomes = await ingestPreparedMessages(account, 'INBOX', [
+        preparedEntry(400, '<bulk400@example.test>', 'new 400', ['\\Flagged']),
+        preparedEntry(401, '<bulk401@example.test>', 'new 401', ['\\Seen']),
+      ]);
+      expect(outcomes.map(outcome => Boolean(outcome.row))).toEqual([true, true]);
+      const rows = await query<{ uid: string; subject: string; flags: string[] }>(
+        'SELECT uid, subject, flags FROM messages WHERE account_id = $1 AND uid IN (400,401) ORDER BY uid', [accountId]);
+      expect(rows.rows.map(row => ({ uid: Number(row.uid), subject: row.subject, flags: row.flags }))).toEqual([
+        { uid: 400, subject: 'new 400', flags: ['\\Flagged'] },
+        { uid: 401, subject: 'new 401', flags: ['\\Seen'] },
+      ]);
+    } finally {
+      await query('DELETE FROM messages WHERE account_id = $1 AND uid IN (400,401)', [accountId]);
+    }
+  });
+
+  it('rolls back only the failing row of a page', async () => {
+    await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject)
+      VALUES ($1,410,'INBOX','<bulk410@example.test>','old 410')`, [accountId]);
+    try {
+      const outcomes = await ingestPreparedMessages(account, 'INBOX', [
+        preparedEntry(410, '<bulk410@example.test>', 'new 410', ['\\Seen']),
+        // NULL uid violates messages.uid NOT NULL: a row-level data failure.
+        preparedEntry(null, '<bulk411@example.test>', 'bad', []),
+        preparedEntry(412, '<bulk412@example.test>', 'new 412', ['\\Seen']),
+      ]);
+      expect(outcomes.map(outcome => Boolean(outcome.row))).toEqual([true, false, true]);
+      expect(outcomes[1].error).toBeTruthy();
+      const persisted = await query<{ uid: string }>(
+        'SELECT uid FROM messages WHERE account_id = $1 AND uid IN (410,412) ORDER BY uid', [accountId]);
+      expect(persisted.rows.map(row => Number(row.uid))).toEqual([410, 412]);
+    } finally {
+      await query('DELETE FROM messages WHERE account_id = $1 AND uid IN (410,412)', [accountId]);
+    }
   });
 
   it('keeps a pending durable intent protected after the 30-second window', async () => {
