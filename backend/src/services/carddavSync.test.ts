@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type QueryResult = { rows: Record<string, unknown>[] };
-type QueryParameter = string | null;
+type QueryParameter = unknown;
 type Query = (sql: string, params: QueryParameter[]) => Promise<QueryResult>;
 type AddressBook = { url: string; displayName: string };
 type AddressBookCard = { href: string; vcard: string; etag?: string | null };
@@ -40,7 +40,14 @@ vi.mock('./davCollectionLifecycle.js', async importOriginal => {
 });
 vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy }));
 vi.mock('./encryption.js', () => ({ decrypt: (value: string) => value, encrypt: (value: string) => `enc:v1:${value}` }));
+// Spy on the vCard parser while keeping its real output: an unchanged card must
+// be recognized from its stored hash/ETag before it is parsed again.
+vi.mock('../utils/vcard.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../utils/vcard.js')>();
+  return { ...actual, parseVCard: vi.fn(actual.parseVCard) };
+});
 
+import { parseVCard } from '../utils/vcard.js';
 import { parseCardavLeaseGeneration, scheduleCardavUser, startCardavScheduler, stopCardavUser, stopCardavUserSources, syncUser } from './carddavSync.js';
 
 const appleCard = 'BEGIN:VCARD\r\nVERSION:3.0\r\nUID:apple-1\r\nFN:Apple Contact\r\nPHOTO;TYPE=JPEG:YWJj\r\nX-ABDATE;TYPE=Wedding:2020-09-14\r\nX-ABDATE;TYPE=Wedding:20200914\r\nEND:VCARD\r\n';
@@ -69,7 +76,7 @@ function configureQueries(handler: Query) {
   transactionQuery.mockImplementation(handler);
 }
 
-function configureSync() {
+function configureSync(options: { storedLinks?: Array<Record<string, unknown>> } = {}) {
   const handler = async (sql: string, params?: unknown[]) => {
     if (sql.includes('SELECT config FROM user_integrations')) return { rows: [{ config: { serverUrl: 'https://dav.example', username: 'user', password: 'password' } }] };
     if (sql.includes('INSERT INTO carddav_source_sync_leases')) return { rows: [{ generation: 1 }] };
@@ -79,9 +86,14 @@ function configureSync() {
     // collection, and a real database returns the new ids.
     if (sql.includes('INSERT INTO source_connections')) return { rows: [{ id: 'source-conn-1' }] };
     if (sql.includes('INSERT INTO integration_collections')) return { rows: [{ id: 'collection-1' }] };
-    // The contact upsert returns the row it wrote — the local id a link is anchored to (DAV-04). The uid is the
+    // Stored link identity per card href, for the unchanged-card fast path.
+    if (sql.includes('FROM remote_object_links')) return { rows: options.storedLinks ?? [] };
+    // The contact upsert returns the rows it wrote, staged as parallel arrays. The uid array is the
     // third parameter, so the id is stable per card and an assertion can name it.
-    if (sql.includes('INSERT INTO contacts')) return { rows: [{ id: `contact-${String(params?.[2] ?? 'unknown')}` }] };
+    if (sql.includes('INSERT INTO contacts')) {
+      const uids = Array.isArray(params?.[2]) ? params[2] as string[] : [];
+      return { rows: uids.map(uid => ({ id: `contact-${uid}`, uid })) };
+    }
     return { rows: [] };
   };
   configureQueries(handler);
@@ -145,25 +157,41 @@ describe('remote CardDAV contact-date persistence', () => {
     await expect(syncUser('user-1')).resolves.toMatchObject({ ok: true, contactCount: 2 });
 
     const upserts = transactionQuery.mock.calls.filter(([sql]) => sql.includes('INSERT INTO contacts'));
-    expect(upserts).toHaveLength(2);
-    for (const [sql, params] of upserts) {
-      expect(sql).toContain('anniversary, contact_dates, photo_data');
-      expect(sql).toContain('$16::jsonb,$17,$18,$19,$20,$21::jsonb');
-      expect(sql).toContain('contact_dates = EXCLUDED.contact_dates');
-      expect(parseJsonParameter(params[15])).toEqual([
-        params[2] === 'apple-1' ? { label: 'Wedding', value: '2020-09-14' } : { label: 'Rencontre', value: '2019-10-19' },
-      ]);
-      expect(params[2]).toMatch(/^(apple|android)-1$/);
-      expect(params[3]).toMatch(/^BEGIN:VCARD/);
-      expect(params[4]).toMatch(/^[a-f0-9]{32}$/);
-      expect(params[16]).toBe(params[2] === 'apple-1' ? 'data:image/jpeg;base64,YWJj' : null);
-    }
+    // Both cards are staged into one set-based statement.
+    expect(upserts).toHaveLength(1);
+    const [upsertSql, upsertParams] = upserts[0];
+    expect(upsertSql).toContain('anniversary, contact_dates, photo_data');
+    expect(upsertSql).toContain('FROM unnest');
+    expect(upsertSql).toContain('contact_dates = EXCLUDED.contact_dates');
+    expect((upsertParams[15] as string[]).map(parseJsonParameter)).toEqual([
+      [{ label: 'Wedding', value: '2020-09-14' }],
+      [{ label: 'Rencontre', value: '2019-10-19' }],
+    ]);
+    expect(upsertParams[2]).toEqual(['apple-1', 'android-1']);
+    for (const vcard of upsertParams[3] as string[]) expect(vcard).toMatch(/^BEGIN:VCARD/);
+    for (const etag of upsertParams[4] as string[]) expect(etag).toMatch(/^[a-f0-9]{32}$/);
+    expect(upsertParams[16]).toEqual(['data:image/jpeg;base64,YWJj', null]);
+
+    // The staged rows are exactly what the old per-card loop wrote, field by field.
+    const staged = (upsertParams[2] as string[]).map((uid, index) => ({
+      uid,
+      vcard: (upsertParams[3] as string[])[index],
+      etag: (upsertParams[4] as string[])[index],
+      displayName: (upsertParams[5] as string[])[index],
+      contactDates: parseJsonParameter((upsertParams[15] as string[])[index]),
+      photoData: (upsertParams[16] as string[])[index],
+    }));
+    expect(staged).toEqual([
+      { uid: 'apple-1', vcard: appleCard, etag: crypto.createHash('md5').update(appleCard).digest('hex'), displayName: 'Apple Contact', contactDates: [{ label: 'Wedding', value: '2020-09-14' }], photoData: 'data:image/jpeg;base64,YWJj' },
+      { uid: 'android-1', vcard: androidCard, etag: crypto.createHash('md5').update(androidCard).digest('hex'), displayName: 'Android Contact', contactDates: [{ label: 'Rencontre', value: '2019-10-19' }], photoData: null },
+    ]);
 
     query.mockClear();
     transactionQuery.mockClear();
     await expect(syncUser('user-1')).resolves.toMatchObject({ ok: true, contactCount: 2 });
     const secondUpserts = transactionQuery.mock.calls.filter(([sql]) => sql.includes('INSERT INTO contacts'));
-    expect(secondUpserts.map(([, params]) => params[15])).toEqual(upserts.map(([, params]) => params[15]));
+    expect(secondUpserts).toHaveLength(1);
+    expect(secondUpserts[0][1][15]).toEqual(upsertParams[15]);
   });
 
   it.each([
@@ -225,19 +253,18 @@ describe('remote CardDAV contact-date persistence', () => {
     await expect(syncUser('user-1')).resolves.toMatchObject({ ok: true, contactCount: 2 });
 
     const links = transactionQuery.mock.calls.filter(([sql]) => sql.includes('INSERT INTO remote_object_links'));
-    expect(links).toHaveLength(2);
-    // The INSERT's parameters are user, collection, local id, collection remote id, uid, href, etag.
-    const params = links.map(([, values]) => values as unknown[]);
-    expect(params.map(row => row[4])).toEqual(['apple-1', 'android-1']);
-    for (const row of params) {
-      expect(row[0]).toBe('user-1');
-      expect(row[1]).toBe('collection-1');
-      expect(row[2]).toMatch(/^contact-/);
-      expect(row[3]).toBe('https://dav.example/contacts');
-      expect(row[5]).toMatch(/\.vcf$/);
-      // The ETag the source issued travels with the card, so a write-back can present it as a precondition.
-      expect(row[6]).toBe(row[5] === '/apple.vcf' ? '"etag-apple"' : '"etag-android"');
-    }
+    // Both cards' links are written by one set-based statement.
+    expect(links).toHaveLength(1);
+    const [linkSql, linkParams] = links[0];
+    expect(linkSql).toContain('FROM unnest');
+    expect(linkParams[0]).toBe('user-1');
+    expect(linkParams[1]).toBe('collection-1');
+    expect(linkParams[2]).toBe('https://dav.example/contacts');
+    expect(linkParams[3]).toEqual(['contact-apple-1', 'contact-android-1']);
+    expect(linkParams[4]).toEqual(['apple-1', 'android-1']);
+    expect(linkParams[5]).toEqual(['/apple.vcf', '/android.vcf']);
+    // The ETag the source issued travels with the card, so a write-back can present it as a precondition.
+    expect(linkParams[6]).toEqual(['"etag-apple"', '"etag-android"']);
 
     const retire = transactionQuery.mock.calls.find(([sql]) => sql.includes("status = 'deleted', local_id = NULL"));
     expect(retire, 'links of cards that left the snapshot are not retired').toBeDefined();
@@ -283,7 +310,26 @@ describe('remote CardDAV contact-date persistence', () => {
     expect(transactionQuery.mock.calls.some(([sql]) => sql.includes('UPDATE contacts SET'))).toBe(false);
     const upserts = transactionQuery.mock.calls.filter(([sql]) => sql.includes('INSERT INTO contacts'));
     expect(upserts).toHaveLength(1);
-    expect(upserts[0]?.[1][2]).toBe('apple-1');
+    expect((upserts[0]?.[1] as unknown[])[2]).toEqual(['apple-1']);
+  });
+
+  it('skips parsing and upserting cards whose stored content and ETag are unchanged', async () => {
+    configureSync({ storedLinks: [
+      { uid: 'apple-1', local_id: 'contact-apple-1', href: '/apple.vcf', remote_version: '"etag-apple"', contact_etag: crypto.createHash('md5').update(appleCard).digest('hex'), primary_email: null },
+      { uid: 'android-1', local_id: 'contact-android-1', href: '/android.vcf', remote_version: '"etag-android"', contact_etag: crypto.createHash('md5').update(androidCard).digest('hex'), primary_email: null },
+    ] });
+    vi.mocked(parseVCard).mockClear();
+
+    await expect(syncUser('user-1')).resolves.toMatchObject({ ok: true, contactCount: 2 });
+
+    expect(parseVCard).not.toHaveBeenCalled();
+    expect(transactionQuery.mock.calls.some(([sql]) => sql.includes('INSERT INTO contacts'))).toBe(false);
+    expect(transactionQuery.mock.calls.some(([sql]) => sql.includes('INSERT INTO remote_object_links'))).toBe(false);
+    // The unchanged cards stay in the snapshot, so they are not deleted or retired.
+    const deletion = transactionQuery.mock.calls.find(([sql]) => sql.includes('DELETE FROM contacts'));
+    expect(deletion?.[1]).toEqual(['book-1', ['apple-1', 'android-1']]);
+    const retire = transactionQuery.mock.calls.find(([sql]) => sql.includes("status = 'deleted', local_id = NULL"));
+    expect(retire?.[1]).toEqual(['collection-1', ['apple-1', 'android-1']]);
   });
 
   it.each([
