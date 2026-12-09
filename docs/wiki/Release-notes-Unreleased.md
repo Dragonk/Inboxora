@@ -7,6 +7,55 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Gmail history deltas resume in bounded pages
+
+A Gmail incremental sync used to read the whole history feed before applying
+anything. If the feed had more pages than one run reads, or named more than
+1,000 threads, the cursor was discarded and the next run rebuilt the mailbox
+from a full baseline; one transient 429/5xx on a thread (or on a fenced page
+apply) aborted the run and lost every thread fetched so far. Both are normal
+after a vacation, an outage or a bulk import, and the rebuild is the expensive
+path.
+
+The delta now keeps its own page checkpoint (`pageToken`, `startHistoryId`,
+`nextHistoryId` and the thread ids already applied on that page) in the sync
+state, and applies it in bounded chunks across runs. The sync cursor stays at
+the delta's start history id until every page has been applied; only the final
+page transaction writes the new cursor. Each page applies its threads, its
+deletion evidence and the checkpoint in one fenced transaction, with a
+SAVEPOINT per thread, and the conversation projection still runs after the
+commit. Gmail reads are retried with exponential backoff and jitter, honouring
+`Retry-After` when Gmail sends one.
+
+If a thread keeps failing after its retries, the delta is parked: the
+checkpoint records the thread id, the sync state records the error, and the
+next run rebuilds from a reconciling baseline instead of silently skipping the
+thread. An expired history id or page token (404/410, or a rejected page
+token) still falls back to the baseline in the same run, and the final
+reconciliation still runs only after a complete baseline generation.
+
+### Known safe limitations
+
+- A page is the checkpoint granularity. A run that stops in the middle of a
+  page re-reads that page and skips the threads recorded as applied, so only
+  the unfinished threads are repeated.
+- A parked thread is not retried directly; the baseline reconciles the mailbox
+  and captures a fresh history id.
+
+### Validation
+
+- `gmailMailSync.historyResume.test.ts` covers the checkpoint shape, the retry
+  policy (exponential delay, jitter, `Retry-After`, give-up, no retry for a
+  404) and the page apply order (threads, then deletions, then checkpoint; a
+  failing thread recorded without discarding the others; deletions held until
+  the page is settled).
+- `gmailMailSync.integration.test.ts` on PostgreSQL 16 proves that a two-page
+  delta resumes from page 2 without re-fetching page 1 and without advancing
+  the cursor early, that a 429 on one thread is retried while the page still
+  applies, that a permanently failing thread stops the cursor and records the
+  parked state (forcing a baseline on the next run), and that a page's
+  deletion is applied only with the checkpoint that completes the page.
+
 ## Mail list paging without a per-page count
 
 The message list no longer runs an exact `COUNT(*)` over the mailbox on every

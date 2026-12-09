@@ -737,6 +737,16 @@ async function recordGmailMessageLabels(
   );
 }
 
+/** Per-thread projection totals, plus the rows the post-commit hooks need. */
+export interface GmailThreadApplyTotals {
+  created: number;
+  updated: number;
+  deleted: number;
+  skipped: number;
+  rowIds: string[];
+  insertedRowIds: string[];
+}
+
 /**
  * Apply one whole thread.
  *
@@ -750,7 +760,7 @@ export async function applyGmailThread(
   context: GmailMessageContext,
   thread: GmailThread,
   seenProviderIds?: Set<string>,
-): Promise<{ created: number; updated: number; deleted: number; skipped: number; rowIds: string[]; insertedRowIds: string[] }> {
+): Promise<GmailThreadApplyTotals> {
   const totals = { created: 0, updated: 0, deleted: 0, skipped: 0, rowIds: [] as string[], insertedRowIds: [] as string[] };
   for (const message of thread.messages ?? []) {
     const local = localMessageForGmailMessage(message, {
@@ -1039,6 +1049,8 @@ export async function syncGmailMailMessagesForAccount(input: {
    * without a mailbox of a thousand threads.
    */
   maxThreadsPerRun?: number;
+  /** Retry policy for Gmail reads; injectable so tests are fast and deterministic. */
+  retry?: GmailRetryOptions;
 }): Promise<GmailMailMessageSyncResult> {
   const accountResult = await query<ConversationAccountRow>(
     "SELECT id, user_id, imap_host, mail_transport FROM email_accounts WHERE id = $1 AND user_id = $2 AND enabled = true AND mail_transport = 'gmail_api'",
@@ -1163,6 +1175,7 @@ export async function syncGmailMailMessagesForAccount(input: {
   };
 
   const maxThreadsPerRun = input.maxThreadsPerRun ?? GMAIL_MAX_THREADS_PER_RUN;
+  const retry = input.retry ?? {};
   const state = await withTransaction(client => readSyncState(client, syncStateId));
   let cursor = state?.cursor ?? null;
   let pageCheckpoint = state?.pageCheckpoint ?? null;
@@ -1171,18 +1184,75 @@ export async function syncGmailMailMessagesForAccount(input: {
   let incomplete = false;
   let fullSync = cursor === null;
 
+  /**
+   * The history position is written in the same transaction as the page it
+   * describes. The cursor is only ever set here when the last page is settled;
+   * every earlier page keeps it at the delta's start.
+   */
+  const writeHistoryCheckpoint = async (client: PoolClient, checkpoint: {
+    startHistoryId: string;
+    pageToken: string | null;
+    nextHistoryId: string | null;
+    appliedThreadIds: readonly string[];
+    failure: GmailHistoryFailure | null;
+    complete: boolean;
+  }): Promise<void> => {
+    const saved = await commitSyncCheckpoint(client, {
+      syncStateId,
+      generation: lease.generation,
+      ...(checkpoint.complete
+        ? {
+            ...(checkpoint.nextHistoryId !== null ? { cursor: checkpoint.nextHistoryId } : {}),
+            clearPageCheckpoint: true,
+            lastErrorCode: null,
+          }
+        : {
+            pageCheckpoint: JSON.stringify({
+              kind: 'history',
+              startHistoryId: checkpoint.startHistoryId,
+              pageToken: checkpoint.pageToken,
+              nextHistoryId: checkpoint.nextHistoryId,
+              appliedThreadIds: [...checkpoint.appliedThreadIds],
+              failedThreadId: checkpoint.failure?.threadId ?? null,
+              forceBaseline: checkpoint.failure !== null,
+            } satisfies GmailHistoryCheckpoint),
+            lastErrorCode: checkpoint.failure?.code ?? null,
+          }),
+    });
+    if (!saved) throw new SyncLeaseLostError();
+  };
+
   try {
+    // A previous run parked the delta on a thread it could not apply. Rebuild from
+    // the baseline (which reconciles) instead of resuming past it.
+    const parked = parseGmailHistoryCheckpoint(pageCheckpoint);
+    if (mode === 'incremental' && parked?.forceBaseline) {
+      console.warn(`Gmail history delta parked at thread ${parked.failedThreadId ?? 'unknown'}; rebuilding from a baseline`);
+      cursor = null;
+      pageCheckpoint = null;
+      mode = 'baseline';
+      fullSync = true;
+    }
+
     if (mode === 'incremental' && cursor !== null) {
-      const applied = await runIncremental(api, context, account, cursor, totals, renew, fenced, maxThreadsPerRun, (rowIds, _labelPath, notifyRowIds) => afterIngest(rowIds, 'INBOX', notifyRowIds));
-      if (applied === 'expired') {
-        // Gmail answered `404` for the stored history id: it has aged out. A baseline
-        // is the only honest recovery, and it reconciles.
+      const applied = await runIncremental(
+        api, context, account, cursor, pageCheckpoint, totals, renew, fenced, maxThreadsPerRun,
+        (rowIds, _labelPath, notifyRowIds) => afterIngest(rowIds, 'INBOX', notifyRowIds),
+        retry, writeHistoryCheckpoint,
+      );
+      if (applied.kind === 'rebuild') {
+        // Gmail answered `404`/`410` for the stored history id (or rejected its page
+        // token): it has aged out. A baseline is the only honest recovery, and it reconciles.
         cursor = null;
         pageCheckpoint = null;
         mode = 'baseline';
         fullSync = true;
-      } else {
+      } else if (applied.kind === 'complete') {
         cursor = applied.cursor;
+      } else {
+        // Parked on a failing thread, out of budget or out of pages: the page
+        // checkpoint is durable, so the next run continues instead of rebuilding.
+        incomplete = true;
       }
     }
 
@@ -1220,78 +1290,333 @@ export async function syncGmailMailMessagesForAccount(input: {
 }
 
 /**
- * Read the history feed and apply every changed thread.
+ * Where one history feed stands, durably.
  *
- * `'expired'` means the stored cursor is unusable and the caller must rebuild. A
- * feed that names more threads than one run may read is treated the same way: it is
- * cheaper and safer to rebuild a bounded, resumable baseline than to apply an
- * unbounded delta.
+ * The sync cursor is deliberately not the page position. It stays at
+ * `startHistoryId` until every page has been applied, so a cursor can never skip a
+ * page that was only read; this checkpoint carries the page position instead. A
+ * run that stops for its budget, a transient provider error or a restart resumes
+ * the same delta from here rather than discarding it and rebuilding the mailbox.
+ */
+export interface GmailHistoryCheckpoint {
+  kind: 'history';
+  /** The cursor the delta started from; only valid while the sync cursor still equals it. */
+  startHistoryId: string;
+  /** The page to read next: the following page when the current one is settled, else the current page's token. */
+  pageToken: string | null;
+  /** Latest mailbox history id read from the feed; stored in the cursor only when every page is applied. */
+  nextHistoryId: string | null;
+  /** Threads of the page at `pageToken` already applied (a partially applied page re-reads only the rest). */
+  appliedThreadIds: string[];
+  /** A thread that exhausted its retries; the delta may not advance past it. */
+  failedThreadId: string | null;
+  /** The next run must rebuild from a reconciling baseline instead of resuming this delta. */
+  forceBaseline: boolean;
+}
+
+/** Parse a history checkpoint. A baseline checkpoint (or any other shape) is not one. */
+export function parseGmailHistoryCheckpoint(raw: string | null): GmailHistoryCheckpoint | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const candidate = parsed as Record<string, unknown>;
+    if (candidate.kind !== 'history' || typeof candidate.startHistoryId !== 'string' || !candidate.startHistoryId) return null;
+    return {
+      kind: 'history',
+      startHistoryId: candidate.startHistoryId,
+      pageToken: typeof candidate.pageToken === 'string' ? candidate.pageToken : null,
+      nextHistoryId: typeof candidate.nextHistoryId === 'string' ? candidate.nextHistoryId : null,
+      appliedThreadIds: Array.isArray(candidate.appliedThreadIds)
+        ? candidate.appliedThreadIds.filter((id): id is string => typeof id === 'string')
+        : [],
+      failedThreadId: typeof candidate.failedThreadId === 'string' ? candidate.failedThreadId : null,
+      forceBaseline: candidate.forceBaseline === true,
+    };
+  } catch {
+    // A checkpoint written by another version is not a reason to fail the sync.
+    return null;
+  }
+}
+
+/** Retry policy for provider calls. Injectable so tests stay fast and deterministic. */
+export interface GmailRetryOptions {
+  /** Total tries including the first. */
+  attempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** Uniform [0,1) source for the jitter. */
+  random?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Override the retryable classification (e.g. for a transient database error around an apply). */
+  retryable?: (error: unknown) => boolean;
+  onRetry?: (error: unknown, retry: number, delayMs: number) => void;
+}
+
+/**
+ * Whether a Gmail call is worth repeating.
+ *
+ * Only errors the provider itself classifies as retryable (429 and 5xx) and the
+ * transport's own network/timeout failures are retried. A request that was
+ * aborted by its caller, an authorization failure and a 404 are answers, not
+ * hiccups: repeating them only delays the recovery the caller must perform.
+ */
+export function isRetryableGmailError(error: unknown): boolean {
+  if (error instanceof GoogleApiError) return error.retryable;
+  if (error instanceof ProviderAuthError || error instanceof SyncLeaseLostError) return false;
+  if (error instanceof Error) return error.name === 'TypeError' || error.name === 'TimeoutError';
+  return false;
+}
+
+/**
+ * Run one provider operation with exponential backoff and jitter.
+ *
+ * The delay doubles per retry (capped), honours Gmail's `Retry-After` hint when it
+ * is larger, and spreads half of the delay randomly so many accounts throttled at
+ * once do not retry in lockstep.
+ */
+export async function retryGmailRequest<T>(operation: () => Promise<T>, options: GmailRetryOptions = {}): Promise<T> {
+  const attempts = Math.max(1, options.attempts ?? 4);
+  const baseDelay = Math.max(1, options.baseDelayMs ?? 500);
+  const maxDelay = Math.max(baseDelay, options.maxDelayMs ?? 15_000);
+  const random = options.random ?? Math.random;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const retryable = options.retryable ?? isRetryableGmailError;
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= attempts || !retryable(error)) throw error;
+      const exponential = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
+      const hinted = error instanceof GoogleApiError && error.retryAfterSeconds
+        ? error.retryAfterSeconds * 1000
+        : 0;
+      const target = Math.min(maxDelay, Math.max(exponential, hinted));
+      // Half fixed, half jitter.
+      const delayMs = Math.round(target / 2 + (target / 2) * random());
+      options.onRetry?.(error, attempt, delayMs);
+      await sleep(delayMs);
+    }
+  }
+}
+
+/** PostgreSQL errors that mean the transaction lost a race and may simply be replayed. */
+function isTransientDatabaseError(error: unknown): boolean {
+  const code = toAppError(error).code;
+  return code === '40001' || code === '40P01';
+}
+
+/** The stable code recorded when a thread cannot be applied. */
+export function gmailFailureCode(error: unknown): string {
+  if (error instanceof GoogleApiError || error instanceof ProviderAuthError || error instanceof SyncLeaseLostError) return error.code;
+  return toAppError(error).code ?? 'INTERNAL_ERROR';
+}
+
+/** A thread the delta could not settle; recorded so it is never skipped silently. */
+export interface GmailHistoryFailure {
+  threadId: string;
+  code: string;
+}
+
+/**
+ * Apply one fetched history page inside the caller's fenced transaction.
+ *
+ * Threads are applied through their own savepoint, so a failure of one keeps the
+ * others' work. Deletion evidence is applied only once every thread the page named
+ * is settled, and the checkpoint is written last, in the same transaction: a
+ * committed checkpoint always describes applied data, and a rolled-back page
+ * always re-runs from the checkpoint before it.
+ */
+export async function applyGmailHistoryPage(input: {
+  /** Every thread id the page named, applied or not. */
+  pageThreadIds: readonly string[];
+  /** Fetched threads still to apply, in provider order. */
+  threads: readonly GmailThread[];
+  deletedMessageIds: readonly string[];
+  /** Threads already settled before this chunk (an earlier run, or a thread Gmail answered 404 for). */
+  appliedThreadIds: readonly string[];
+  /** A thread that could not be fetched; recorded without being skipped. */
+  fetchFailure?: GmailHistoryFailure | null;
+  applyThread: (thread: GmailThread) => Promise<GmailThreadApplyTotals>;
+  deleteMessages: (providerMessageIds: readonly string[]) => Promise<number>;
+  writeCheckpoint: (outcome: {
+    appliedThreadIds: string[];
+    failure: GmailHistoryFailure | null;
+    pageSettled: boolean;
+  }) => Promise<void>;
+}): Promise<GmailThreadApplyTotals & {
+  appliedThreadIds: string[];
+  failure: GmailHistoryFailure | null;
+  pageSettled: boolean;
+}> {
+  const totals: GmailThreadApplyTotals = { created: 0, updated: 0, deleted: 0, skipped: 0, rowIds: [], insertedRowIds: [] };
+  const applied = new Set(input.appliedThreadIds);
+  let failure: GmailHistoryFailure | null = null;
+
+  for (const thread of input.threads) {
+    try {
+      const result = await input.applyThread(thread);
+      applied.add(thread.id);
+      totals.created += result.created;
+      totals.updated += result.updated;
+      totals.deleted += result.deleted;
+      totals.skipped += result.skipped;
+      totals.rowIds.push(...result.rowIds);
+      totals.insertedRowIds.push(...result.insertedRowIds);
+    } catch (error) {
+      failure = { threadId: thread.id, code: gmailFailureCode(error) };
+      break;
+    }
+  }
+  failure ??= input.fetchFailure ?? null;
+
+  const pageSettled = failure === null && input.pageThreadIds.every(threadId => applied.has(threadId));
+  if (pageSettled && input.deletedMessageIds.length > 0) {
+    totals.deleted += await input.deleteMessages(input.deletedMessageIds);
+  }
+  await input.writeCheckpoint({ appliedThreadIds: [...applied], failure, pageSettled });
+  return { ...totals, appliedThreadIds: [...applied], failure, pageSettled };
+}
+
+/** What one run of the history feed achieved. */
+export type GmailHistoryOutcome =
+  | { kind: 'complete'; cursor: string }
+  | { kind: 'incomplete' }
+  | { kind: 'rebuild'; reason: 'expired' }
+  | { kind: 'parked'; failedThreadId: string; errorCode: string };
+
+/**
+ * Read the history feed and apply it in resumable, bounded chunks.
+ *
+ * Every page is applied and checkpointed together, and the cursor is left at the
+ * delta's start until the last page has committed. `'rebuild'` means the stored
+ * cursor (or its page token) is unusable and the caller must reconcile from a
+ * baseline; `'parked'` means a thread could not be applied and the delta must not
+ * advance past it.
  */
 async function runIncremental(
   api: GoogleApiOptions,
   context: GmailMessageContext,
   account: ConversationAccountRow,
   cursor: string,
+  pageCheckpoint: string | null,
   totals: MessageTotals,
   renew: () => Promise<void>,
   fenced: <T>(run: (client: PoolClient) => Promise<T>) => Promise<T>,
   maxThreadsPerRun: number,
   afterIngest: (rowIds: readonly string[], labelPath: string, notifyRowIds?: readonly string[]) => Promise<void>,
-): Promise<{ cursor: string } | 'expired'> {
-  const threadIds = new Set<string>();
-  const deletedMessageIds = new Set<string>();
-  let pageToken: string | null = null;
-  let nextHistoryId: string | null = null;
-  let historyComplete = false;
+  retry: GmailRetryOptions,
+  writeCheckpoint: (client: PoolClient, checkpoint: {
+    startHistoryId: string;
+    pageToken: string | null;
+    nextHistoryId: string | null;
+    appliedThreadIds: readonly string[];
+    failure: GmailHistoryFailure | null;
+    complete: boolean;
+  }) => Promise<void>,
+): Promise<GmailHistoryOutcome> {
+  const resumed = parseGmailHistoryCheckpoint(pageCheckpoint);
+  // A checkpoint from another cursor is stale: the delta it describes no longer exists.
+  const checkpoint = resumed && resumed.startHistoryId === cursor ? resumed : null;
+  let pageToken: string | null = checkpoint?.pageToken ?? null;
+  let appliedThreadIds = new Set(checkpoint?.appliedThreadIds ?? []);
+  let nextHistoryId: string | null = checkpoint?.nextHistoryId ?? null;
+  let budget = maxThreadsPerRun;
+  let fetchedSinceRenew = 0;
 
-  for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+  for (let pagesRead = 0; pagesRead < MAX_HISTORY_PAGES; pagesRead++) {
     let fetched;
     try {
-      fetched = await fetchGmailHistoryPage(api, { startHistoryId: cursor, pageToken });
+      fetched = await retryGmailRequest(() => fetchGmailHistoryPage(api, { startHistoryId: cursor, pageToken }), retry);
     } catch (caught) {
-      // Gmail answers `404` for a history id that has aged out; the local classifier
-      // calls that `RESOURCE_NOT_FOUND`, and `410` is the shape the domain already
-      // uses for "cursor invalid". Both mean the same thing to this caller.
-      if (caught instanceof GoogleApiError && (caught.code === 'RESOURCE_NOT_FOUND' || caught.code === 'INVALID_SYNC_CURSOR')) {
-        return 'expired';
+      // Gmail answers `404` for a history id that has aged out (and for a stale
+      // page token); the local classifier calls that `RESOURCE_NOT_FOUND`, `410`
+      // is `INVALID_SYNC_CURSOR`, and a rejected page token is a 400. All of them
+      // mean the same thing here: the delta cannot be continued.
+      if (caught instanceof GoogleApiError && (caught.code === 'RESOURCE_NOT_FOUND' || caught.code === 'INVALID_SYNC_CURSOR' || caught.status === 400)) {
+        return { kind: 'rebuild', reason: 'expired' };
       }
       throw caught;
     }
     const changes = gmailHistoryChanges(fetched.history ?? []);
-    for (const threadId of changes.threadIds) threadIds.add(threadId);
-    for (const messageId of changes.deletedMessageIds) deletedMessageIds.add(messageId);
     if (fetched.historyId) nextHistoryId = fetched.historyId;
-    pageToken = fetched.nextPageToken ?? null;
-    if (!pageToken) { historyComplete = true; break; }
-    await renew();
-  }
+    const nextPageToken = fetched.nextPageToken ?? null;
 
-  // The feed had more pages than one run may read. The cursor must not advance to the last page's history id:
-  // that would skip every change on the remaining pages for ever, silently (SYNC-06). The end of the loop is
-  // decided by `pageToken` alone, not by the number of distinct threads — many pages can describe few threads.
-  // Rebuilding from a baseline is the safe answer: it reconciles and captures a fresh history id.
-  if (!historyComplete) return 'expired';
+    // Fetch what this run can afford. A thread that keeps failing transiently is
+    // left pending: the checkpoint below keeps the page, so the next run retries it
+    // instead of the delta being thrown away.
+    const threads: GmailThread[] = [];
+    let fetchFailure: GmailHistoryFailure | null = null;
+    for (const threadId of changes.threadIds) {
+      if (appliedThreadIds.has(threadId)) continue;
+      if (budget <= 0) break;
+      try {
+        const thread = await retryGmailRequest(() => fetchGmailThread(api, threadId), retry);
+        budget -= 1;
+        fetchedSinceRenew += 1;
+        if (thread) threads.push(thread);
+        // A 404 thread is settled: Gmail no longer has it and a re-read cannot change that.
+        else appliedThreadIds.add(threadId);
+      } catch (caught) {
+        // Retries are exhausted: a transient error leaves the thread pending for the
+        // next run, a permanent one parks the delta for a reconciling baseline.
+        if (!isRetryableGmailError(caught)) fetchFailure = { threadId, code: gmailFailureCode(caught) };
+        break;
+      }
+      if (fetchedSinceRenew >= 25) {
+        fetchedSinceRenew = 0;
+        await renew();
+      }
+    }
 
-  // Not a bounded delta: rebuild instead of applying an unbounded page of changes.
-  if (threadIds.size > maxThreadsPerRun) return 'expired';
+    const applied = await retryGmailRequest(() => fenced(async client => {
+      let savepoint = 0;
+      return applyGmailHistoryPage({
+        pageThreadIds: changes.threadIds,
+        threads,
+        deletedMessageIds: changes.deletedMessageIds,
+        appliedThreadIds: [...appliedThreadIds],
+        fetchFailure,
+        applyThread: thread => withSavepoint(client, `gmail_history_${savepoint++}`, () => applyGmailThread(client, context, thread)),
+        deleteMessages: providerMessageIds => deleteGmailMessagesByProviderId(client, context.accountId, providerMessageIds),
+        writeCheckpoint: async outcome => {
+          await writeCheckpoint(client, {
+            startHistoryId: cursor,
+            // Resume at the next page only when this one is settled; otherwise re-read this one.
+            pageToken: outcome.pageSettled ? nextPageToken : pageToken,
+            nextHistoryId,
+            appliedThreadIds: outcome.pageSettled ? [] : outcome.appliedThreadIds,
+            failure: outcome.failure,
+            complete: outcome.pageSettled && nextPageToken === null,
+          });
+        },
+      });
+    }), { ...retry, retryable: error => isRetryableGmailError(error) || isTransientDatabaseError(error), attempts: retry.attempts ?? 3 });
 
-  for (const threadId of threadIds) {
-    const thread = await fetchGmailThread(api, threadId);
-    if (!thread) continue;
-    const applied = await fenced(client => applyGmailThread(client, context, thread));
     await persistConversations(applied.rowIds, account);
     await afterIngest(applied.rowIds, 'INBOX', applied.insertedRowIds);
     addTotals(totals, applied);
-  }
 
-  if (deletedMessageIds.size > 0) {
-    const deleted = await fenced(client => deleteGmailMessagesByProviderId(client, context.accountId, [...deletedMessageIds]));
-    totals.deleted += deleted;
-    if (deleted) publishMailStateChanged({ userId: api.userId, accountId: context.accountId });
+    if (applied.failure) {
+      // Never skip it while advancing: the checkpoint keeps the failing page and
+      // asks the next run to rebuild with reconciliation instead.
+      console.error(`Gmail history delta stopped at thread ${applied.failure.threadId}: ${applied.failure.code}`);
+      return { kind: 'parked', failedThreadId: applied.failure.threadId, errorCode: applied.failure.code };
+    }
+    if (applied.pageSettled && nextPageToken === null) {
+      return { kind: 'complete', cursor: nextHistoryId ?? cursor };
+    }
+    if (!applied.pageSettled || budget <= 0) {
+      // The page is checkpointed (settled or partial) and the next run continues it.
+      return { kind: 'incomplete' };
+    }
+    // The page is settled and the feed has more: continue from the checkpointed token.
+    pageToken = nextPageToken;
+    appliedThreadIds = new Set();
+    await renew();
   }
-
-  await renew();
-  return { cursor: nextHistoryId ?? cursor };
+  return { kind: 'incomplete' };
 }
 
 /**

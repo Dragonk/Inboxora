@@ -896,13 +896,173 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     expect(rows[0]?.provider_labels).toEqual(['UNREAD', 'Label_1']);
   });
 
-  it('rebuilds instead of advancing the cursor when the history feed had more pages than one run reads', async () => {
-    // SYNC-06: the history loop is capped. Leaving the cap with a page token still set means the feed was not
-    // read to its end, and returning the last page's history id would skip every change on the remaining pages
-    // for ever. Many pages can describe the same few threads, so the unique-thread guard cannot detect this.
+  it('resumes a two-page history delta from page 2 without re-fetching page 1 or advancing the cursor early', async () => {
+    // C4: a feed larger than one run's budget is a normal situation (vacation, outage, bulk
+    // import). The page position is checkpointed, the cursor stays at the delta's start until
+    // the last page commits, and the next run continues instead of rebuilding the mailbox.
     const connectionId = await seedConnection();
     await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
+          ? { messages: [{ id: 'm1', threadId: 't1' }] }
+          : { messages: [] }) },
+        { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX'])] }) },
+      ]).fetchImpl,
+    });
 
+    // One thread is the run's whole budget, so page 1 settles and the run stops before page 2.
+    const first = fakeGmail([
+      { match: /\/history$/, handle: url => {
+        expect(url.searchParams.get('startHistoryId')).toBe('1000');
+        expect(url.searchParams.get('pageToken')).toBeNull();
+        return json({
+          history: [{ id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] }],
+          historyId: '1001',
+          nextPageToken: 'page-2',
+        });
+      } },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD'])] }) },
+    ]);
+    const paused = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: first.fetchImpl, maxThreadsPerRun: 1,
+    });
+    expect(paused).toMatchObject({ mode: 'incremental', incomplete: true, cursor: '1000' });
+
+    const pausedState = await autocommit(client => client.query<{ cursor: string | null; page_checkpoint: string | null; last_error_code: string | null }>(
+      `SELECT cursor, page_checkpoint, last_error_code FROM sync_states
+        WHERE user_id = $1 AND account_id = $2 AND feature = 'mail' AND coverage = 'history'`,
+      [USER_ID, ACCOUNT_ID],
+    ));
+    expect(pausedState.rows[0]?.cursor).toBe('1000');
+    expect(pausedState.rows[0]?.last_error_code).toBeNull();
+    expect(JSON.parse(pausedState.rows[0]?.page_checkpoint ?? '{}')).toMatchObject({
+      kind: 'history', startHistoryId: '1000', pageToken: 'page-2', appliedThreadIds: [],
+    });
+
+    // Page 2 only: an accidental page-1 fetch fails the run through the unmatched route.
+    const second = fakeGmail([
+      { match: /\/history$/, handle: url => {
+        expect(url.searchParams.get('pageToken')).toBe('page-2');
+        expect(url.searchParams.get('startHistoryId')).toBe('1000');
+        return json({
+          history: [{ id: '1002', messagesAdded: [{ message: { id: 'm2', threadId: 't2' } }] }],
+          historyId: '1002',
+        });
+      } },
+      { match: /\/threads\/t2$/, handle: () => json({ id: 't2', messages: [message('m2', 't2', ['INBOX'])] }) },
+    ]);
+    const resumed = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: second.fetchImpl,
+    });
+    expect(resumed).toMatchObject({ mode: 'incremental', incomplete: false, cursor: '1002' });
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['m1', 'm2']);
+  });
+
+  it('retries a transient Gmail error on one thread and still applies the page', async () => {
+    // C5: one 429 used to abort the run and lose every fetched thread of the page.
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
+          ? { messages: [{ id: 'm1', threadId: 't1' }] }
+          : { messages: [] }) },
+        { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX'])] }) },
+      ]).fetchImpl,
+    });
+
+    let attempts = 0;
+    const provider = fakeGmail([
+      { match: /\/history$/, handle: () => json({
+        history: [
+          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1002', messagesAdded: [{ message: { id: 'm2', threadId: 't2' } }] },
+        ],
+        historyId: '1002',
+      }) },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD'])] }) },
+      { match: /\/threads\/t2$/, handle: () => {
+        attempts += 1;
+        if (attempts === 1) return json({ error: { code: 429, message: 'Rate limit', status: 'RESOURCE_EXHAUSTED' } }, 429);
+        return json({ id: 't2', messages: [message('m2', 't2', ['INBOX'])] });
+      } },
+    ]);
+    const result = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl,
+      retry: { sleep: async () => {}, random: () => 0.5 },
+    });
+
+    expect(result).toMatchObject({ mode: 'incremental', incomplete: false, cursor: '1002' });
+    expect(attempts).toBe(2);
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['m1', 'm2']);
+  });
+
+  it('stops the cursor and records a permanently failing thread instead of skipping it', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
+          ? { messages: [{ id: 'm1', threadId: 't1' }] }
+          : { messages: [] }) },
+        { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX'])] }) },
+      ]).fetchImpl,
+    });
+
+    const failing = fakeGmail([
+      { match: /\/history$/, handle: () => json({
+        history: [
+          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1002', labelsAdded: [{ message: { id: 'm2', threadId: 't2' }, labelIds: ['UNREAD'] }] },
+        ],
+        historyId: '1002',
+      }) },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD'])] }) },
+      { match: /\/threads\/t2$/, handle: () => json({ error: { code: 400, message: 'Invalid request', status: 'INVALID_ARGUMENT' } }, 400) },
+    ]);
+    const parked = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: failing.fetchImpl,
+    });
+    expect(parked).toMatchObject({ mode: 'incremental', incomplete: true, cursor: '1000' });
+    // The page's earlier thread was not discarded by the later failure.
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['m1']);
+
+    const state = await autocommit(client => client.query<{ cursor: string | null; page_checkpoint: string | null; last_error_code: string | null }>(
+      `SELECT cursor, page_checkpoint, last_error_code FROM sync_states
+        WHERE user_id = $1 AND account_id = $2 AND feature = 'mail' AND coverage = 'history'`,
+      [USER_ID, ACCOUNT_ID],
+    ));
+    expect(state.rows[0]?.cursor).toBe('1000');
+    expect(state.rows[0]?.last_error_code).toBe('INTERNAL_ERROR');
+    expect(JSON.parse(state.rows[0]?.page_checkpoint ?? '{}')).toMatchObject({
+      kind: 'history', pageToken: null, appliedThreadIds: ['t1'], failedThreadId: 't2', forceBaseline: true,
+    });
+
+    // The parked delta forces a reconciling baseline on the next run, never a resume past t2.
+    const rebuild = fakeGmail([
+      { match: /\/profile$/, handle: () => json({ historyId: '2000' }) },
+      { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
+        ? { messages: [{ id: 'm1', threadId: 't1' }] }
+        : { messages: [] }) },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX'])] }) },
+    ]);
+    const rebuilt = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: rebuild.fetchImpl,
+    });
+    expect(rebuilt).toMatchObject({ mode: 'baseline', fullSync: true, cursor: '2000' });
+    expect(rebuilt.cursor).not.toBe('1002');
+  });
+
+  it('applies a page’s deletions only together with its checkpoint', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
     await syncGmailMailMessagesForAccount({
       userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
       fetchImpl: fakeGmail([
@@ -916,28 +1076,40 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     });
     expect(await storedMessages()).toHaveLength(2);
 
-    // Every history page claims another page follows and repeats one thread, so the run hits the page cap with
-    // few distinct threads and the old code advanced the cursor anyway. The rebuild then reconciles m2 away.
-    const incremental = fakeGmail([
+    // The page names two threads and deletes m2. One thread of budget means the page is only
+    // half applied, so its deletion must wait for the checkpoint that completes it.
+    const first = fakeGmail([
       { match: /\/history$/, handle: () => json({
-        history: [{ id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] }],
-        historyId: '1010',
-        nextPageToken: 'more',
+        history: [
+          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1002', messagesDeleted: [{ message: { id: 'm2', threadId: 't2' } }] },
+        ],
+        historyId: '1002',
       }) },
-      { match: /\/profile$/, handle: () => json({ historyId: '2000' }) },
-      { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
-        ? { messages: [{ id: 'm1', threadId: 't1' }] }
-        : { messages: [] }) },
-      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX'])] }) },
+      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD'])] }) },
+      { match: /\/threads\/t2$/, handle: () => json({ id: 't2', messages: [message('m2', 't2', ['INBOX'])] }) },
     ]);
-    const result = await syncGmailMailMessagesForAccount({
-      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: incremental.fetchImpl,
+    const partial = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: first.fetchImpl, maxThreadsPerRun: 1,
     });
+    expect(partial).toMatchObject({ mode: 'incremental', incomplete: true, cursor: '1000', deleted: 0 });
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['m1', 'm2']);
 
-    expect(result.mode).toBe('baseline');
-    // The cursor is the fresh baseline's history id, never the unread feed's last page.
-    expect(result.cursor).toBe('2000');
-    expect(result.cursor).not.toBe('1010');
+    // The resume finishes the page: the deletion and the cursor commit with it.
+    const second = fakeGmail([
+      { match: /\/history$/, handle: () => json({
+        history: [
+          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1002', messagesDeleted: [{ message: { id: 'm2', threadId: 't2' } }] },
+        ],
+        historyId: '1002',
+      }) },
+      { match: /\/threads\/t2$/, handle: () => json({ id: 't2', messages: [] }) },
+    ]);
+    const resumed = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: second.fetchImpl,
+    });
+    expect(resumed).toMatchObject({ mode: 'incremental', incomplete: false, cursor: '1002', deleted: 1 });
     expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['m1']);
   });
 
