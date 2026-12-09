@@ -7,6 +7,32 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Conversation list paging
+
+`GET /api/mail/conversations` now selects the requested page of conversation ids first and builds
+the message aggregates and logical-message previews only for those rows. The entry filters are
+unchanged: a conversation still qualifies through its messages (folder, unread, category, search),
+the account scope, the unified-inbox account list and the alias exclusion, and the cursor predicate
+is applied in the same page query. This removes the previous work of aggregating every matching
+conversation, including two lateral preview joins and `COUNT(*) OVER()`, before `LIMIT`.
+
+The cursor, the page boundary and `ORDER BY` now use one key:
+`COALESCE(last_message_at, created_at)` with the conversation id as tie-breaker. The cursor is
+opaque and keeps microsecond precision, so a conversation with no `last_message_at` pages by its
+`created_at` consistently. A row whose key changes between two requests (for example a new message
+arrives) can still be skipped or duplicated; the cursor is a page marker, not a snapshot.
+
+The response no longer carries `total`. The frontend does not call this endpoint today; a client
+that needs a total should request it explicitly rather than making every page pay for a full count.
+
+### Validation
+
+`conversations.listScope.test.ts` checks that the page CTE contains the `LIMIT`, that
+`COUNT(*) OVER()` is gone, that every entry filter is still present and that a cursor with
+microseconds round-trips (including the `created_at` fallback for a NULL `last_message_at`). The
+query was also exercised against a migrated PostgreSQL 16 database through
+`conversations.visibility.integration.test.ts`; backend typecheck and ESLint pass.
+
 ## Android deep-link and intent gating
 
 An `inboxora://` or `mailto:` intent can be sent by any installed app, so it is treated as
@@ -699,3 +725,43 @@ the Graph immutable-id preference is read once per connection per batch.
   global bound, stop handling and error propagation.
 - `tsc --noEmit` and ESLint on the touched files pass; the focused PostgreSQL
   suites (`mailFlagState`, `imapManager.flags`, Graph and Gmail sync) pass.
+## Microsoft Graph page ingest batching
+
+A Microsoft Graph mail delta page used to do its bookkeeping one message at a
+time: a location read, a SAVEPOINT, the upsert, the header update, a legacy
+binding lookup and a pending-removal delete for every message (roughly seven
+statements each, about 1400 for a 200-message page). The page now reads each of
+those once: one location read for every identity on the page (including the
+move-receipt projection), one read of the compatibility UIDs of the folder, one
+upsert per message with the header hydration folded in, one legacy-binding
+candidate join and one pending-removal delete. UID collisions are resolved from
+the folder read before the insert, so the ordinary insert needs no SAVEPOINT.
+The projection of a page into the conversation engine also runs in one
+SERIALIZABLE transaction under the existing per-account serialize key, with a
+SAVEPOINT per row, instead of one serialized transaction and commit per message;
+a row that fails is rolled back alone and recorded by the same failure
+bookkeeping, and if the page transaction itself cannot commit the single-row
+path runs instead.
+
+### Impact
+
+- No identity, threading or visibility rule changed: the same rows are written
+  with the same provider identity, flags, UID selection, legacy bindings and
+  tombstone ordering as before.
+- No migration or configuration change. Existing Graph accounts pick the
+  batching up on their next sync.
+
+### Validation
+
+- `graphMailSync.pageBatching.test.ts` counts the statements of a 200-message
+  page with a fake client (205, against roughly 1400 before) and pins one
+  location read, one UID read, one binding join, one pending-removal delete and
+  no SAVEPOINT on the ordinary path.
+- `conversationRowIngest.batch.test.ts` proves one transaction per page under
+  the per-account key, a SAVEPOINT per row with the failed row rolled back
+  alone, and the single-row fallback when the page transaction cannot commit.
+- `graphMailSync.integration.test.ts` compares the final messages, logical
+  messages and conversation copies of the batched page against the old per-row
+  loop on a real PostgreSQL 16 database; the Graph integration suites (46
+  tests) pass.
+>>>>>>> 58d23d9b (perf(graph): batch page ingest and conversation projection)
