@@ -444,7 +444,7 @@ export default function CalendarPage({ isActive = true }) {
   const resetInvitation = useCallback(() => invitation.reset(), [invitation]);
   const sidebarProps = { anchor, calendars, visibleCalendarIds, weekStartsOn: calendarWeekStartsOn, locale,
     onSelectDate: setAnchor, onShiftMonth: shiftMiniMonth, onToggleCalendar: toggleCalendar, onSetCalendarVisibility: setVisibleCalendarIds,
-    onSourcesChanged: load, onCalendarsChanged: load, onCreate: openCreate, canCreate: writable.length > 0, t };
+    onSourcesChanged: load, onCalendarsChanged: load, onCreate: () => openCreate(), canCreate: writable.length > 0, t };
   const agendaProps = { events: visibleEvents, anchor, locale, onOpen: openEvent, t };
   return <div ref={surfaceRef} data-testid="calendar-page" className={`calendar-page calendar-v3${compact ? ' calendar-compact' : ''}${isMobile ? ' calendar-mobile' : ''}`}>
     {isActive && <MobileFloatingAction label={t('calendar.newEvent')} onClick={() => openCreate()} disabled={!writable.length || Boolean(form)} />}
