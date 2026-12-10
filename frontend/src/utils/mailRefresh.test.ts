@@ -14,21 +14,20 @@ const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 type Methods = { requestMailRefresh: (id?: string, options?: { invalidateCache?: boolean }) => void; cancelMailRefresh: () => void; noteMailListLoaded: () => void; mailListNeedsRefresh: (age?: number) => boolean };
 function harness(getFolders: (id: string) => Promise<Array<{ path: string }>> = async () => [{ path: 'INBOX' }]) {
   const cache = createMailListCache();
-  const events: string[] = []; const writes: string[] = [];
+  const events: string[] = []; const folderReads: string[] = [];
   let counts = 0; let invalidated = 0; let now = 100_000;
   const state = {
     user: { id: 'user-A' }, authEpoch: 1, isLocked: false, selectedAccountId: 'A' as string | null,
     selectedFolder: 'INBOX', searchQuery: '', messagesRefreshToken: 0, showContacts: false, showCalendar: false,
     accounts: [{ id: 'A', include_in_unified_inbox: true }, { id: 'B', include_in_unified_inbox: false }],
     folders: { A: [], B: [] },
-    setFolders: (id: string, rows: Array<{ path: string }>) => { writes.push(`${id}:${rows[0]?.path}`); },
   };
   const context = { exports: {}, setTimeout, clearTimeout, Date: { now: () => now },
     window: { dispatchEvent: (event: { type: string }) => { events.push(event.type); } },
     CustomEvent: class { constructor(public type: string) {} },
     require: (name: string) => {
       if (name === './mailListCache.ts') return { invalidateMailListCache: (id?: string) => cache.invalidate(id) };
-      if (name === './api.ts') return { api: { getFolders } };
+      if (name === './api.ts') return { api: { getFolders: (id: string) => { folderReads.push(id); return getFolders(id); } } };
       if (name === '../store/index.ts') return { useStore: { getState: () => state } };
       if (name === './coalescedTask.ts') return { createCoalescedTask };
       if (name === './diagEvents.ts') return { recordDiagEvent: () => {} };
@@ -40,7 +39,7 @@ function harness(getFolders: (id: string) => Promise<Array<{ path: string }>> = 
     },
   };
   vm.runInNewContext(compiled, context);
-  return { cache, methods: context.exports as Methods, state, events, writes, counts: () => counts,
+  return { cache, methods: context.exports as Methods, state, events, folderReads, counts: () => counts,
     invalidated: () => invalidated, advance: (ms: number) => { now += ms; } };
 }
 
@@ -49,7 +48,8 @@ test('an unrelated/opted-out account refreshes counters without resetting the vi
   try {
     h.methods.requestMailRefresh('B'); await wait(330);
     assert.deepEqual(h.events, []); assert.equal(h.counts(), 1);
-    assert.deepEqual(h.writes, ['B:INBOX']);
+    // A mail event reconciles counters only; folder structure is refreshed by folders_synced.
+    assert.deepEqual(h.folderReads, []);
   } finally { h.methods.cancelMailRefresh(); }
 });
 test('a burst produces one scoped list invalidation and one count refresh', async () => {
@@ -58,30 +58,27 @@ test('a burst produces one scoped list invalidation and one count refresh', asyn
     for (let i = 0; i < 100; i += 1) h.methods.requestMailRefresh('A');
     await wait(330);
     assert.deepEqual(h.events, ['inboxora:refresh', 'inboxora:sync_done']); assert.equal(h.counts(), 1);
+    assert.deepEqual(h.folderReads, []);
   } finally { h.methods.cancelMailRefresh(); }
 });
-test('lock/unmount fences an old folder response even when authEpoch stays the same', async () => {
-  let release: (value: Array<{ path: string }>) => void = () => {};
-  const gate = new Promise<Array<{ path: string }>>(resolve => { release = resolve; });
-  const h = harness(async () => gate);
+test('lock fences queued work even when authEpoch stays the same', async () => {
+  const h = harness();
   try {
-    h.methods.requestMailRefresh('A'); await wait(330);
-    h.methods.cancelMailRefresh();
-    // Same-user unlock does not make the abandoned operation current again.
-    h.state.isLocked = false; release([{ path: 'STALE' }]); await wait(20);
-    assert.deepEqual(h.writes, []); assert.ok(h.invalidated() >= 1);
-  } finally { release([]); h.methods.cancelMailRefresh(); }
+    h.methods.requestMailRefresh('A');
+    // Locked before the debounce fires: the task must not run at all.
+    h.state.isLocked = true;
+    await wait(330);
+    assert.deepEqual(h.events, []); assert.equal(h.counts(), 0);
+  } finally { h.methods.cancelMailRefresh(); }
 });
-test('an old-session response cannot populate a new user session', async () => {
-  let release: (value: Array<{ path: string }>) => void = () => {};
-  const gate = new Promise<Array<{ path: string }>>(resolve => { release = resolve; });
-  const h = harness(async () => gate);
+test('an old-session request cannot run in a new user session', async () => {
+  const h = harness();
   try {
-    h.methods.requestMailRefresh('A'); await wait(330);
+    h.methods.requestMailRefresh('A');
     h.state.authEpoch += 1; h.state.user = { id: 'user-B' };
-    release([{ path: 'USER_A_FOLDER' }]); await wait(20);
-    assert.deepEqual(h.writes, []);
-  } finally { release([]); h.methods.cancelMailRefresh(); }
+    await wait(330);
+    assert.deepEqual(h.events, []); assert.equal(h.counts(), 0);
+  } finally { h.methods.cancelMailRefresh(); }
 });
 test('freshness is measured from a successful view read, not WebSocket liveness', () => {
   const h = harness();

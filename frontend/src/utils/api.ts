@@ -320,7 +320,7 @@ export const api = {
   deleteAccount: (id: string) => request('DELETE', `/accounts/${id}`),
   reconnectAccount: (id: string) => request('POST', `/accounts/${id}/reconnect`),
   reindexAccount: (id: string) => request('POST', `/accounts/${id}/reindex`),
-  getFolders: (accountId: string) => request('GET', `/accounts/${accountId}/folders`),
+  getFolders: (accountId: string, options: { signal?: AbortSignal } = {}) => request('GET', `/accounts/${accountId}/folders`, undefined, undefined, options),
   getAliases: (accountId: string) => request('GET', `/accounts/${accountId}/aliases`),
   setDefaultSender: (accountId: string, aliasId: string | null): Promise<{ id: string; default_alias_id: string | null }> => request('PUT', `/accounts/${accountId}/default-sender`, { aliasId }),
   addAlias: (accountId: string, data: unknown) => request('POST', `/accounts/${accountId}/aliases`, data),

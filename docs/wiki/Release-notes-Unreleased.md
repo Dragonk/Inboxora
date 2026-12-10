@@ -79,6 +79,29 @@ control is unchanged.
   scanning a spooled file and its digest cache.
 - Backend `tsc --noEmit` and ESLint on the touched files pass. The full backend
   suite passes (399 files, 4,972 passed / 863 skipped).
+## Frontend navigation and network hygiene
+
+Folder lists were fetched independently by every surface that needed them. Expanding an account in the sidebar fired two identical requests, a failed fetch was retried by every unrelated store update, and a response from an earlier login could still be applied. A mail event also re-listed the folders of every loaded account even though the folder structure had not changed.
+
+All folder reads now go through one shared resource per account (`frontend/src/utils/foldersResource.ts`). It answers from the store first and revalidates in the background, joins concurrent callers onto one in-flight request, reuses a result for 15 seconds, aborts and discards a response when the auth generation changed or the list was explicitly invalidated, and backs off exponentially (5 s doubling to 60 s) after a failure. The sidebar, message-list and message-pane folder pickers, context menu, conversation toolbar and the admin folder-mapping/rule forms all use it. The WebSocket `folders_synced` event is the only automatic event that re-lists folders; mail events reconcile unread counters, and badge changes stay optimistic until the next folder sync.
+
+Clicking the already selected folder or account is no longer treated as a reload: the loaded pages, open message and scroll position stay, while a separate navigation-intent counter still lets a pending notification lookup know the user chose a view. Unread-count refreshes share one in-flight request per auth generation. A refreshed account list invalidates only the cached mail views of accounts that were added, removed or actually changed.
+
+The resize handle of the navigation sidebar now follows the same pattern as the list and right-sidebar handles: while dragging it only paints the `--sidebar-width` CSS variable, and on release it commits the width to the store once and persists it.
+
+### Known safe limitations
+
+- A cached folder list can be up to 15 seconds old; the background revalidation replaces it as soon as it returns.
+- Folder badges update from unread counts and optimistic deltas between `folders_synced` events; a structural rename that the server does not announce stays invisible until the next folder sync or explicit mutation.
+- Email CSS scoping in the div renderer is already a dynamic import, and PostCSS is not part of the preloaded entry bundle. The sanitizer's PostCSS pass stays synchronous on purpose: `sanitizeMessageHtml` runs before every message render (iframe and div paths) and enforces the style-block allowlist and network-blocking policy, so making it asynchronous would change when an unsanitized body could reach the DOM. The remaining PostCSS code lives in the message-view chunk, not in startup.
+
+### Validation
+
+- `frontend/src/utils/foldersResource.test.ts`: two concurrent callers produce one request; the store answer is immediate with a background revalidation; a failure backs off; a previous auth generation is aborted and never written; invalidation aborts the request.
+- `frontend/src/utils/mailRefresh.test.ts`: a mail event never re-lists folders, a burst coalesces to one counter refresh, and lock/session change fences queued work.
+- `frontend/src/store/frontendPerfBatch.test.ts`: one in-flight unread request is shared, cache invalidation is scoped to a changed account, and clicking the selected folder keeps the view.
+- `frontend/src/utils/panelWidth.test.ts`: a sidebar drag paints on every move and commits once on release.
+- `frontend/src/components/Sidebar.folders.test.ts`: the sidebar has no direct folder API call.
 
 ## Message body serving: one pass per open, revalidated
 
@@ -2093,3 +2116,78 @@ clients that do not send it get the bounded live behaviour.
 - The PostgreSQL-backed `mailSearch.integration.test.ts`,
   `graphMailSearch.integration.test.ts` and `mcp.integration.test.ts` pass
   against a throwaway PostgreSQL 16 database with the full migration chain.
+
+## Conversation Engine indexes, bounded realtime fan-out and one-trip rate limiting
+
+The remaining database and realtime findings of the 2026-12 performance audit
+(I11, I13, I18) are addressed without changing mail semantics.
+
+`0190_ce_supporting_indexes.sql` (after `0188_mail_action_claims.sql`, additive,
+`-- no-transaction`, `CREATE INDEX CONCURRENTLY IF NOT EXISTS`) adds four
+supporting indexes, each pinned to the exact query it serves by the
+migration-integrity suite:
+
+- `logical_messages_series_lookup_idx` on
+  `(user_id, account_id, canonical_subject, message_date DESC)` serves the
+  bounded seven-day candidate lookup used by automated-series threading.
+- `unresolved_message_references_pending_idx` on
+  `(user_id, account_id, referenced_message_id) WHERE resolved_at IS NULL`
+  serves the reference-resolution update that only ever matches waiting rows.
+- `unresolved_message_references_resolved_idx` on
+  `(user_id, account_id, resolved_logical_message_id)` serves the merge remap
+  and force-exclude reset, and is the referencing side of the
+  `ON DELETE SET NULL` foreign key.
+- `conversation_evidence_logical_message_idx` on
+  `(user_id, account_id, logical_message_id)` serves the evidence merge and
+  deletes and the `ON DELETE CASCADE` foreign key; the existing unique index
+  leads with `conversation_id` and cannot serve them.
+
+The WebSocket fan-out keeps a per-user socket index (registered on
+authentication, removed on close or drop) instead of iterating every connected
+client for every event. Refresh-hint events for one account
+(`sync_complete`, `folders_synced`, `flags_synced`, `folder_unchanged`,
+`folder_updated`, `gtd_sections_updated`, `snooze_wakeup`) are coalesced for
+100 ms with the newest payload winning; events carrying data are never
+coalesced. The mail-flag batch already emits one `message_flags`,
+`sync_complete`, `folders_synced` and mail-state group per account (250 ms), so
+no further change was needed there. A socket whose `bufferedAmount` exceeds
+1 MiB is dropped (terminated and untracked) instead of accumulating an
+unbounded buffer. Concurrent tabs now share one in-flight
+`connectAllForUser` run per user.
+
+The Redis rate limiter performs one Lua round trip per request
+(INCR + PTTL + conditional PEXPIRE) instead of three commands, with identical
+fixed-window semantics. The in-memory fallback used during a Redis outage is
+swept every 256 writes (and once a minute) and capped at 4096 live windows, so a
+long outage with many distinct keys cannot grow it without bound; an evicted
+key restarts its window, which is the fallback's existing fail-open behaviour.
+
+### Upgrade and migration
+
+Apply `0190_ce_supporting_indexes.sql` before rolling out this backend. The
+indexes are additive and built concurrently; an interrupted concurrent build
+can leave an INVALID index that `IF NOT EXISTS` will not replace, so repair it
+with a forward migration that drops and rebuilds it (the `0175` precedent).
+
+### Known safe limitations
+
+- Coalescing delays a refresh hint by at most 100 ms; the client refetches
+  current state, so no data is lost. Error, connection and data-carrying events
+  are delivered immediately.
+- A dropped slow socket reconnects with its own backoff; the server does not
+  replay missed events, and the client's bounded read fallback covers them.
+- Evicting an in-memory rate-limit window during an outage resets that key's
+  counter; this only affects the fallback while Redis is unavailable.
+
+### Validation
+
+- `migrationIntegrity.test.ts` pins every complete index statement and asserts
+  each index's columns exist in the predicate of its query in
+  `conversationPersistence.ts`.
+- `imapManager.test.ts` covers owner-scoped fan-out (tracked and fallback), the
+  slow-socket drop (no send, terminated, untracked), per-account coalescing and
+  the rule that data-carrying events are never coalesced.
+- `websocket.test.ts` covers one reconnect for two tabs, a fresh run after it
+  settles, and socket tracking/untracking on connect/close.
+- `rateLimiter.test.ts` covers one Redis round trip per request, limit
+  enforcement through the script, the in-memory fallback and its cap.

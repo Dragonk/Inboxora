@@ -11,6 +11,7 @@ import { useMobile } from '../hooks/useMobile.ts';
 import { useStore } from '../store/index.ts';
 import { physicalCopyDirection, preferredAccountCopy } from '../utils/conversationDirection.ts';
 import { api, isAbortError } from '../utils/api.ts';
+import { foldersResource } from '../utils/foldersResource.ts';
 import { conversationApi } from '../utils/conversationApi.ts';
 import { toAppError } from '../utils/errors.ts';
 import { formatDateTime } from '../utils/formatDate.ts';
@@ -336,7 +337,7 @@ function ConversationMessage({ conversationId, message, selectedCopyId, selected
     setFoldersLoading(true);
     try {
       if (!selectedAccountId) return;
-      const result = await api.getFolders(selectedAccountId);
+      const result = await foldersResource(selectedAccountId);
       setFolders(toToolbarFolders(result));
     } catch (error) {
       setActionError(toAppError(error).message || t('common.error'));

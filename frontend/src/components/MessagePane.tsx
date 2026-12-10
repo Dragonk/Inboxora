@@ -1,5 +1,6 @@
 import { writeClipboardText } from '../utils/clipboard.ts';
 import { requestMailRefresh } from '../utils/mailRefresh.ts';
+import { foldersResource } from '../utils/foldersResource.ts';
 import { useBackLayer } from '../hooks/useBackNavigation.ts';
  
 import { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
@@ -1278,7 +1279,7 @@ ${bodyContent}
     if (!message) return;
     setMovePickerLoading(true);
     try {
-      const data = await api.getFolders(message.account_id);
+      const data = await foldersResource(message.account_id);
       setMovePickerFolders(parseMovePickerFolders(data));
     } catch (err) {
       console.error('Failed to load folders:', err);

@@ -13,6 +13,7 @@ import MailAccountEditor from './accountUi/MailAccountEditor.tsx';
 import { useSettingsTarget, isCurrentSettingsTarget } from './accountUi/navigation.ts';
 import './accountUi/accountUi.css';
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
+import { foldersResource } from '../utils/foldersResource.ts';
 import { useBackLayer } from '../hooks/useBackNavigation.ts';
 import { intlLocale } from '../utils/intlLocale.ts';
 import { folderLabel } from '../utils/folderLabels.ts';
@@ -916,7 +917,7 @@ function AccountsTab({ onNavigate = undefined }: { onNavigate?: (tab: string) =>
     setFolderMappings(account.folder_mappings && typeof account.folder_mappings === 'object' && !Array.isArray(account.folder_mappings)
       ? Object.fromEntries(Object.entries(account.folder_mappings).filter((entry): entry is [string,string|null] => entry[1] === null || typeof entry[1] === 'string')) : {}); setFoldersLoading(true); setFoldersError(null);
     try {
-      const folders = await api.getFolders(account.id);
+      const folders = await foldersResource(account.id);
       if (!current()) return;
       scope.loaded = true; setAvailableFolders(folders);
     } catch { if (current()) setFoldersError('load'); }
@@ -6802,7 +6803,7 @@ function blankRuleForm(prefill: RulePrefill = {}): RuleFormData {
 
 function RulesTab() {
   const { t } = useTranslation();
-  const { accounts, folders: storeFolders, setFolders, rulesPreFill, setRulesPreFill } = useStore();
+  const { accounts, folders: storeFolders, rulesPreFill, setRulesPreFill } = useStore();
   const [rules, setRules] = useState<MailRule[]>([]);
   const [loading, setLoading] = useState(true);
   const [formMode, setFormMode] = useState<'add' | 'edit' | null>(null);
@@ -6885,10 +6886,8 @@ function RulesTab() {
     if (!formMode || !formData?.accountId) return;
     const accountId = formData.accountId;
     if (accountId in useStore.getState().folders) return;
-    api.getFolders(accountId)
-      .then(data => setFolders(accountId, data))
-      .catch(() => {});
-  }, [formMode, formData?.accountId, setFolders]);
+    foldersResource(accountId).catch(() => {});
+  }, [formMode, formData?.accountId]);
 
   function openEdit(rule: MailRule) {
     const rawActions = Array.isArray(rule.actions) ? rule.actions : [];

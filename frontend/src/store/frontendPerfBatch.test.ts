@@ -23,8 +23,10 @@ Reflect.set(globalThis, 'localStorage', (() => {
 })());
 
 const { useStore, selectSelectedMessageMid } = await import('./index.ts');
-const { refreshUnreadCounts } = await import('../utils/unreadRefresh.ts');
+const { refreshUnreadCounts, invalidateUnreadCountRequests } = await import('../utils/unreadRefresh.ts');
 const { api } = await import('../utils/api.ts');
+const { mailListCache } = await import('../utils/mailListCache.ts');
+const { getAuthEpoch } = await import('../utils/authEpoch.ts');
 
 function countNotifications(run: () => void): number {
   let count = 0;
@@ -139,5 +141,79 @@ describe('remaining frontend performance batch', () => {
       { id: 'mid', account_id: 'a', folder: 'INBOX', date: '2026-01-15T00:00:00Z' },
     ]);
     assert.deepEqual(useStore.getState().messages.map(row => row.id), ['new', 'mid', 'old']);
+  });
+
+  it('shares one in-flight unread count request', async () => {
+    const original = api.getUnreadCounts;
+    let calls = 0;
+    let resolve: (value: { total: number; byAccount: Record<string, number> }) => void = () => {};
+    const gate = new Promise<{ total: number; byAccount: Record<string, number> }>(done => { resolve = done; });
+    api.getUnreadCounts = () => { calls += 1; return gate; };
+    useStore.setState({ unreadCounts: { total: 0, byAccount: {} } });
+    try {
+      // Startup asks twice (workspace effect and socket open); both share one read.
+      const first = refreshUnreadCounts();
+      const second = refreshUnreadCounts();
+      assert.equal(first, second);
+      assert.equal(calls, 1);
+      resolve({ total: 1, byAccount: { a: 1 } });
+      await Promise.all([first, second]);
+      assert.equal(calls, 1);
+      assert.deepEqual(useStore.getState().unreadCounts, { total: 1, byAccount: { a: 1 } });
+      // Once settled, a later refresh starts a new request.
+      api.getUnreadCounts = async () => { calls += 1; return { total: 1, byAccount: { a: 1 } }; };
+      await refreshUnreadCounts();
+      assert.equal(calls, 2);
+    } finally {
+      api.getUnreadCounts = original;
+      invalidateUnreadCountRequests();
+    }
+  });
+
+  it('keeps a warm mail-list snapshot for an account whose row did not change', () => {
+    const epoch = getAuthEpoch();
+    const scopes = [{ limit: 50 }, { limit: 50, accountId: 'a' }, { limit: 50, accountId: 'b' }];
+    for (const scope of scopes) {
+      mailListCache.finish(mailListCache.begin(scope, epoch), { messages: [], total: 0 });
+    }
+    useStore.setState({
+      accounts: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+      selectedAccountId: null,
+    });
+    try {
+      useStore.getState().setAccounts([{ id: 'a', name: 'A' }, { id: 'b', name: 'B renamed' }]);
+      // A is untouched; B changed, and the unified view intersects any change.
+      assert.ok(mailListCache.get(scopes[1], epoch));
+      assert.equal(mailListCache.get(scopes[2], epoch), undefined);
+      assert.equal(mailListCache.get(scopes[0], epoch), undefined);
+    } finally {
+      mailListCache.clear();
+    }
+  });
+
+  it('clicking the already selected folder keeps the loaded view', () => {
+    useStore.setState({
+      selectedAccountId: 'a', selectedFolder: 'INBOX', messagesRefreshToken: 7,
+      messages: [{ id: 'm1', account_id: 'a' }], selectedMessageId: 'm1',
+      showCalendar: false, showContacts: false, showScheduled: false,
+    });
+    const intentBefore = useStore.getState().navigationIntent;
+    useStore.getState().setSelectedAccount('a', 'INBOX');
+    assert.equal(useStore.getState().messagesRefreshToken, 7);
+    assert.equal(useStore.getState().navigationIntent, intentBefore + 1);
+    assert.deepEqual(useStore.getState().messages.map(row => row.id), ['m1']);
+    assert.equal(useStore.getState().selectedMessageId, 'm1');
+
+    // Returning from Calendar is still a presentation change, not a reload.
+    useStore.setState({ showCalendar: true });
+    useStore.getState().setSelectedAccount('a', 'INBOX');
+    assert.equal(useStore.getState().showCalendar, false);
+    assert.equal(useStore.getState().messagesRefreshToken, 7);
+    assert.deepEqual(useStore.getState().messages.map(row => row.id), ['m1']);
+
+    // A real navigation still resets the list and bumps the refresh token.
+    useStore.getState().setSelectedAccount('a', 'Sent');
+    assert.equal(useStore.getState().messagesRefreshToken, 8);
+    assert.deepEqual(useStore.getState().messages, []);
   });
 });

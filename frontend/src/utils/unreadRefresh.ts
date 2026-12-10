@@ -42,19 +42,31 @@ function _applyServerCounts(counts: ReturnType<typeof useStore.getState>['unread
 
 
 let requestVersion = 0;
-export async function refreshUnreadCounts() {
-  const version = ++requestVersion;
+// One request at a time per auth generation: startup, focus, socket open and
+// every mail event all ask for the same counters, and used to fire a request
+// each. Callers share the in-flight promise; a new generation (or an explicit
+// invalidation) drops it.
+let inFlight: { epoch: number; promise: Promise<void> } | null = null;
+export function refreshUnreadCounts(): Promise<void> {
   const authEpoch = useStore.getState().authEpoch;
+  if (inFlight && inFlight.epoch === authEpoch) return inFlight.promise;
+  const version = ++requestVersion;
   const before = useStore.getState().unreadCounts;
-  try {
-    const counts = await api.getUnreadCounts();
-    // A newer request or optimistic mutation owns the UI now.
-    const current = useStore.getState();
-    if (version !== requestVersion || current.authEpoch !== authEpoch || !current.user || current.isLocked
-        || before !== current.unreadCounts) return;
-    _applyServerCounts(counts);
-  } catch { /* Reconnect, next arrival or explicit refresh retries. */ }
+  const promise = (async () => {
+    try {
+      const counts = await api.getUnreadCounts();
+      // A newer request or optimistic mutation owns the UI now.
+      const current = useStore.getState();
+      if (version !== requestVersion || current.authEpoch !== authEpoch || !current.user || current.isLocked
+          || before !== current.unreadCounts) return;
+      _applyServerCounts(counts);
+    } catch { /* Reconnect, next arrival or explicit refresh retries. */ }
+  })().finally(() => {
+    if (inFlight?.promise === promise) inFlight = null;
+  });
+  inFlight = { epoch: authEpoch, promise };
+  return promise;
 }
 
 /** Invalidate in-flight reads on lock/unmount even if the user logs back into the same session. */
-export function invalidateUnreadCountRequests(): void { requestVersion += 1; }
+export function invalidateUnreadCountRequests(): void { requestVersion += 1; inFlight = null; }

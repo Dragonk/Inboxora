@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { Mock } from 'vitest';
 vi.mock('./diagnosticsRing.js', () => ({ recordWsConnect: vi.fn(), recordWsDisconnect: vi.fn() }));
 const { authenticatePushDevice, bearerTokenFromHeader } = vi.hoisted(() => ({
   // The real helpers live in pushDevices.js; the device-token leg of the
@@ -24,7 +25,7 @@ type FakeResponse = {
 
 type SessionMiddleware = (req: UpgradeRequest, res: FakeResponse, next: SessionNext) => void;
 
-type ImapManager = { connectAllForUser: (userId: string) => Promise<void> };
+type ImapManager = { connectAllForUser: Mock<(userId: string) => Promise<void>> };
 
 type WebSocketLike = {
   on: (event: string, listener: (...args: unknown[]) => void) => unknown;
@@ -173,5 +174,39 @@ describe('device-token sockets (the native live push service)', () => {
     await new Promise(resolve => setTimeout(resolve, 350));
     const sent = (ws.send as unknown as { mock: { calls: unknown[][] } }).mock.calls.flat();
     expect(sent).toContain(JSON.stringify({ type: 'mail_state_changed', accountId: 'acct-1', folders: null }));
+  });
+});
+
+describe('socket ownership and reconnect deduplication', () => {
+  it('runs one IMAP reconnect for two tabs of the same user while it is in flight', async () => {
+    const manager = createImapManager();
+    let finish: (() => void) | undefined;
+    manager.connectAllForUser.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+    const wss = new TestWebSocketServer();
+    setupWebSocket(wss, (_req, _res, next) => next(), manager);
+    wss.connect(new TestWebSocket(), { headers: {}, session: { userId: 'u1' } });
+    wss.connect(new TestWebSocket(), { headers: {}, session: { userId: 'u1' } });
+    expect(manager.connectAllForUser).toHaveBeenCalledTimes(1);
+    finish?.();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // After the shared run settles, a later tab starts a fresh check.
+    wss.connect(new TestWebSocket(), { headers: {}, session: { userId: 'u1' } });
+    expect(manager.connectAllForUser).toHaveBeenCalledTimes(2);
+  });
+
+  it('indexes an authenticated socket and removes it when it closes', () => {
+    const wss = new TestWebSocketServer();
+    const ws = new TestWebSocket();
+    const trackMailSocket = vi.fn<(socket: WebSocketLike, userId: string) => void>();
+    const untrackMailSocket = vi.fn<(socket: WebSocketLike) => void>();
+    setupWebSocket(wss, (_req, _res, next) => next(), {
+      connectAllForUser: vi.fn<(userId: string) => Promise<void>>().mockResolvedValue(undefined),
+      trackMailSocket,
+      untrackMailSocket,
+    });
+    wss.connect(ws, { headers: {}, session: { userId: 'u1' } });
+    expect(trackMailSocket).toHaveBeenCalledWith(ws, 'u1');
+    ws.emit('close');
+    expect(untrackMailSocket).toHaveBeenCalledWith(ws);
   });
 });

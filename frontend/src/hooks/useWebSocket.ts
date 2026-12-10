@@ -2,10 +2,10 @@ import i18n from '../i18n.ts';
 import { openNotificationMessage } from '../utils/notificationNavigation.ts';
 import { useEffect, useRef, useCallback } from 'react';
 import { useStore } from '../store/index.ts';
-import { api } from '../utils/api.ts';
 import { installCapacitorNativeBridge } from '../utils/capacitorNativeBridge.ts';
 import { playNotificationSound } from '../utils/notificationSounds.ts';
 import { requestMailRefresh, cancelMailRefresh } from '../utils/mailRefresh.ts';
+import { foldersResource, invalidateFoldersResource } from '../utils/foldersResource.ts';
 import { restorePushSubscription } from '../utils/pushSubscription.ts';
 import { ensureNativePushRegistered } from '../utils/nativePush.ts';
 import { dispatchPluginWsMessage, dispatchPluginReconnect } from '../plugins/events.ts';
@@ -273,14 +273,10 @@ export function useWebSocket() {
 
       case 'folders_synced': {
         // The folder structure was re-listed (periodic folder sync or a manual
-        // "Sync folders now") — refetch so new/renamed folders appear in the sidebar.
-        const epoch = useStore.getState().authEpoch;
-        api.getFolders(data.accountId)
-          .then(f => {
-            const current = useStore.getState();
-            if (mountedRef.current && current.authEpoch === epoch && current.user && !current.isLocked) current.setFolders(data.accountId, f);
-          })
-          .catch(() => {});
+        // "Sync folders now") — refresh so new/renamed folders appear in the sidebar.
+        // This is the only event that re-lists folders; mail events only update counts.
+        invalidateFoldersResource(data.accountId);
+        foldersResource(data.accountId, { fresh: true }).catch(() => {});
         break;
       }
 
