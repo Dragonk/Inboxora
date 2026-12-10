@@ -4,6 +4,19 @@
 
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 
+const sanitizer = vi.hoisted(() => ({ blockRemoteImages: vi.fn() }));
+
+vi.mock('../services/emailSanitizer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/emailSanitizer.js')>();
+  return {
+    ...actual,
+    blockRemoteImages: (html: string | null | undefined) => {
+      sanitizer.blockRemoteImages(html);
+      return actual.blockRemoteImages(html);
+    },
+  };
+});
+
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   fetchGraphMessageBody: vi.fn(),
@@ -60,7 +73,7 @@ vi.mock('../services/providers/microsoft/graphMailBody.js', async (importOrigina
 });
 
 import express from 'express';
-import mailRoutes, { hasHttpImgSources } from './mail.js';
+import mailRoutes, { hasHttpImgSources, resetBodyServeCachesForTests } from './mail.js';
 import type { Server } from 'node:http';
 import { listeningPort } from '../test/net.js';
 
@@ -101,6 +114,8 @@ afterAll(async () => {
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
+  sanitizer.blockRemoteImages.mockReset();
+  resetBodyServeCachesForTests();
   mocks.query.mockResolvedValue({ rows: [], rowCount: 0 });
   mocks.immutableIdsEnabled.mockResolvedValue(true);
   mocks.ghost.mockReset();
@@ -341,5 +356,98 @@ describe('hasHttpImgSources', () => {
     const largeMs = best('<img'.repeat((1024 * 1024) / 4));
     expect(largeMs).toBeLessThan(smallMs * 64 + 250);
     expect(largeMs).toBeLessThan(2000);
+  });
+});
+
+// ── Body serve path: ETag, memoized blocking, single flight, cid marker ────
+describe('the cached body serve path', () => {
+  const remoteHtml = '<p>hello</p><img src="https://example.test/pixel.png">';
+  const cachedRow = (overrides: Record<string, unknown> = {}) => messageRow({
+    body_html: remoteHtml, body_text: 'hello', snippet: 'hello', ...overrides,
+  });
+
+  it('answers a matching ETag with 304 before the blocking pass runs', async () => {
+    mocks.query.mockResolvedValue({ rows: [cachedRow()], rowCount: 1 });
+    const first = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('cache-control')).toBe('private, no-cache');
+    const etag = first.headers.get('etag');
+    expect(etag).toBeTruthy();
+    expect(sanitizer.blockRemoteImages).toHaveBeenCalledTimes(1);
+
+    const second = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`, { headers: { 'If-None-Match': etag! } });
+    expect(second.status).toBe(304);
+    expect(await second.text()).toBe('');
+    // The 304 was decided from the validator, not by serving and discarding a body.
+    expect(sanitizer.blockRemoteImages).toHaveBeenCalledTimes(1);
+  });
+
+  it('computes the blocked variant once for repeated opens', async () => {
+    mocks.query.mockResolvedValue({ rows: [cachedRow()], rowCount: 1 });
+    for (let i = 0; i < 3; i++) {
+      expect((await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`)).status).toBe(200);
+    }
+    expect(sanitizer.blockRemoteImages).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares one provider fetch and cache write between concurrent opens', async () => {
+    const account = { id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' };
+    mocks.query.mockImplementation(async (sql: unknown) => String(sql).includes('FROM email_accounts WHERE id')
+      ? { rows: [account], rowCount: 1 }
+      : { rows: [messageRow()], rowCount: 1 });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    mocks.fetchGraphMessageBody.mockImplementation(async () => {
+      await gate;
+      return { contentType: 'html', content: '<p>shared</p>' };
+    });
+    mocks.fetchGraphAttachments.mockResolvedValue([]);
+
+    const first = fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`);
+    const second = fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`);
+    await vi.waitFor(() => expect(mocks.fetchGraphMessageBody).toHaveBeenCalledTimes(1));
+    release();
+    const responses = await Promise.all([first, second]);
+    expect(responses.map(response => response.status)).toEqual([200, 200]);
+    expect(mocks.fetchGraphMessageBody).toHaveBeenCalledTimes(1);
+    const writes = mocks.query.mock.calls.filter(([sql]) => String(sql).includes('graph_reader_body_complete = graph_reader_body_complete OR'));
+    expect(writes).toHaveLength(1);
+  });
+
+  it('serves the cached body once a cid resolution has been marked unresolved', async () => {
+    mocks.query.mockResolvedValue({ rows: [messageRow({
+      body_html: '<img src="cid:logo@x">', body_cid_unresolved_at: new Date().toISOString(), snippet: 'logo',
+    })], rowCount: 1 });
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`);
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ html: '<img src="cid:logo@x">' });
+    expect(mocks.fetchGraphMessageBody).not.toHaveBeenCalled();
+    expect(mocks.fetchMessageBody).not.toHaveBeenCalled();
+  });
+
+  it('records the cid marker and serves the cache when the provider retry fails', async () => {
+    const account = { id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' };
+    mocks.query.mockImplementation(async (sql: unknown) => {
+      const text = String(sql);
+      if (text.includes('FROM email_accounts WHERE id')) return { rows: [account], rowCount: 1 };
+      if (text.includes('body_cid_unresolved_at = clock_timestamp()')) return { rows: [], rowCount: 1 };
+      return { rows: [messageRow({ body_html: '<img src="cid:logo@x">', snippet: 'logo' })], rowCount: 1 };
+    });
+    mocks.fetchGraphMessageBody.mockRejectedValue(new Error('provider down'));
+    mocks.fetchGraphAttachments.mockResolvedValue([]);
+
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`);
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ html: '<img src="cid:logo@x">' });
+    expect(mocks.query.mock.calls.some(([sql]) => String(sql).includes('body_cid_unresolved_at = clock_timestamp()'))).toBe(true);
+  });
+
+  it('omits the plain-text alternative for HTML mail unless the client asks', async () => {
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: '<p>html</p>', body_text: 'text version', snippet: 'html' })], rowCount: 1 });
+    const plain = await (await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body`)).json() as Record<string, unknown>;
+    expect(plain).toMatchObject({ html: '<p>html</p>' });
+    expect(plain).not.toHaveProperty('text');
+    const withText = await (await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body?includeText=1`)).json() as Record<string, unknown>;
+    expect(withText).toMatchObject({ html: '<p>html</p>', text: 'text version' });
   });
 });
