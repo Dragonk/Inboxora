@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   enqueueMailFlagIntent: vi.fn(),
   enqueueMailFlagIntentIfAbsent: vi.fn(),
+  enqueueMailFlagIntents: vi.fn(),
   processMailFlagIntent: vi.fn(),
 }));
 
@@ -11,11 +12,11 @@ vi.mock('./db.js', () => ({ query: mocks.query }));
 vi.mock('./mailFlagState.js', () => ({
   enqueueMailFlagIntent: mocks.enqueueMailFlagIntent,
   enqueueMailFlagIntentIfAbsent: mocks.enqueueMailFlagIntentIfAbsent,
-  enqueueMailFlagIntents: vi.fn(),
+  enqueueMailFlagIntents: mocks.enqueueMailFlagIntents,
   processMailFlagIntent: mocks.processMailFlagIntent,
 }));
 
-import { recoverGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
+import { pushProviderMessageFlags, recoverGmailMessageFlag, resumeGmailMessageFlag } from './providerMailFlagWrite.js';
 
 const options = {
   userId: 'user-1',
@@ -109,5 +110,32 @@ describe('recoverGmailMessageFlag', () => {
     await expect(recoverGmailMessageFlag(options)).resolves.toEqual({ status: 'permanent', code: 'RESOURCE_NOT_FOUND' });
 
     expect(mocks.processMailFlagIntent).not.toHaveBeenCalled();
+  });
+});
+
+describe('pushProviderMessageFlags', () => {
+  const input = { userId: 'user-1', accountId: 'account-1', messageId: 'message-1', flag: '\\Seen', value: true };
+  const manager = { setFlag: vi.fn() } as never;
+
+  it('reports a settled outcome for a dispatched job', async () => {
+    mocks.enqueueMailFlagIntents.mockResolvedValue([{ message_id: 'message-1', flag: '\\Seen', generation: '1' }]);
+    mocks.processMailFlagIntent.mockResolvedValue({ status: 'confirmed' });
+
+    await expect(pushProviderMessageFlags([input], { manager })).resolves.toEqual([{ id: 'message-1', status: 'confirmed' }]);
+  });
+
+  it('aborts a started write at the deadline and reports outcome_unknown without a retry', async () => {
+    mocks.enqueueMailFlagIntents.mockResolvedValue([{ message_id: 'message-1', flag: '\\Seen', generation: '1' }]);
+    let seenSignal: AbortSignal | undefined;
+    mocks.processMailFlagIntent.mockImplementation((_id, _flag, ports: { signal?: AbortSignal }) => {
+      seenSignal = ports.signal;
+      return new Promise(() => {}); // a provider call that never settles on its own
+    });
+
+    const outcomes = await pushProviderMessageFlags([input], { manager }, { timeBudgetMs: 10 });
+
+    expect(seenSignal?.aborted).toBe(true);
+    expect(outcomes).toEqual([{ id: 'message-1', status: 'outcome_unknown', code: 'MUTATION_OUTCOME_UNKNOWN' }]);
+    expect(mocks.processMailFlagIntent).toHaveBeenCalledTimes(1);
   });
 });

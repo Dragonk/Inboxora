@@ -15,6 +15,7 @@ import { WebSocketServer } from 'ws';
 import RedisStore from 'connect-redis';
 import 'dotenv/config';
 import { createMailFlagWorker } from './services/mailFlagState.js';
+import { resumeEmptyFolderJobs } from './services/folderEmptyJobs.js';
 import { startStorageMaintenance, stopStorageMaintenance } from './services/storageMaintenance.js';
 import { redisClient } from './services/redis.js';
 
@@ -384,6 +385,11 @@ setInterval(() => retryConversationIngestFailures({ limit: 25 }).catch(err => co
 // Retry calendar invitations whose SMTP delivery failed, so a transient outage
 // does not leave a saved event whose invitation never reached the attendees.
 startCalendarInvitationOutboxWorker();
+// A native folder empty is minutes of provider deletes: resume one interrupted
+// by a restart from its durable cursor instead of leaving the folder half empty.
+if (process.env.NODE_ENV !== 'test') {
+  resumeEmptyFolderJobs(imapManager).catch(err => console.error('Empty-folder job resume failed:', err instanceof Error ? err.message : err));
+}
 const mailFlagWorker = createMailFlagWorker({manager:imapManager});
 if (process.env.NODE_ENV !== 'test' && process.env.E2E_DISABLE_IMAP_CONNECT !== 'true') mailFlagWorker.start();
 const scheduledMailWorker = createScheduledMailWorker();

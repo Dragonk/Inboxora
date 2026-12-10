@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('./db.js', () => ({ query: vi.fn() }));
-vi.mock('./providerMailFlagWrite.js', () => ({ pushProviderMessageFlag: vi.fn(async () => ({ status: 'confirmed' })) }));
-import { pushProviderMessageFlag } from './providerMailFlagWrite.js';
+vi.mock('./providerMailFlagWrite.js', () => ({
+  pushProviderMessageFlag: vi.fn(async () => ({ status: 'confirmed' })),
+  pushProviderMessageFlags: vi.fn(async (inputs: Array<{ messageId: string }>) => inputs.map(input => ({ id: input.messageId, status: 'confirmed' }))),
+}));
+import { pushProviderMessageFlag, pushProviderMessageFlags } from './providerMailFlagWrite.js';
 vi.mock('../utils/mailUtils.js', () => ({
   resolveArchiveFolder: vi.fn(),
   isAllMailFolder: vi.fn(),
@@ -63,6 +66,7 @@ beforeEach(() => {
   query.mockReset();
   query.mockResolvedValue({ rows: [] });
   vi.mocked(pushProviderMessageFlag).mockResolvedValue({ status: 'confirmed' });
+  vi.mocked(pushProviderMessageFlags).mockImplementation(async inputs => inputs.map(input => ({ id: input.messageId, status: 'confirmed' })));
 });
 
 describe('applyInboxRules — forwarding', () => {
@@ -852,5 +856,115 @@ describe('applyInboxRules — unconfirmed durable flag writes', () => {
     await applyInboxRules([mkMsg()], account, mockImap);
     expect(events).toEqual(['confirmed', 'move']);
     expect(mockImap.setFlag).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyInboxRules — page action batching', () => {
+  it('moves a whole page with one provider move per destination', async () => {
+    const rule = mkRule([{ type: 'move', value: 'INBOX/Processed' }]);
+    query
+      .mockResolvedValueOnce({ rows: [rule] })
+      .mockResolvedValue({ rows: [] });
+    mockImap.bulkMoveMessages.mockResolvedValue({
+      failed: [],
+      uidMap: new Map([[100, 200], [101, 201], [102, 202]]),
+    });
+
+    const messages = [
+      mkMsg({ id: 'msg-1', uid: 100 }),
+      mkMsg({ id: 'msg-2', uid: 101 }),
+      mkMsg({ id: 'msg-3', uid: 102 }),
+    ];
+    const result = await applyInboxRules(messages, account, mockImap);
+
+    expect(mockImap.bulkMoveMessages).toHaveBeenCalledOnce();
+    expect(mockImap.bulkMoveMessages).toHaveBeenCalledWith(account, [100, 101, 102], 'INBOX', 'INBOX/Processed');
+    expect(result.remaining).toHaveLength(0);
+    const folderUpdates = query.mock.calls.filter(([sql]) => String(sql).startsWith('UPDATE messages SET folder = $1, uid = $2'));
+    expect(folderUpdates.map(([, params]) => params)).toEqual([
+      ['INBOX/Processed', 200, 'msg-1'],
+      ['INBOX/Processed', 201, 'msg-2'],
+      ['INBOX/Processed', 202, 'msg-3'],
+    ]);
+  });
+
+  it('keeps a failed uid out of the batch result while its siblings still move', async () => {
+    const rule = mkRule([{ type: 'move', value: 'INBOX/Processed' }]);
+    query
+      .mockResolvedValueOnce({ rows: [rule] })
+      .mockResolvedValue({ rows: [] });
+    mockImap.bulkMoveMessages.mockResolvedValue({
+      failed: [101],
+      uidMap: new Map([[100, 200], [102, 202]]),
+    });
+
+    const messages = [
+      mkMsg({ id: 'msg-1', uid: 100 }),
+      mkMsg({ id: 'msg-2', uid: 101 }),
+      mkMsg({ id: 'msg-3', uid: 102 }),
+    ];
+    const result = await applyInboxRules(messages, account, mockImap);
+
+    expect(result.remaining.map(message => message.id)).toEqual(['msg-2']);
+    expect(query.mock.calls.some(([sql, params]) =>
+      String(sql).startsWith('UPDATE messages SET folder = $1, uid = $2') && (params as unknown[])[2] === 'msg-2')).toBe(false);
+  });
+
+  it('dispatches one flag batch for a page of mark_read matches', async () => {
+    const rule = mkRule([{ type: 'mark_read' }]);
+    query.mockResolvedValue({ rows: [rule] });
+
+    const messages = [
+      mkMsg({ id: 'msg-1', uid: 100 }),
+      mkMsg({ id: 'msg-2', uid: 101 }),
+      mkMsg({ id: 'msg-3', uid: 102 }),
+    ];
+    const result = await applyInboxRules(messages, account, mockImap);
+
+    expect(pushProviderMessageFlag).not.toHaveBeenCalled();
+    expect(pushProviderMessageFlags).toHaveBeenCalledOnce();
+    expect(pushProviderMessageFlags).toHaveBeenCalledWith([
+      { userId: 'user-1', accountId: 'acc-1', messageId: 'msg-1', flag: '\\Seen', value: true },
+      { userId: 'user-1', accountId: 'acc-1', messageId: 'msg-2', flag: '\\Seen', value: true },
+      { userId: 'user-1', accountId: 'acc-1', messageId: 'msg-3', flag: '\\Seen', value: true },
+    ], expect.anything());
+    expect([...result.mutedIds].sort()).toEqual(['msg-1', 'msg-2', 'msg-3']);
+  });
+
+  it('hydrates missing IMAP bodies with bounded concurrency', async () => {
+    const messages = Array.from({ length: 6 }, (_, index) => mkMsg({ id: `msg-${index + 1}`, uid: 100 + index }));
+    const rule = mkRule([{ type: 'mark_read' }], {
+      conditions: [{ field: 'body', operator: 'contains', value: 'invoice' }],
+    });
+    query
+      .mockResolvedValueOnce({ rows: [rule] })
+      .mockResolvedValueOnce({ rows: messages.map(message => ({ id: message.id, body_text: null })) });
+    query.mockImplementation(async (sql, params) => {
+      if (String(sql).includes('FROM messages m JOIN email_accounts a')) {
+        return { rows: [{
+          id: account.id, user_id: account.user_id, uid: params?.[3], folder: params?.[4],
+          row_version: 1, body_text: null, body_html: null,
+        }] };
+      }
+      if (String(sql).includes('UPDATE messages m')) return { rows: [{ body_text: 'invoice' }] };
+      return { rows: [] };
+    });
+    let active = 0;
+    let peak = 0;
+    const port = mockImapManager({
+      ...mockImap,
+      fetchMessageBody: vi.fn(async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        active -= 1;
+        return { text: 'invoice' };
+      }),
+    });
+
+    await applyInboxRules(messages, account, port);
+
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
   });
 });

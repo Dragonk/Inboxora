@@ -1582,3 +1582,99 @@ already cached or loading.
   warnings, the production build and the mail navigation Playwright spec
   (`e2e/mail-navigation-performance.spec.ts`, 10 tests on chromium-desktop)
   pass.
+
+## Mail actions and rule runs: batching, bounded dispatch and durable cleanup
+
+This is the remaining mail-action/rule group of the 2026-12 performance audit
+(D7, D9, D10, D15, D16, D18).
+
+- **Rule execution (D7).** A rule page used to execute each message's actions
+  one by one and await every provider call. The engine now walks each message
+  as a step generator and runs one step per message per round, so equal
+  operations are coalesced: one durable flag-intent batch for the page and one
+  IMAP `MOVE` per destination group. Ordering inside a message is unchanged
+  (a later rule still sees the moved message's new folder/uid and read state);
+  only independent messages interleave. Body fallback reads for IMAP rules run
+  with four in flight instead of one at a time.
+- **Rule runs are background jobs (D7).** `POST /api/rules/run` validates
+  ownership, starts one run per user and answers `202 {jobId}`. Counters are
+  streamed as `rules_run_progress` over the WebSocket and the job remains
+  readable at `GET /api/rules/run/:jobId` for ten minutes. A second request
+  while a run is active joins it instead of scanning the INBOX twice.
+- **Bulk spam/ham (D9).** The selection is sent to
+  `POST /api/mail/messages/bulk-spam` or `/bulk-ham` (max 500 ids) instead of
+  one HTTP request per message. Moves run with three in flight and all
+  training rows are applied in one per-user transaction. The response reports
+  `moved`, `providerGone`, `failed[{id,error}]` and `trained`, so a per-message
+  failure is still visible; the client restores only failed rows.
+- **Dispatch deadline (D10).** The 2 s budget of a bulk flag request now
+  aborts the provider call already running, not just the next loop turn. An
+  aborted started write is reported `outcome_unknown` (code
+  `MUTATION_OUTCOME_UNKNOWN`) and its durable intent goes to readback; it is
+  never retried as a write. An abort before dispatch releases the claim as
+  pending, which is safe because no provider call was made.
+- **Emptying a native folder (D15).** Emptying a Graph/Gmail folder is now a
+  durable job (`mail_folder_empty_jobs`): the cursor is committed after each
+  50-message page, provider deletes run four at a time, local rows are deleted
+  as deletions are confirmed, and a restarted server resumes unfinished jobs
+  from their cursor. A provider `404` is treated as already gone (the local row
+  is a ghost); refused messages stay local and are reported in
+  `folder_emptied` (`ok:false`, `removed`, `refused`).
+- **On-demand folder sync (D16).** Repeated opens of an empty folder are
+  debounced per `(account, folder)` for 60 s on the client and on the server,
+  and only one sweep per account runs at a time; a repeat is answered
+  `{ok:true, skipped:'recent'|'in_flight'}`.
+- **Smaller fixes (D18).** The bulk-archive destination notification builds
+  its message→account map once instead of a nested scan per folder, and the
+  Sent `APPEND` after an SMTP send runs in the background instead of holding
+  the send response for up to 20 s.
+
+### Upgrade and migration
+
+`0186_mail_folder_empty_jobs.sql` (after `0185_provider_sync_hint_mail_scopes.sql`)
+creates the job table and its resume index. It is additive and touches no mail
+row. Apply migrations before rolling out this backend; jobs created afterwards
+resume automatically after a restart.
+
+### Known safe limitations
+
+- The rule batch interleaves messages; actions of different messages can reach
+  the provider in a different relative order than before. No rule's decision
+  depends on another message, and folder-count adjustments are still applied
+  per message.
+- `rules_run_progress` is best effort: a client that misses an event can read
+  the job with `GET /api/rules/run/:jobId`. The job registry is in-process, so
+  after a restart the status endpoint no longer knows the old job (its rule
+  effects are already durable).
+- A bulk spam/ham move is not rolled back when the single training transaction
+  fails; the response then reports `trainingFailed:true`, and retrying the same
+  selection finds the messages already in the destination and trains them.
+- Bulk spam/ham still moves one message at a time (three in flight), not in a
+  provider `$batch`: each move keeps its own mutation-journal claim and local
+  projection. The batching that this change adds is the training transaction.
+- The native folder sweep deletes four messages at a time rather than through
+  Graph's JSON `$batch` for the same reason: every delete keeps its own journal
+  claim and `outcome_unknown` handling. It also does not use the provider's
+  batch endpoint, so a large folder is still one provider call per message.
+- Emptying a native folder is not a provider transaction: a crash between a
+  confirmed provider delete and the local delete is repaired by the resume
+  (the provider answers `404` and the local row is removed). A refused message
+  stays until the next provider delta or a new run.
+- The empty-folder job resumes `pending`/`running` rows only; a job that ended
+  `failed` needs a new request. The 60 s folder-sync debounce is per process
+  and per account: another backend replica may still sweep once.
+
+### Validation
+
+- Backend: `inboxRules.test.ts` (one MOVE for a page per destination, per-uid
+  failure isolation, one flag batch for a page, bounded body hydration),
+  `rules.test.ts` (`/rules/run` answers `202` and broadcasts the completed
+  progress), `mail.spam.test.ts` (a two-message bulk trains in one
+  transaction), `providerMailFlagWrite.test.ts` (an aborted started write is
+  `outcome_unknown` without a retry), `folderEmptyJobs.test.ts` (a job resumes
+  from its cursor and keeps refused rows), `mail.syncFolder.test.ts` (repeated
+  opens and a concurrent open sweep once), `migrationIntegrity.test.ts`, and
+  the existing mail/rules/flag/send suites pass. `tsc --noEmit` and ESLint
+  (`--max-warnings 0`) pass on the touched files.
+- Frontend: `MessageList.folderSync.test.ts` proves a second open of the same
+  empty folder makes no second sync request; `tsc --noEmit` and ESLint pass.

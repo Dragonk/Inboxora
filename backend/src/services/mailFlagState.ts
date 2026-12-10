@@ -173,6 +173,12 @@ export interface MailFlagWorkerPort extends ImapFlagPort {
 }
 export interface MailFlagPorts {
     shouldStop?: () => boolean;
+    /**
+     * The caller's deadline. Provider calls are cancelled when it aborts, and a
+     * write already dispatched when it fires is left as outcome_unknown for
+     * readback instead of being retried.
+     */
+    signal?: AbortSignal;
     manager: MailFlagWorkerPort;
     write?: (state: MessageState, account: EmailAccountRow, intent: Intent) => Promise<ProviderAdapterOutcome<void>>;
     read?: (state: MessageState, account: EmailAccountRow) => Promise<{
@@ -196,15 +202,18 @@ async function writeFlag(state: MessageState, account: EmailAccountRow, intent: 
     if (ports.write)
         return ports.write(state, account, intent);
     const payload = { providerMessageId: state.identity.providerId ?? '', flag: intent.flag, value: intent.value, intentAt: String(intent.generation) };
-    const context = { operationId: `${intent.message_id}:${intent.generation}`, signal: AbortSignal.timeout(20000) };
+    // The request deadline bounds a started provider call too, not just how long
+    // the request waits for the next one. An abort surfaces as outcome_unknown.
+    const timeout = AbortSignal.timeout(20000);
+    const context = { operationId: `${intent.message_id}:${intent.generation}`, signal: ports.signal ? AbortSignal.any([timeout, ports.signal]) : timeout };
     if (state.identity.transport === 'microsoft_graph' || state.identity.transport === 'gmail_api') {
         if (!state.identity.connection)
             return { status: 'permanent', code: 'PROVIDER_AUTH_REQUIRED' };
         if (!state.identity.providerId)
             return { status: 'permanent', code: 'RESOURCE_NOT_FOUND' };
         if (state.identity.transport === 'microsoft_graph')
-            return graphFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsFor(state.identity.connection, ports) } }).perform(payload, context);
-        return gmailFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: googleConfigFromEnv() } }).perform(payload, context);
+            return graphFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsFor(state.identity.connection, ports), ...(ports.signal ? { signal: ports.signal } : {}) } }).perform(payload, context);
+        return gmailFlagMutationAdapter({ api: { userId: state.user_id, connectionId: state.identity.connection, config: googleConfigFromEnv(), ...(ports.signal ? { signal: ports.signal } : {}) } }).perform(payload, context);
     }
     try {
         await ports.manager.setFlag(account, state.identity.uid, state.identity.folder, intent.flag, intent.value, state.identity.uidValidity);
@@ -230,7 +239,7 @@ async function readFlags(state: MessageState, account: EmailAccountRow, ports: M
             flag?: {
                 flagStatus?: string;
             };
-        }>({ userId: state.user_id, connectionId: identity.connection, immutableIds: await immutableIdsFor(identity.connection, ports) }, `/me/messages/${encodeURIComponent(identity.providerId)}?$select=id,isRead,flag`);
+        }>({ userId: state.user_id, connectionId: identity.connection, immutableIds: await immutableIdsFor(identity.connection, ports), ...(ports.signal ? { signal: ports.signal } : {}) }, `/me/messages/${encodeURIComponent(identity.providerId)}?$select=id,isRead,flag`);
         if (result?.id !== identity.providerId || typeof result.isRead !== 'boolean' || !result.flag || !['flagged', 'notFlagged', 'complete'].includes(result.flag.flagStatus ?? ''))
             throw new Error('Invalid Graph flag readback');
         return { isRead: result.isRead, isStarred: result.flag.flagStatus === 'flagged' };
@@ -241,7 +250,7 @@ async function readFlags(state: MessageState, account: EmailAccountRow, ports: M
         const result = await googleApiFetch<{
             id?: string;
             labelIds?: string[];
-        }>({ userId: state.user_id, connectionId: identity.connection, config: googleConfigFromEnv() }, `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(identity.providerId)}?format=minimal`);
+        }>({ userId: state.user_id, connectionId: identity.connection, config: googleConfigFromEnv(), ...(ports.signal ? { signal: ports.signal } : {}) }, `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(identity.providerId)}?format=minimal`);
         const labels = result?.labelIds === undefined ? [] : result.labelIds;
         if (result?.id !== identity.providerId || !Array.isArray(labels) || !labels.every(label => typeof label === 'string'))
             throw new Error('Invalid Gmail flag readback');
@@ -463,6 +472,12 @@ export async function processMailFlagIntent(messageId: string, flag: string, por
     AND next_attempt_at<=NOW() AND (lease_until IS NULL OR lease_until<NOW()) RETURNING *`, [messageId, flag, token, expectedGeneration ?? null])).rows[0];
     if (!claim)
         return { status: 'pending' };
+    // Nothing was dispatched in this invocation yet, so releasing the claim is a
+    // safe retry. An abort *during* the write is different: it stays unknown.
+    if (ports.signal?.aborted) {
+        await query('UPDATE mail_flag_intents SET lease_token=NULL,lease_until=NULL WHERE message_id=$1 AND flag=$2 AND lease_token=$3', [messageId, flag, token]);
+        return { status: 'pending' };
+    }
     const state = (await query<MessageState>(`${STATE_SQL} WHERE m.id=$1 AND a.user_id=$2`, [messageId, claim.user_id])).rows[0];
     const account = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id=$1 AND user_id=$2 AND enabled=true', [claim.account_id, claim.user_id])).rows[0];
     let outcome: ProviderAdapterOutcome<void> = { status: 'permanent', code: 'MAIL_IDENTITY_CHANGED' };

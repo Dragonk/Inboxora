@@ -189,7 +189,7 @@ export interface ManualFeedbackInput {
 // The flip path deliberately rebuilds instead of trying to subtract
 // decay-weighted token counts: corrections are rare, and a rebuild is exactly
 // what the next full retrain would compute.
-export async function recordManualFeedback(input: ManualFeedbackInput): Promise<SpamModelState | null> {
+async function applyManualFeedback(exec: QueryExecutor, input: ManualFeedbackInput): Promise<SpamModelState | null> {
   const identity = trainingIdentityFor({
     messageIdHeader: input.messageIdHeader,
     accountId: input.accountId,
@@ -199,64 +199,95 @@ export async function recordManualFeedback(input: ManualFeedbackInput): Promise<
     subject: input.subject,
     bodyText: input.bodyText,
   });
+
+  // Read the LATEST prior decision for this identity, deliberately
+  // without filtering on label: a flip must be visible as a flip.
+  let priorLabel: SpamLabel | null = null;
+  if (identity) {
+    const prior = await exec(
+      `SELECT label FROM spam_training_log
+        WHERE user_id = $1 AND training_identity = $2
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1`,
+      [input.userId, identity],
+    );
+    priorLabel = asSpamLabel(prior.rows[0]?.label);
+  }
+
+  await exec(
+    `INSERT INTO spam_training_log
+       (user_id, account_id, message_id_header, message_uid, folder, label, source,
+        subject, body_text, body_html, token_counts, flag_features, sender_domain, attachment_types,
+        training_identity)
+     VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7, $8, $9, $10, $11, $12, $13, $14)`,
+    [input.userId, input.accountId, input.messageIdHeader, input.messageUid, input.folder, input.label,
+     input.subject, input.bodyText, input.bodyHtml,
+     JSON.stringify(input.tokenCounts), JSON.stringify(input.flagFeatures),
+     input.senderDomain, input.attachmentTypes, identity],
+  );
+
+  if (priorLabel !== null && priorLabel === input.label) {
+    // Repeat confirmation: log only. Advance the raw feedback counter so
+    // it still reflects the log length, but leave the vocabulary and the
+    // usable split untouched.
+    const model = (await loadModel(exec, input.userId)) ?? createEmptyModel();
+    const next: SpamModelState = { ...model, trainingRecords: model.trainingRecords + 1 };
+    await saveModelWith(exec, input.userId, next);
+    return next;
+  }
+
+  if (priorLabel === null) {
+    const model = (await loadModel(exec, input.userId)) ?? createEmptyModel();
+    const tokens = tokenize(input.trainMessage);
+    const flagFeatures: FlagFeatures = extractFlagFeatures(input.trainMessage);
+    const next = updateIncremental(model, tokens, flagFeatures, input.label, { countUsable: true });
+    await saveModelWith(exec, input.userId, next);
+    return next;
+  }
+
+  // Label flipped: rebuild so incremental and full retrain agree.
+  const rebuilt = await rebuildModelFromLog(exec, input.userId);
+  return rebuilt.model;
+}
+
+export async function recordManualFeedback(input: ManualFeedbackInput): Promise<SpamModelState | null> {
   return runUserExclusive(input.userId, async () => {
     try {
       return await withTransaction(async (client) => {
         const exec: QueryExecutor = (text, params) => client.query<DbRow>(text, params);
-
-        // Read the LATEST prior decision for this identity, deliberately
-        // without filtering on label: a flip must be visible as a flip.
-        let priorLabel: SpamLabel | null = null;
-        if (identity) {
-          const prior = await exec(
-            `SELECT label FROM spam_training_log
-              WHERE user_id = $1 AND training_identity = $2
-              ORDER BY created_at DESC, id DESC
-              LIMIT 1`,
-            [input.userId, identity],
-          );
-          priorLabel = asSpamLabel(prior.rows[0]?.label);
-        }
-
-        await exec(
-          `INSERT INTO spam_training_log
-             (user_id, account_id, message_id_header, message_uid, folder, label, source,
-              subject, body_text, body_html, token_counts, flag_features, sender_domain, attachment_types,
-              training_identity)
-           VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7, $8, $9, $10, $11, $12, $13, $14)`,
-          [input.userId, input.accountId, input.messageIdHeader, input.messageUid, input.folder, input.label,
-           input.subject, input.bodyText, input.bodyHtml,
-           JSON.stringify(input.tokenCounts), JSON.stringify(input.flagFeatures),
-           input.senderDomain, input.attachmentTypes, identity],
-        );
-
-        if (priorLabel !== null && priorLabel === input.label) {
-          // Repeat confirmation: log only. Advance the raw feedback counter so
-          // it still reflects the log length, but leave the vocabulary and the
-          // usable split untouched.
-          const model = (await loadModel(exec, input.userId)) ?? createEmptyModel();
-          const next: SpamModelState = { ...model, trainingRecords: model.trainingRecords + 1 };
-          await saveModelWith(exec, input.userId, next);
-          return next;
-        }
-
-        if (priorLabel === null) {
-          const model = (await loadModel(exec, input.userId)) ?? createEmptyModel();
-          const tokens = tokenize(input.trainMessage);
-          const flagFeatures: FlagFeatures = extractFlagFeatures(input.trainMessage);
-          const next = updateIncremental(model, tokens, flagFeatures, input.label, { countUsable: true });
-          await saveModelWith(exec, input.userId, next);
-          return next;
-        }
-
-        // Label flipped: rebuild so incremental and full retrain agree.
-        const rebuilt = await rebuildModelFromLog(exec, input.userId);
-        return rebuilt.model;
+        return applyManualFeedback(exec, input);
       });
     } finally {
       // Runs on commit, rollback and throw alike: never serve a snapshot that
       // the transaction may have changed or discarded.
       invalidateModelCache(input.userId);
+    }
+  });
+}
+
+/**
+ * Record several manual decisions as ONE training transaction.
+ *
+ * A bulk spam/ham action used to take the per-user serializer once per message,
+ * turning N provider moves into N serialized transactions. The entries are
+ * applied in order inside one transaction, so each sees the previous one's
+ * writes exactly as a full retrain would; a failure rolls the whole batch back
+ * instead of leaving half the decisions logged.
+ */
+export async function recordManualFeedbackBatch(inputs: readonly ManualFeedbackInput[]): Promise<SpamModelState | null> {
+  if (!inputs.length) return null;
+  const userId = inputs[0]!.userId;
+  if (inputs.some(input => input.userId !== userId)) throw new Error('A feedback batch belongs to one user');
+  return runUserExclusive(userId, async () => {
+    try {
+      return await withTransaction(async (client) => {
+        const exec: QueryExecutor = (text, params) => client.query<DbRow>(text, params);
+        let model: SpamModelState | null = null;
+        for (const input of inputs) model = await applyManualFeedback(exec, input);
+        return model;
+      });
+    } finally {
+      invalidateModelCache(userId);
     }
   });
 }

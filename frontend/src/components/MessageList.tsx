@@ -76,6 +76,26 @@ const DESKTOP_TITLEBAR_SEARCH = isElectronShell();
 const SEARCH_MAX_ATTEMPTS = 4;
 const SEARCH_RETRY_DELAY_MS = 750;
 
+// Opening an empty folder asks the server for an on-demand sync. The server sweep
+// is account-wide, so re-opening the same still-empty folder must not repeat it:
+// remember the attempt per account+folder for a minute. The list effect re-runs on
+// every refresh, which used to turn each one into another full sweep.
+const FOLDER_SYNC_NEGATIVE_MS = 60_000;
+const folderSyncAttempts = new Map<string, number>();
+function shouldRequestFolderSync(accountId: string, folder: string): boolean {
+  const key = `${accountId}\u0000${folder}`;
+  const now = Date.now();
+  const at = folderSyncAttempts.get(key);
+  if (at !== undefined && now - at < FOLDER_SYNC_NEGATIVE_MS) return false;
+  folderSyncAttempts.set(key, now);
+  if (folderSyncAttempts.size > 100) {
+    for (const [entry, timestamp] of folderSyncAttempts) {
+      if (now - timestamp >= FOLDER_SYNC_NEGATIVE_MS) folderSyncAttempts.delete(entry);
+    }
+  }
+  return true;
+}
+
 // Mail rows are virtualized: only the rows around the viewport stay mounted.
 // Rows have dynamic heights (snippets, expanded thread children, mobile
 // layout), so this is only the size used until a row reports its real height.
@@ -702,9 +722,12 @@ function MessageList() {
               setHasMoreMessages(pageHasMore(data, 0, pageSize));
             }
 
-            // If a specific non-INBOX folder opened empty, trigger an on-demand IMAP sync.
+            // If a specific non-INBOX folder opened empty, trigger an on-demand sync.
             // The backend will broadcast sync_complete → inboxora:refresh once done.
-            if (data.messages.length === 0 && selectedAccountId && selectedFolder !== 'INBOX') {
+            // A repeat within the negative-cache window is the same empty answer, so
+            // it neither re-sweeps the account nor flashes the syncing state.
+            if (data.messages.length === 0 && selectedAccountId && selectedFolder !== 'INBOX'
+              && shouldRequestFolderSync(selectedAccountId, selectedFolder)) {
               setFolderSyncing(true);
               api.syncFolder(selectedAccountId, selectedFolder)
                 .catch(err => console.error('syncFolder failed:', toAppError(err).message))
@@ -1582,9 +1605,19 @@ function MessageList() {
       }
     };
 
-    const performCall = (id: string) => {
-      const fn = label === 'spam' ? api.markSpam : api.markHam;
-      return fn(id).catch(err => ({ __failed: true, id, message: toAppError(err).message }));
+    // One bulk request per chunk instead of one HTTP request per message; the
+    // server bounds the moves and trains the whole chunk in one transaction.
+    const BULK_SPAM_CHUNK = 100;
+    const performChunk = async (chunk: string[]): Promise<string[]> => {
+      try {
+        const result = await (label === 'spam' ? api.bulkMarkSpam(chunk) : api.bulkMarkHam(chunk)) as {
+          failed?: Array<{ id: string }>;
+        };
+        return (result.failed ?? []).map(failure => failure.id);
+      } catch (err) {
+        console.error('Bulk spam action failed:', toAppError(err).message);
+        return chunk;
+      }
     };
 
     // The call fires 4.5s later; a logout in between must not let it update the
@@ -1594,11 +1627,13 @@ function MessageList() {
       if (settled) return;
       if (useStore.getState().authEpoch !== epochAtSchedule) return;
       timers.delete('__call__');
-      const results = await Promise.allSettled(ids.map(performCall));
       const failed: string[] = [];
-      results.forEach((r, i) => {
-        if (r.status === 'rejected' || r.value?.__failed) failed.push(ids[i]);
-      });
+      for (let start = 0; start < ids.length; start += BULK_SPAM_CHUNK) {
+        const chunkFailures = await performChunk(ids.slice(start, start + BULK_SPAM_CHUNK));
+        // Undo restores everything itself; never restore or re-count a later chunk over it.
+        if (settled) return;
+        failed.push(...chunkFailures);
+      }
       if (failed.length) {
         const failedMsgs = messages.filter(m => failed.includes(m.id));
         useStore.getState().restoreMessages(failedMsgs);

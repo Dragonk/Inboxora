@@ -1304,10 +1304,10 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
     const sentFolder = await resolveSentFolder(accountId, account.folder_mappings);
     console.log(`Post-send: ${redactEmail(account.email_address || '')} sentFolder=${sentFolder} autoSaves=${serverAutoSaves}`);
 
-    // sentCopySaved: null = not applicable (server auto-saves, no Sent folder resolved, or a non-SMTP
-    // transport); true/false = whether OUR IMAP APPEND landed the Sent copy. Surfaced to the client so
-    // it can warn when a delivered message could not be saved to Sent.
-    let sentCopySaved = null;
+    // The Sent copy is no longer awaited on the send path: a manual APPEND runs after the
+    // response (below), and the provider-autosave verification reports only through its own
+    // background sync. The client is told the resolved folder, not a save result it no
+    // longer has when it answers.
     const sentMeta = sentFolder ? {
       messageId,
       subject: normalizedSubject,
@@ -1333,41 +1333,43 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
         // Non-auto-saving account: APPEND the Sent copy ourselves — exactly ONCE. IMAP
         // APPEND is NOT idempotent (unlike a \Seen flag), so we must not retry: a retry
         // whose first attempt merely timed out (but still lands on the server) would store
-        // a SECOND copy. Bound the wait so a stalled connection can't hang the response;
-        // the abandoned append can at worst still save the single copy. On failure, warn
-        // the user and schedule a fallback sync in case the append landed late. Audit [2].
-        sentCopySaved = false;
-        try {
-          const { uid } = await Promise.race([
-            imapManager.appendToSent(account, sentFolder, rendered.raw),
-            new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Sent APPEND timed out')), 20000)),
-          ]);
-          sentCopySaved = true;
-          if (uid && sentMeta) {
-            await imapManager.upsertSentMessageRecord(account, sentFolder, uid, sentMeta)
-              .catch(err => console.warn('Sent metadata upsert failed:', err.message));
-          }
-          setTimeout(() => {
-            imapManager.syncFolderOnDemand(account, sentFolder)
-              // Once the Sent copy is in the DB, notify label plugins the message synced: GTD
-              // re-runs transitions for its thread (a reply to a Todo/Someday thread means the
-              // owner acted, so that label should drop). The sent message reaches no other hook
-              // (Sent isn't INBOX, and the tick watches only the state folders), so this is the
-              // only trigger. The hook swallows per-plugin errors — the next inbound sync / tick
-              // self-heals.
-              .then(() => pluginRegistry.runHook('onSentMessage', { imapManager: imapManager.pluginFacade, account, messageId: composed.messageId }))
-              .catch(e => console.error(`Post-append sync failed: ${e.message}`));
-          }, 1000);
-        } catch (caught) {
-          const appendErr = toAppError(caught);
-          console.error(`IMAP append to Sent failed for ${redactEmail(account.email_address || '')}/${sentFolder}: ${appendErr.message}`);
-          // The append may still have landed (or land shortly) — pull the folder so a
-          // late-completing append self-corrects the DB rather than staying invisible.
-          setTimeout(() => {
-            imapManager.syncFolderOnDemand(account, sentFolder)
-              .catch(e => console.error(`Post-append fallback sync failed: ${e.message}`));
-          }, 8000);
-        }
+        // a SECOND copy. It runs after the response because SMTP delivery is what the send
+        // promises; a stalled IMAP connection must not hold the composer open. On failure,
+        // schedule a fallback sync in case the append landed late. Audit [2].
+        setImmediate(() => {
+          void (async () => {
+            try {
+              const { uid } = await Promise.race([
+                imapManager.appendToSent(account, sentFolder, rendered.raw),
+                new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Sent APPEND timed out')), 20000)),
+              ]);
+              if (uid && sentMeta) {
+                await imapManager.upsertSentMessageRecord(account, sentFolder, uid, sentMeta)
+                  .catch(err => console.warn('Sent metadata upsert failed:', err.message));
+              }
+              setTimeout(() => {
+                imapManager.syncFolderOnDemand(account, sentFolder)
+                  // Once the Sent copy is in the DB, notify label plugins the message synced: GTD
+                  // re-runs transitions for its thread (a reply to a Todo/Someday thread means the
+                  // owner acted, so that label should drop). The sent message reaches no other hook
+                  // (Sent isn't INBOX, and the tick watches only the state folders), so this is the
+                  // only trigger. The hook swallows per-plugin errors — the next inbound sync / tick
+                  // self-heals.
+                  .then(() => pluginRegistry.runHook('onSentMessage', { imapManager: imapManager.pluginFacade, account, messageId: composed.messageId }))
+                  .catch(e => console.error(`Post-append sync failed: ${e.message}`));
+              }, 1000);
+            } catch (caught) {
+              const appendErr = toAppError(caught);
+              console.error(`IMAP append to Sent failed for ${redactEmail(account.email_address || '')}/${sentFolder}: ${appendErr.message}`);
+              // The append may still have landed (or land shortly) — pull the folder so a
+              // late-completing append self-corrects the DB rather than staying invisible.
+              setTimeout(() => {
+                imapManager.syncFolderOnDemand(account, sentFolder)
+                  .catch(e => console.error(`Post-append fallback sync failed: ${e.message}`));
+              }, 8000);
+            }
+          })();
+        });
       } else {
         // Verify provider autosave before falling back to exactly one APPEND. This keeps
         // OAuth/Gmail accounts free of routine duplicates while preventing a delivered
@@ -1404,9 +1406,6 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
       sendResult.accepted = acceptedRecipients;
       sendResult.rejected = rejectedRecipients;
     }
-    // Surface only the problem case so existing success handling is unchanged; the UI warns
-    // when a delivered message could not be saved to the account's Sent folder.
-    if (sentCopySaved === false) sendResult.sentCopySaved = false;
     // Tell the client which Sent folder we actually resolved to, so its post-send "View"
     // navigates to the real folder rather than recomputing from a possibly-stale mapping (#386).
     if (sentFolder) sendResult.sentFolder = sentFolder;

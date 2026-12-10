@@ -125,4 +125,35 @@ describe('POST /api/mail/messages/:id/spam — atomic training write', () => {
     expect(String(inserts[0]?.[0])).toContain('token_counts');
     expect(imapManager.moveMessage).not.toHaveBeenCalled();
   });
+
+  it('trains a bulk selection in ONE transaction instead of one per message', async () => {
+    const ids = [
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2',
+    ];
+    query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT m.id, m.account_id, a.folder_mappings FROM messages m')) {
+        return { rows: ids.map(id => ({ id, account_id: ACCOUNT_ID, folder_mappings: { spam: 'Spam' } })) };
+      }
+      if (sql.includes('SELECT m.*, a.user_id, a.folder_mappings FROM messages m')) {
+        const id = (params as string[])[0];
+        return { rows: [{ ...MESSAGE_ROW, id, uid: id === ids[0] ? 42 : 43 }] };
+      }
+      if (sql.startsWith('SELECT * FROM email_accounts')) return { rows: [ACCOUNT_ROW] };
+      if (sql.includes('SELECT 1 FROM folders')) return { rows: [{}] };
+      return { rows: [] };
+    });
+    withTransaction.mockClear();
+
+    const res = await fetch(`${base}/api/mail/messages/bulk-spam`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { moved: string[]; trained: number };
+    expect(body.moved).toHaveLength(2);
+    expect(body.trained).toBe(2);
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+    const inserts = query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO spam_training_log'));
+    expect(inserts).toHaveLength(2);
+  });
 });
