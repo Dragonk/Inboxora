@@ -18,6 +18,19 @@ interface SearchAccount extends UnifiedInboxAccount {
 /** A provider search that failed, reported next to the local results it did not block. */
 interface ProviderSearchError { accountId: string; code?: string; error: string }
 
+/** Live (keystroke) search answers after this long even when a provider is slow:
+ * the shared coordinator keeps working and the client's retry reads its result. */
+export const LIVE_PROVIDER_BUDGET_MS = 300;
+/** An explicit full search is allowed to wait for the provider fan-out. */
+export const FULL_PROVIDER_BUDGET_MS = 8000;
+/** Live search hydrates a small first window; pagination grows the shared job. */
+export const LIVE_PROVIDER_MAX_RESULTS = 100;
+/** Below this length a live query is still being typed and matches too broadly. */
+export const MIN_LIVE_SEARCH_CHARS = 2;
+/** MCP pages are capped at 5000; the HTTP route keeps the same ceiling so a deep
+ * OFFSET cannot turn into a repeated full scan. */
+export const MAX_SEARCH_OFFSET = 5000;
+
 // Wraps a positive condition so that when negated it also matches rows where the
 // underlying columns are NULL (COALESCE(..., false) treats NULL as "not a match",
 // which NOT then flips to a match — the intuitive meaning of exclusion).
@@ -48,16 +61,29 @@ export function shouldExcludeTrashFromSearch(folderScope: string | null) {
   return true;
 }
 
-export function trashFolderExclusionCondition() {
+/**
+ * Resolve the trash-like folder paths once per account instead of letting the
+ * search predicate re-scan `folders` for every message. The arrays are passed as
+ * parallel uuid[]/text[] parameters and unnested once as a relation.
+ */
+export async function trashFolderPairs(accountIds: readonly string[]): Promise<Array<{ accountId: string; path: string }>> {
+  if (!accountIds.length) return [];
+  const rows = await query<{ account_id: string; path: string }>(
+    `SELECT account_id, path FROM folders
+      WHERE account_id = ANY($1::uuid[])
+        AND (special_use = '\\Trash' OR lower(name) LIKE '%trash%' OR lower(name) LIKE '%deleted%')`,
+    [accountIds],
+  );
+  return rows.rows.map(row => ({ accountId: row.account_id, path: row.path }));
+}
+
+export function trashFolderExclusionCondition(accountIndex: number, pathIndex: number) {
   return `NOT EXISTS (
         SELECT 1
-        FROM folders f
-        WHERE f.account_id = m.account_id
-          AND ((COALESCE(a.mail_transport,'') <> 'gmail_api' AND f.path = m.folder) OR
-            (a.mail_transport='gmail_api' AND EXISTS(SELECT 1 FROM message_labels tl WHERE tl.message_id=m.id AND tl.account_id=m.account_id AND tl.folder_path=f.path)))
-          AND (f.special_use = '\\Trash'
-               OR lower(f.name) LIKE '%trash%'
-               OR lower(f.name) LIKE '%deleted%')
+        FROM unnest($${accountIndex}::uuid[], $${pathIndex}::text[]) AS tf(account_id, folder_path)
+        WHERE tf.account_id = m.account_id
+          AND ((COALESCE(a.mail_transport,'') <> 'gmail_api' AND tf.folder_path = m.folder) OR
+            (a.mail_transport='gmail_api' AND EXISTS(SELECT 1 FROM message_labels tl WHERE tl.message_id=m.id AND tl.account_id=m.account_id AND tl.folder_path=tf.folder_path)))
       )`;
 }
 
@@ -92,9 +118,19 @@ export async function searchMail(userId: string, input: Record<string, unknown>,
   const accountId = queryString(input.accountId);
   const limit = queryInt(input.limit, 50);
   const offset = queryInt(input.offset, 0);
+  const full = input.full === true || queryString(input.full) === '1' || queryString(input.full) === 'true';
   const trimmed = q.trim();
   if (!trimmed) return ({ messages: [] });
   if (trimmed.length > 500) throw Object.assign(new Error('Search query too long'), { statusCode: 400 });
+  // A live search below the minimum is still being typed; it would match most of
+  // the mailbox. An explicit full search (full=1) keeps working for short queries.
+  if (!full && trimmed.length < MIN_LIVE_SEARCH_CHARS) {
+    return ({ messages: [], nextOffset: null, query: q, coverage: 'local_only' });
+  }
+  if (offset > MAX_SEARCH_OFFSET) {
+    throw Object.assign(new Error('Search offset is too large; narrow the query instead.'), { statusCode: 400 });
+  }
+  const off = Math.max(0, offset);
 
   const accountsResult = await query<SearchAccount>(
     'SELECT id, user_id, include_in_unified_inbox, mail_transport, provider_connection_id FROM email_accounts WHERE user_id = $1 AND enabled = true',
@@ -207,22 +243,24 @@ export async function searchMail(userId: string, input: Record<string, unknown>,
     // Deleting moves mail into Trash, where it remains searchable by explicit
     // folder queries like in:trash. Keep ordinary all-folder searches from
     // resurfacing freshly-deleted messages after the optimistic UI guard expires.
-    conditions.push(trashFolderExclusionCondition());
+    // The trash paths are resolved once for the whole request, not per row.
+    const trash = await trashFolderPairs(targetIds);
+    if (trash.length) {
+      params.push(trash.map(pair => pair.accountId));
+      const trashAccountIndex = p++;
+      params.push(trash.map(pair => pair.path));
+      conditions.push(trashFolderExclusionCondition(trashAccountIndex, p++));
+    }
   }
 
   if (access?.folders !== undefined && access.folders !== null) {
-    params.push(JSON.stringify(access.folders));
-    conditions.push(searchFolderAccessCondition(p++));
+    // The restriction is already parsed in JS; hand it over as two arrays so the
+    // SQL side unnests it once instead of expanding JSON per candidate row.
+    params.push(access.folders.map(folder => folder.accountId));
+    const folderAccountIndex = p++;
+    params.push(access.folders.map(folder => folder.path));
+    conditions.push(searchFolderAccessCondition(folderAccountIndex, p++));
   }
-  if (textConditions.length) {
-    // A provider confirms the whole parsed text expression. Its metadata-only
-    // hits must not fail again just because their body is not cached locally.
-    params.push(remoteIds);
-    conditions.push(`((${textConditions.join(' AND ')}) OR m.id=ANY($${p++}::uuid[]))`);
-  }
-  const off = Math.max(0, offset);
-  params.push(cap + 1);
-  params.push(off);
 
   const runLocalSearch = () => query(`
       SELECT
@@ -238,18 +276,31 @@ export async function searchMail(userId: string, input: Record<string, unknown>,
       LIMIT $${p} OFFSET $${p + 1}
     `, params);
 
-  try {
-    // A full cached page cannot prove coverage: newer server matches or a
-    // different account may be entirely absent from the local sync window.
-    const remoteDeadline = Date.now() + 8000;
+  // ── Provider branch ──────────────────────────────────────────────────────
+  // Provider hits are only usable as proof for the free-text expression, so a
+  // filter-only query never pays for an outbound search. A live search waits a
+  // short typing budget; the shared coordinator keeps running afterwards and
+  // the client's retry reads the completed ordered id list.
+  const providerEligible = textConditions.length > 0;
+  const providerMax = full
+    ? Math.min(1000, Math.max(1, off + cap + 1))
+    : Math.min(LIVE_PROVIDER_MAX_RESULTS, Math.max(1, off + cap + 1));
+  const remoteDeadline = Date.now() + (full ? FULL_PROVIDER_BUDGET_MS : LIVE_PROVIDER_BUDGET_MS);
+
+  if (providerEligible) {
     await mapConcurrent(accounts.filter(account => targetIds.includes(account.id)), 3, async account => {
       try {
         const folders = await remoteSearchFolders(account.id, folderScope, folderFuzzy, access?.folders);
-        const result = await waitForRemoteSearch(() => searchRemoteAccount(account, { query: trimmed, folders, maxResults: Math.min(1000, Math.max(1, off + cap + 1)) }), remoteDeadline);
+        const result = await waitForRemoteSearch(
+          () => searchRemoteAccount(account, { query: trimmed, folders, maxResults: providerMax }),
+          remoteDeadline,
+        );
         remoteIds.push(...result.rowIds);
         partial ||= result.coverageIncomplete === true || Boolean(result.errors?.length);
         retryablePartial ||= result.retryable === true;
-        if (result.errors?.length) providerErrors.push({ accountId: account.id, code: 'SEARCH_INCOMPLETE', error: result.errors.join(' ') });
+        // A deadline partial is a pending background search, not a provider error
+        // the user must act on; the client retries and picks up the result.
+        if (result.errors?.length && !result.pending) providerErrors.push({ accountId: account.id, code: 'SEARCH_INCOMPLETE', error: result.errors.join(' ') });
       } catch (caught) {
         const error = toAppError(caught); partial = true;
         retryablePartial ||= error.name === 'TimeoutError' || error.name === 'AbortError' || (error as typeof error & { retryable?: boolean }).retryable === true;
@@ -258,18 +309,26 @@ export async function searchMail(userId: string, input: Record<string, unknown>,
         console.warn(`Provider search failed for account ${account.id}: ${error.code || 'unavailable'}`);
       }
     });
-    const result = await runLocalSearch();
-    return ({
-      messages: result.rows.slice(0, cap),
-      nextOffset: result.rows.length > cap ? off + cap : null,
-      partial,
-      retryablePartial,
-      coverage: partial ? 'partial' : 'provider_and_local',
-      query: q,
-      ...(providerErrors.length ? { providerErrors } : {}),
-    });
-  } catch (err) {
-    console.error('Search error:', err);
-    throw err;
   }
+
+  // A provider confirms the whole parsed text expression. Its metadata-only
+  // hits must not fail again just because their body is not cached locally.
+  // Pushed after the provider branch so the id list is a settled snapshot.
+  if (textConditions.length) {
+    params.push([...remoteIds]);
+    conditions.push(`((${textConditions.join(' AND ')}) OR m.id=ANY($${p++}::uuid[]))`);
+  }
+  params.push(cap + 1);
+  params.push(off);
+
+  const result = await runLocalSearch();
+  return ({
+    messages: result.rows.slice(0, cap),
+    nextOffset: result.rows.length > cap ? off + cap : null,
+    partial,
+    retryablePartial,
+    coverage: partial ? 'partial' : 'provider_and_local',
+    query: q,
+    ...(providerErrors.length ? { providerErrors } : {}),
+  });
 }

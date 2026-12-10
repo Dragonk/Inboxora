@@ -13,10 +13,10 @@ const f = vi.hoisted(() => ({
 
 vi.mock('../../db.js', () => ({
   query: f.query,
-  withTransaction: async (callback: (client: object) => unknown) => callback({}),
+  withTransaction: async (callback: (client: object) => unknown) => callback({ query: async () => ({ rows: [] }) }),
 }));
 vi.mock('../../providerAuthService.js', () => ({ googleConfigFromEnv: () => ({}) }));
-vi.mock('../../conversationRowIngest.js', () => ({ persistConversationCopyForRow: f.persist }));
+vi.mock('../../conversationRowIngest.js', () => ({ persistConversationCopiesForRows: f.persist }));
 vi.mock('../../mailSearchRemoteQuery.js', () => ({ gmailSearchQuery: (value: string) => value }));
 vi.mock('./gmailMail.js', () => ({
   fetchGmailMessageIds: f.fetchIds,
@@ -62,7 +62,9 @@ describe('Gmail provider mail search hydration', () => {
     expect(f.fetchMessage).toHaveBeenCalledWith(expect.any(Object), 'missing-local', 'full', expect.any(String));
     expect(f.localMessage).toHaveBeenCalledTimes(1);
     expect(f.apply).toHaveBeenCalledTimes(1);
-    expect(f.persist).toHaveBeenCalledWith('new-row', { id: 'account-1', user_id: 'user-1' });
+    // The whole page lands in one transaction and one conversation projection.
+    expect(f.persist).toHaveBeenCalledTimes(1);
+    expect(f.persist).toHaveBeenCalledWith(['new-row'], { id: 'account-1', user_id: 'user-1' });
     expect(new Set(result.rowIds)).toEqual(new Set(['local-row', 'new-row']));
     expect(result.truncated).toBe(false);
   });

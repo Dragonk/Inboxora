@@ -1,9 +1,10 @@
 import { query, withTransaction } from '../../db.js';
 import { googleConfigFromEnv, type FetchLike, type GoogleConfig } from '../../providerAuthService.js';
-import { persistConversationCopyForRow } from '../../conversationRowIngest.js';
+import { persistConversationCopiesForRows } from '../../conversationRowIngest.js';
 import { gmailSearchQuery } from '../../mailSearchRemoteQuery.js';
 import type { RemoteSearchResult } from '../../mailSearchRemote.js';
 import { fetchGmailMessageIds, fetchGmailMessage, localMessageForGmailMessage } from './gmailMail.js';
+import type { LocalGmailMessage } from './gmailMail.js';
 import { applyGmailMessage, gmailFolderPathByLabelId, syncGmailMailLabelsForAccount } from './gmailMailSync.js';
 import { mapConcurrent } from '../../../utils/mapConcurrent.js';
 
@@ -42,16 +43,38 @@ export async function ingestGmailMailSearch(input: {
       const existingProviderIds = new Set(existing.rows.map(row => row.provider_message_id));
       for (const row of existing.rows) rowIds.add(row.id);
       const missing = unique.filter(reference => !existingProviderIds.has(reference.id));
+      // Fetch the missing hits with bounded concurrency, then land the whole page
+      // in ONE transaction (a SAVEPOINT per hit keeps one bad message from
+      // discarding the rest) instead of one transaction per message.
+      const hydrated: LocalGmailMessage[] = [];
       await mapConcurrent(missing, 4, async reference => {
         const message = await fetchGmailMessage(api, reference.id, 'full', GMAIL_SEARCH_FIELDS);
         if (!message) { errors.push('A search result disappeared before it could be loaded.'); return; }
         const local = localMessageForGmailMessage(message, { accountId: input.accountId, pathByLabelId: paths });
         if (!local) { errors.push('A search result could not be projected.'); return; }
-        const applied = await withTransaction(client => applyGmailMessage(client, { accountId: input.accountId, pathByLabelId: paths }, local));
-        if (!applied) { errors.push('A search result could not be projected.'); return; }
-        rowIds.add(applied.id);
-        await persistConversationCopyForRow(applied.id, { id: input.accountId, user_id: input.userId });
+        hydrated.push(local);
       });
+      const appliedIds: string[] = [];
+      if (hydrated.length) {
+        await withTransaction(async client => {
+          for (const local of hydrated) {
+            await client.query('SAVEPOINT gmail_search_hydrate');
+            try {
+              const applied = await applyGmailMessage(client, { accountId: input.accountId, pathByLabelId: paths }, local);
+              if (!applied) throw new Error('A search result could not be projected.');
+              rowIds.add(applied.id);
+              appliedIds.push(applied.id);
+              await client.query('RELEASE SAVEPOINT gmail_search_hydrate');
+            } catch {
+              await client.query('ROLLBACK TO SAVEPOINT gmail_search_hydrate');
+              errors.push('A search result could not be projected.');
+            }
+          }
+        });
+        // The conversation projection owns its own serialized transaction and
+        // commits after the message page, exactly like the sync path.
+        await persistConversationCopiesForRows(appliedIds, { id: input.accountId, user_id: input.userId });
+      }
       pageToken = page.nextPageToken;
       if (pageToken && seenPages.has(pageToken)) { truncated = true; errors.push('The mail server repeated a search page.'); break; }
       if (pageToken) seenPages.add(pageToken);

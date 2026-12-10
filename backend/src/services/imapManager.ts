@@ -6653,6 +6653,25 @@ export class ImapManager {
     return junk ? [all, junk] : [all];
   }
 
+  /**
+   * Walk the mailbox from its newest UID downwards in growing windows. IMAP
+   * SEARCH answers with every matching UID in the range at once, so a broad
+   * query used to materialize and sort the whole folder just to keep the newest
+   * page. One window at a time lets the caller stop as soon as the page is
+   * filled; the window doubles so a rare query costs O(log n) searches instead
+   * of one round trip per fixed-size slice.
+   */
+  static *searchUidWindows(highestUid: number, initialWindow: number, maxWindow = 5000): Generator<{ lower: number; upper: number }> {
+    let upper = Math.floor(highestUid);
+    let size = Math.max(1, Math.floor(initialWindow));
+    const ceiling = Math.max(size, Math.floor(maxWindow));
+    while (upper >= 1) {
+      const lower = Math.max(1, upper - size + 1);
+      yield { lower, upper };
+      upper = lower - 1;
+      size = Math.min(size * 2, ceiling);
+    }
+  }
   /** Read server-side search hits without advancing sync cursors, classifying spam,
    * marking mail read or issuing another command inside an IMAP FETCH iterator. */
   async searchAccountMessages(input: RemoteSearchInput): Promise<RemoteSearchResult> {
@@ -6679,9 +6698,25 @@ export class ImapManager {
             const fetched: RawMessageInput[] = [];
             try {
               if (Date.now() >= expires) { retryable = true; throw new Error('Search deadline exceeded.'); }
-              const hits = (await searchUids(client, imapSearchQuery(input.query))).sort((a,b) => b-a);
-              const uids = hits.slice(0, maximum - rowIds.length);
-              truncated ||= hits.length > uids.length;
+              // Newest UID windows only: a broad SEARCH would materialize and
+              // sort every matching UID in the folder before fetching the page.
+              const need = maximum - rowIds.length;
+              const uidNext = Number(openMailbox(client)?.uidNext);
+              const hits: number[] = [];
+              let unvisited = false;
+              if (Number.isFinite(uidNext) && uidNext > 0) {
+                for (const range of ImapManager.searchUidWindows(uidNext - 1, Math.max(need, 50))) {
+                  if (hits.length >= need || Date.now() >= expires) { unvisited = true; break; }
+                  const found = await searchUids(client, { ...imapSearchQuery(input.query), uid: `${range.lower}:${range.upper}` });
+                  hits.push(...found.sort((a, b) => b - a));
+                }
+              } else {
+                // No mailbox metadata (bare client): keep the whole-folder search.
+                hits.push(...(await searchUids(client, imapSearchQuery(input.query))).sort((a, b) => b - a));
+              }
+              if (Date.now() >= expires) retryable = true;
+              const uids = hits.slice(0, need);
+              truncated ||= hits.length > uids.length || unvisited;
               if (uids.length) for await (const message of client.fetch(uids.join(','), providerFetchQuery(account, {
                 uid: true, flags: true, envelope: true, bodyStructure: true, internalDate: true, size: true, headers: true,
               }, providerCapabilitiesFromClient(client)), { uid: true })) fetched.push(message);

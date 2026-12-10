@@ -65,6 +65,8 @@ beforeEach(() => {
   query.mockReset();
   query.mockImplementation(async (sql: string) => {
     if (sql.includes('FROM email_accounts')) return { rows: accounts };
+    // Trash-path resolution for the local predicate; not part of the mail page.
+    if (sql.includes('FROM folders')) return { rows: [] };
     const rows = localPages[Math.min(searchQueries, localPages.length - 1)] ?? [];
     searchQueries += 1;
     return { rows };
@@ -180,4 +182,37 @@ describe('GET /api/search provider-side search', () => {
     expect(ingestMock).toHaveBeenCalledOnce();
     expect(searchQueries).toBe(1);
   });
+
+  it('skips the provider entirely when the query has no text terms its hits could prove', async () => {
+    accounts = [GRAPH_ACCOUNT];
+    localPages = [[{ id: 'm1' }]];
+
+    const response = await getSearch('q=from:alice%20is:unread&accountId=a1');
+
+    expect(response.status).toBe(200);
+    expect(ingestMock).not.toHaveBeenCalled();
+    expect(gmailMock).not.toHaveBeenCalled();
+  });
+
+  it('answers a 1-character live query without searching or calling the provider', async () => {
+    accounts = [GRAPH_ACCOUNT];
+    localPages = [[{ id: 'm1' }]];
+
+    const response = await getSearch('q=a&accountId=a1');
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ messages: [], coverage: 'local_only' });
+    expect(ingestMock).not.toHaveBeenCalled();
+    expect(searchQueries).toBe(0);
+  });
+
+  it('rejects an offset beyond the shared page ceiling', async () => {
+    accounts = [GRAPH_ACCOUNT];
+
+    const response = await getSearch('q=invoice&offset=5001');
+
+    expect(response.status).toBe(400);
+    expect((await response.json() as JsonBody).error).toContain('offset');
+  });
+
 });

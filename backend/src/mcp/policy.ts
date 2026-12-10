@@ -84,10 +84,12 @@ export async function requireFolder(grant: Grant, accountId: string, folder: str
   if (!result.rows.length) throw new McpError('RESOURCE_UNAVAILABLE', 'Folder not found.', 404);
 }
 export async function requireMessage(grant: Grant, messageId: string): Promise<{ id: string; account_id: string; folder: string }> {
+  const folderAccounts = grant.restrictions.folders === null ? null : grant.restrictions.folders.map(folder => folder.accountId);
+  const folderPaths = grant.restrictions.folders === null ? null : grant.restrictions.folders.map(folder => folder.path);
   const result = await query<{ id: string; account_id: string; folder: string }>(`SELECT m.id,m.account_id,m.folder FROM messages m
     JOIN email_accounts a ON a.id=m.account_id WHERE m.id=$1 AND a.user_id=$2 AND a.enabled=true AND m.is_deleted=false
-      AND ($3::uuid[] IS NULL OR m.account_id=ANY($3::uuid[])) AND ${searchFolderAccessCondition(4)}`,
-  [messageId, grant.user_id, grant.restrictions.accounts, grant.restrictions.folders === null ? null : JSON.stringify(grant.restrictions.folders)]);
+      AND ($3::uuid[] IS NULL OR m.account_id=ANY($3::uuid[])) AND ${searchFolderAccessCondition(4, 5)}`,
+  [messageId, grant.user_id, grant.restrictions.accounts, folderAccounts, folderPaths]);
   const message = result.rows[0];
   if (!message) throw new McpError('RESOURCE_UNAVAILABLE', 'Message not found within the integration permissions.', 404);
   return message;

@@ -169,9 +169,11 @@ describe('resolveSearchFolderScope', () => {
     const { folderScope } = resolveSearchFolderScope(filters);
     expect(folderScope).toBeNull();
     expect(shouldExcludeTrashFromSearch(folderScope)).toBe(true);
-    expect(trashFolderExclusionCondition()).toContain('NOT EXISTS');
-    expect(trashFolderExclusionCondition()).toContain('%trash%');
-    expect(trashFolderExclusionCondition()).toContain('%deleted%');
+    const sql = trashFolderExclusionCondition(3, 4);
+    expect(sql).toContain('NOT EXISTS');
+    // The trash path list is one relation, not a per-row folders scan.
+    expect(sql).toContain('unnest($3::uuid[], $4::text[])');
+    expect(sql).not.toContain('FROM folders');
   });
 
   it('keeps explicit folder searches eligible to find trash messages', () => {
