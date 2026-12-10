@@ -1,5 +1,6 @@
 import { graphGet, graphUrl } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
+import { decodeBase64Chunks } from '../../attachments/byteStream.js';
 
 /**
  * Microsoft Graph message body and attachments (P07b, fourth slice).
@@ -107,24 +108,42 @@ export async function fetchGraphMessageBody(api: GraphApiOptions, providerMessag
   return { contentType: (body.contentType ?? 'text').toLowerCase(), content: body.content };
 }
 
-/** The base64 bytes of one attachment, refused above `limitBytes` before downloading. */
+/** The base64 bytes of one attachment, refused above `limitBytes` before
+ * downloading. Returns one Buffer: callers that only need to hand it to a
+ * bounded consumer can use `streamGraphAttachmentBytes` instead. */
 export async function fetchGraphAttachmentBytes(
   api: GraphApiOptions,
   providerMessageId: string,
   attachmentId: string,
   limitBytes: number,
 ): Promise<Buffer> {
+  const chunks: Buffer[] = []; let length = 0;
+  for await (const chunk of streamGraphAttachmentBytes(api, providerMessageId, attachmentId, limitBytes)) {
+    chunks.push(chunk); length += chunk.length;
+  }
+  return Buffer.concat(chunks, length);
+}
+
+/** The same attachment decoded lazily: Graph returns one JSON base64 string, so
+ * the string stays in memory, but the decoded file never needs a second full
+ * copy. Each yielded slice can be written out and released. */
+export async function* streamGraphAttachmentBytes(
+  api: GraphApiOptions,
+  providerMessageId: string,
+  attachmentId: string,
+  limitBytes: number,
+): AsyncGenerator<Buffer> {
   const attachment = await graphGet<{ contentBytes?: string | null; size?: number | null }>(
     api,
     `/me/messages/${encodeURIComponent(providerMessageId)}/attachments/${encodeURIComponent(attachmentId)}`,
   );
-  if (!attachment.contentBytes) return Buffer.alloc(0);
+  if (!attachment.contentBytes) return;
   // `contentBytes` is base64, so the decoded size is what the limit is about.
   const decodedLength = Math.floor((attachment.contentBytes.length * 3) / 4);
   if (decodedLength > limitBytes) {
     throw Object.assign(new Error('ATTACHMENT_TOO_LARGE'), { code: 'ATTACHMENT_TOO_LARGE' });
   }
-  return Buffer.from(attachment.contentBytes, 'base64');
+  yield* decodeBase64Chunks(attachment.contentBytes);
 }
 
 export interface InlineImageData {
