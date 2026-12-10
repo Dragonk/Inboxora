@@ -2,6 +2,9 @@ import type { FetchMessageObject, ImapFlow } from 'imapflow';
 
 export const ATTACHMENT_READ_BYTES = 50 * 1024 * 1024;
 export const ATTACHMENT_BATCH_BYTES = 150 * 1024 * 1024;
+/** One partial FETCH round trip per 8 MB instead of per MB: a 50 MB part
+ * needs seven, not fifty, while each wire buffer stays bounded. */
+export const ATTACHMENT_CHUNK_BYTES = 8 * 1024 * 1024;
 export class AttachmentReadLimitError extends Error {
   readonly code = 'LIMIT';
   constructor() { super('Attachment read limit exceeded'); }
@@ -14,9 +17,15 @@ export class AttachmentByteBudget {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > ATTACHMENT_BATCH_BYTES) throw new AttachmentReadLimitError();
   }
   get remaining(): number { return this.limit - this.used; }
+  get usedBytes(): number { return this.used; }
   consume(bytes: number): void {
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.remaining) throw new AttachmentReadLimitError();
     this.used += bytes;
+  }
+  /** Give back bytes whose consumer is done with them (a streamed part). */
+  release(bytes: number): void {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.used) throw new AttachmentReadLimitError();
+    this.used -= bytes;
   }
 }
 
@@ -54,27 +63,30 @@ export class AttachmentTransferDecoder {
 }
 
 /** The caller holds the mailbox lock. Partial FETCH bounds the wire buffer even
- * when BODYSTRUCTURE reports zero or a false size. Check one response at a time. */
-export async function readImapAttachment(
+ * when BODYSTRUCTURE reports zero or a false size. Check one response at a time.
+ *
+ * Yields each decoded chunk as it arrives so a consumer (the ZIP route) can
+ * forward it and release it instead of retaining the whole part. The return
+ * value distinguishes an absent first part (`missing`) from a complete read. */
+export async function* streamImapAttachment(
   client: Pick<ImapFlow, 'fetchOne' | 'close'>,
   uid: number | string,
   part: string,
   encodingFor: (message: FetchMessageObject) => string,
   options: { maxBytes?: number; chunkSize?: number } = {},
-): Promise<Buffer | null> {
+): AsyncGenerator<Buffer, 'complete' | 'missing'> {
   const limit = Math.min(options.maxBytes ?? ATTACHMENT_READ_BYTES, ATTACHMENT_READ_BYTES);
-  const chunkSize = Math.min(options.chunkSize ?? 1024 * 1024, 1024 * 1024);
+  const chunkSize = Math.min(options.chunkSize ?? ATTACHMENT_CHUNK_BYTES, ATTACHMENT_CHUNK_BYTES);
   if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isSafeInteger(chunkSize) || chunkSize < 1) throw new AttachmentReadLimitError();
   // Allow transfer-encoding expansion and short quoted-printable soft lines,
   // while still refusing an unbounded stream that only decodes to whitespace.
   const wireLimit = limit * 8 + chunkSize;
   let offset = 0; let decodedBytes = 0; let decoder: AttachmentTransferDecoder | undefined; let expired = false;
-  const chunks: Buffer[] = [];
   const timer = setTimeout(() => { expired = true; client.close(); }, 45000);
-  const retain = (buffer: Buffer) => {
+  const decoded = (buffer: Buffer): Buffer => {
     decodedBytes += buffer.length;
     if (decodedBytes > limit) throw new AttachmentReadLimitError();
-    if (buffer.length) chunks.push(buffer);
+    return buffer;
   };
   try {
     for (;;) {
@@ -85,20 +97,47 @@ export async function readImapAttachment(
       }, { uid: true, binary: false });
       if (expired) throw new AttachmentReadLimitError();
       if (!response) {
-        if (offset === 0) return null;
+        if (offset === 0) return 'missing';
         throw new Error('Attachment disappeared during read');
       }
       if (String(response.uid) !== String(uid)) throw new Error('Attachment identity changed');
       const bytes = response.bodyParts?.get(part);
       if (!bytes) {
-        if (offset === 0) return null;
+        if (offset === 0) return 'missing';
         throw new Error('Incomplete attachment read');
       }
       if (bytes.length > chunkSize || offset + bytes.length > wireLimit) throw new AttachmentReadLimitError();
       decoder ??= new AttachmentTransferDecoder(response.binaryParts?.has(part) ? 'binary' : encodingFor(response));
-      retain(decoder.push(bytes)); offset += bytes.length;
-      if (bytes.length < chunkSize) { retain(decoder.push(Buffer.alloc(0), true)); return Buffer.concat(chunks, decodedBytes); }
+      const chunk = decoded(decoder.push(bytes));
+      offset += bytes.length;
+      if (chunk.length) yield chunk;
+      if (bytes.length < chunkSize) {
+        const final = decoded(decoder.push(Buffer.alloc(0), true));
+        if (final.length) yield final;
+        return 'complete';
+      }
     }
   } catch (error) { if (expired) throw new AttachmentReadLimitError(); throw error; }
   finally { clearTimeout(timer); }
+}
+
+/** Collect a streamed part. Kept for callers that genuinely need the whole
+ * buffer (forwarding, rule actions); the read routes stream instead. */
+export async function readImapAttachment(
+  client: Pick<ImapFlow, 'fetchOne' | 'close'>,
+  uid: number | string,
+  part: string,
+  encodingFor: (message: FetchMessageObject) => string,
+  options: { maxBytes?: number; chunkSize?: number } = {},
+): Promise<Buffer | null> {
+  const chunks: Buffer[] = []; let length = 0;
+  const stream = streamImapAttachment(client, uid, part, encodingFor, options);
+  for (;;) {
+    const next = await stream.next();
+    if (next.done) {
+      if (next.value === 'missing') return null;
+      return Buffer.concat(chunks, length);
+    }
+    chunks.push(next.value); length += next.value.length;
+  }
 }

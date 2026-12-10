@@ -1,6 +1,6 @@
 import { imapSearchQuery } from './mailSearchRemoteQuery.js';
 import type { RemoteSearchInput, RemoteSearchResult } from './mailSearchRemote.js';
-import { readImapAttachment, AttachmentReadLimitError, AttachmentByteBudget, ATTACHMENT_READ_BYTES, ATTACHMENT_BATCH_BYTES } from './attachmentRead.js';
+import { readImapAttachment, streamImapAttachment, AttachmentReadLimitError, AttachmentByteBudget, ATTACHMENT_READ_BYTES, ATTACHMENT_BATCH_BYTES } from './attachmentRead.js';
 import { assertImapAccount, assertCurrentImapAccount, isImapAccount, isImapAccountChanged, readCurrentImapAccount, IMAP_TRANSPORT_GUARD } from './imapTransportGuard.js';
 import { prefetchVisibleBodies, readNativePrefetchBody } from './mailBodyPrefetch.js';
 import { ImapFlow } from 'imapflow';
@@ -1634,8 +1634,38 @@ interface ImapClientNamespace { prefix?: string; delimiter?: string | null }
  */
 export type ImapClient = ImapFlow & { namespace?: ImapClientNamespace };
 
+/** One connected websocket, as far as the fan-out needs to know it. */
+type MailSocket = {
+  send(data: string): void;
+  readyState?: number;
+  userId?: string;
+  /** Bytes queued by send() but not yet written to the network (ws exposes this). */
+  bufferedAmount?: number;
+  terminate?: () => void;
+  close?: (code?: number, reason?: string) => void;
+};
+
 /** The websocket fan-out the manager broadcasts through. */
-type MailSocketServer = { clients: Set<{ send(data: string): void; readyState?: number; userId?: string }> };
+type MailSocketServer = { clients: Set<MailSocket> };
+
+/**
+ * A socket that cannot drain MAX_WS_BUFFERED_BYTES is not written to: one slow
+ * tab must not grow the process's send buffer without bound. 1 MiB is far above
+ * any single mail event and far below a meaningful memory risk.
+ */
+const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
+
+/**
+ * Events that are only a "refetch this" hint: the newest trigger for the same
+ * account supersedes an older one, because the client reads current state.
+ * Events carrying data a client could lose (new_messages ids, message_flags
+ * changes, error details) are never coalesced.
+ */
+const COALESCED_BROADCAST_TYPES = new Set([
+  'sync_complete', 'folders_synced', 'flags_synced', 'folder_unchanged',
+  'folder_updated', 'gtd_sections_updated', 'snooze_wakeup',
+]);
+const BROADCAST_COALESCE_MS = 100;
 
 /**
  * Broadcast types after which a cached unread/category count may be wrong.
@@ -2077,6 +2107,10 @@ export class ImapManager {
   declare syncThrottleSkips: Map<string, number>;
   declare userSyncIntervalMs: Map<string, number>;
   declare userFolderSyncIntervalMs: Map<string, number>;
+  // Per-user socket index for the broadcast fan-out, and the coalesced hint
+  // events waiting for their short flush timer.
+  declare _wsByUser: Map<string, Set<MailSocket>>;
+  declare _pendingBroadcasts: Map<string, { userId: string; message: string; timer: ReturnType<typeof setTimeout> }>;
   declare pluginFacade: ReturnType<typeof createPluginMailFacade>;
   constructor(wss: MailSocketServer) {
     this.wss = wss;
@@ -2103,6 +2137,8 @@ export class ImapManager {
     this.connectingAccounts = new Set(); // prevent concurrent connectAccount calls for same account
     this.userSyncIntervalMs = new Map(); // userId -> interval ms (user-configurable)
     this.userFolderSyncIntervalMs = new Map(); // userId -> folder-structure sync ms (0 = never)
+    this._wsByUser = new Map(); // userId -> connected sockets (fan-out iterates only the owner's)
+    this._pendingBroadcasts = new Map(); // `${userId}:${accountId}:${type}:${folder}` -> coalesced hint
     this.lastFolderSyncAt = new Map(); // accountId -> last folder-structure sync timestamp
     this._pollOnlyAccounts = new Set(); // accountId — demoted to poll-only (no persistent IDLE) by the per-host connection budget (#379)
     this.snippetIndexerRunning = new Set(); // accountId — prevent duplicate snippet-index runs
@@ -5375,6 +5411,23 @@ export class ImapManager {
     });
   }
 
+  /** Stream one attachment to a consumer under the mailbox lock. The consumer
+   * decides whether to forward each chunk, write it to a file or scan it; nothing
+   * here retains the whole part. */
+  async consumeAttachment<T>(account: EmailAccountRow, uid: number | string, folder: string, partNum: string,
+    maxBytes: number, consume: (chunks: AsyncIterable<Buffer>) => Promise<T>): Promise<T> {
+    return withFreshClient(account, async client => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        return await consume(streamImapAttachment(client, uid, partNum, message => {
+          const structure: { textParts: BodyPartRef[]; attachments: AttachmentRef[] } = { textParts: [], attachments: [] };
+          if (message.bodyStructure) walkStructure(message.bodyStructure, structure);
+          return attachmentTransferEncoding(structure, partNum);
+        }, { maxBytes }));
+      } finally { lock.release(); }
+    });
+  }
+
   // Share one connection, but bound each decoded part and the aggregate before
   // retaining its bytes. A single unbounded FETCH defeats the ZIP size budget.
   async fetchMultipleAttachments(account: EmailAccountRow, uid: number | string, folder: string, parts: Array<{ part: string; filename?: string; type?: string; encoding?: string; size?: number; [key: string]: unknown }>) {
@@ -6380,6 +6433,57 @@ export class ImapManager {
     `);
   }
 
+  /** Register an authenticated socket in the per-user fan-out index. */
+  trackMailSocket(ws: MailSocket, userId: string): void {
+    ws.userId = userId; // untrack() and the fallback scan identify the owner from it
+    let sockets = this._wsByUser.get(userId);
+    if (!sockets) this._wsByUser.set(userId, sockets = new Set());
+    sockets.add(ws);
+  }
+
+  /** Remove a socket (closed, or dropped for being too slow). Idempotent. */
+  untrackMailSocket(ws: MailSocket): void {
+    const userId = ws.userId;
+    if (!userId) return;
+    const sockets = this._wsByUser.get(userId);
+    if (!sockets) return;
+    sockets.delete(ws);
+    if (!sockets.size) this._wsByUser.delete(userId);
+  }
+
+  /** Deliver one event to one socket, or dispose of it when it cannot keep up. */
+  private _deliverToSocket(ws: MailSocket, message: string): void {
+    if (ws.readyState !== 1) return;
+    if ((ws.bufferedAmount ?? 0) > MAX_WS_BUFFERED_BYTES) {
+      this.untrackMailSocket(ws);
+      console.warn(`Dropping a slow WebSocket client (${ws.bufferedAmount} buffered bytes)`);
+      try { if (ws.terminate) ws.terminate(); else ws.close?.(1013, 'Slow client'); } catch { /* already gone */ }
+      return;
+    }
+    try { ws.send(message); } catch (err) {
+      console.error('WebSocket broadcast send error:', toAppError(err).message);
+      this.untrackMailSocket(ws);
+      try { ws.terminate?.(); } catch { /* already gone */ }
+    }
+  }
+
+  /** Fan one serialized event out to the owner's sockets (or all, for a global event). */
+  private _fanout(message: string, userId: string | null): void {
+    if (!userId) {
+      for (const ws of this.wss.clients) this._deliverToSocket(ws, message);
+      return;
+    }
+    const tracked = this._wsByUser.get(userId);
+    if (tracked) {
+      // Snapshot: dropping a slow socket mutates the set while we iterate.
+      for (const ws of [...tracked]) this._deliverToSocket(ws, message);
+      return;
+    }
+    // A server that never registered sockets (tests, alternate transports)
+    // keeps the previous full scan with the owner filter.
+    for (const ws of this.wss.clients) if (ws.userId === userId) this._deliverToSocket(ws, message);
+  }
+
   broadcast(data: unknown, userId: string | null = null): void {
     const type = (data as { type?: string } | null)?.type;
     recordBroadcast(type);
@@ -6389,14 +6493,28 @@ export class ImapManager {
     // be left stale by a path that forgot its own invalidation. Other events
     // (connection state, folder metadata) keep the cache.
     if (userId && type && MAIL_COUNT_MUTATION_EVENTS.has(type)) invalidateMailCounts(userId);
-    const msg = JSON.stringify(data);
-    this.wss.clients.forEach(ws => {
-      if (ws.readyState === 1 && (!userId || ws.userId === userId)) {
-        try { ws.send(msg); } catch (err) {
-          console.error('WebSocket broadcast send error:', toAppError(err).message);
-        }
+    const message = JSON.stringify(data);
+    const payload = data as { accountId?: unknown; folder?: unknown } | null;
+    const accountId = typeof payload?.accountId === 'string' ? payload.accountId : null;
+    if (userId && accountId && type && COALESCED_BROADCAST_TYPES.has(type)) {
+      // Bursts of refresh hints for one account collapse into the newest one.
+      const folder = typeof payload?.folder === 'string' ? payload.folder : '';
+      const key = `${userId}:${accountId}:${type}:${folder}`;
+      const pending = this._pendingBroadcasts.get(key);
+      if (pending) {
+        pending.message = message;
+        return;
       }
-    });
+      const entry = { userId, message, timer: undefined as unknown as ReturnType<typeof setTimeout> };
+      entry.timer = setTimeout(() => {
+        if (this._pendingBroadcasts.get(key) === entry) this._pendingBroadcasts.delete(key);
+        this._fanout(entry.message, entry.userId);
+      }, BROADCAST_COALESCE_MS);
+      entry.timer.unref?.();
+      this._pendingBroadcasts.set(key, entry);
+      return;
+    }
+    this._fanout(message, userId);
   }
 
   // Guard a specific (accountId, folder, uid) triple so reconcileDeletes skips it.

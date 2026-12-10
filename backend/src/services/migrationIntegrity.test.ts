@@ -715,3 +715,55 @@ describe('migration integrity', () => {
   WHERE has_dates;`);
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
+
+it('adds CE supporting indexes in 0190 after 0188 without rewriting rows', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files).toContain('0190_ce_supporting_indexes.sql');
+  expect(files.indexOf('0190_ce_supporting_indexes.sql')).toBeGreaterThan(files.indexOf('0188_mail_action_claims.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0190_ce_supporting_indexes.sql'), 'utf8');
+  expect(sql).toMatch(/^--\s*no-transaction/m);
+  // Complete statements: a dropped column or predicate must fail this pin.
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS logical_messages_series_lookup_idx
+  ON logical_messages (user_id, account_id, canonical_subject, message_date DESC);`);
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS unresolved_message_references_pending_idx
+  ON unresolved_message_references (user_id, account_id, referenced_message_id)
+  WHERE resolved_at IS NULL;`);
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS unresolved_message_references_resolved_idx
+  ON unresolved_message_references (user_id, account_id, resolved_logical_message_id);`);
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS conversation_evidence_logical_message_idx
+  ON conversation_evidence (user_id, account_id, logical_message_id);`);
+  // Additive only: no row rewrite and no existing object dropped. Match the
+  // statements, not the explanatory comments that quote the served queries.
+  const statements = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
+});
+
+it('matches every CE supporting index to the query predicate it serves', () => {
+  const sql = readFileSync(join(process.cwd(), 'migrations/0190_ce_supporting_indexes.sql'), 'utf8');
+  const persistence = readFileSync(join(process.cwd(), 'src/services/conversationPersistence.ts'), 'utf8');
+  const cases = [
+    {
+      index: 'logical_messages_series_lookup_idx',
+      query: [
+        'WHERE lm.user_id = $1 AND lm.account_id = $3 AND lm.canonical_subject = $2',
+        'ORDER BY lm.message_date DESC NULLS LAST',
+      ],
+    },
+    {
+      index: 'unresolved_message_references_pending_idx',
+      query: ['WHERE user_id = $2 AND account_id = $4 AND referenced_message_id = $3 AND resolved_at IS NULL'],
+    },
+    {
+      index: 'unresolved_message_references_resolved_idx',
+      query: ['WHERE resolved_logical_message_id = $1 AND user_id = $2 AND account_id = $3'],
+    },
+    {
+      index: 'conversation_evidence_logical_message_idx',
+      query: ['DELETE FROM conversation_evidence WHERE user_id = $1 AND account_id = $3 AND logical_message_id = ANY($2::uuid[])'],
+    },
+  ];
+  for (const entry of cases) {
+    expect(sql).toContain(entry.index);
+    for (const predicate of entry.query) expect(persistence).toContain(predicate);
+  }
+});

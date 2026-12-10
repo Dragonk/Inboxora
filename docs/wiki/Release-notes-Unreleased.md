@@ -34,6 +34,78 @@ Contacts ingest projects fields directly from the Graph contact, reads the page'
 - `backend/src/services/providers/microsoft/graphMailSync.integration.test.ts`: 25 pending removals are verified with one conversion and two batches; a large folder snapshot commits chunk by chunk under an injected failure, keeps a rename correct, and the cursor does not advance.
 - `backend/src/services/nativeAccountService.integration.test.ts` and `providerMailCutover.integration.test.ts`: creation/cutover returns before any provider call, queues the scheduler pass, and a failed background discovery stays recorded without un-migrating the account.
 
+## Attachment transfers stream with bounded memory
+
+The attachment ZIP and single-attachment downloads used to retain everything they
+might send before writing anything: the ZIP kept every fetched part (up to 150 MB)
+in a map and fetched all of them before the first archive byte, and a single
+attachment was buffered whole (up to 50 MB, with Graph/Gmail base64 decoding
+adding another full copy).
+
+The ZIP is now written part by part. Each part is appended to archiver as a
+stream, and the next part is not fetched until archiver has consumed the previous
+one, so the provider bytes alive at once are one part plus the stream's
+backpressure window, not the whole archive. The cumulative 150 MB budget is still
+enforced on the bytes that actually flow, together with the 50 MB per-file and
+100-file limits and the existing filename deduplication and provider identity
+checks. Already-compressed MIME types (images, archives, audio, video, PDF) are
+stored rather than deflated again. At most two archives run globally and one per
+user; a client that disconnects destroys the archive and returns the source
+stream (releasing its IMAP mailbox lock).
+
+A single attachment is no longer buffered whole. IMAP parts are read in 8 MB
+partial FETCH windows (previously 1 MB, i.e. up to fifty round trips for a 50 MB
+file) under the same aggregate limit and the same identity checks. Graph and
+Gmail base64 payloads are decoded in bounded slices. A plain download (an inert
+`Content-Disposition: attachment` response) streams the decoded chunks with
+backpressure; a `preview=1` request is spooled to a private temporary file, the
+file is scanned, and only after a verdict is it served - `Range` requests are
+answered only for that verified file, and the temporary file is removed when the
+response finishes or the request aborts. The same per-user/global transfer
+admission applies.
+
+Attachment processing also copies less: the multipart upload is written into one
+buffer pre-sized from `Content-Length` instead of a chunk array plus
+`Buffer.concat`, and that buffer is moved to the worker through `transferList`
+(a pooled or shared view is still cloned). The native preview processor parses
+the declared header first and fills one exact output buffer instead of keeping
+chunks and concatenating them at the end. The two-active-request admission
+control is unchanged.
+
+### Known safe limitations
+
+- Streaming means a part whose real size exceeds the limits after the response
+  has started cannot be answered with a `413`: the connection is destroyed. The
+  metadata size checks still reject known-oversized attachments before any byte.
+- The transfer admission is per backend process: two instances allow two of each.
+  A second concurrent transfer of the same user gets `429` with `Retry-After`.
+- Preview temporary files live under the system temporary directory until the
+  response ends; an operator with a `tmpfs` `/tmp` bounds them by that mount.
+- The already-compressed list is a MIME-type heuristic. A mislabelled file is
+  still stored correctly, just without further compression.
+
+### Validation
+
+- `backend/src/routes/mail.graphBody.test.ts` covers a ZIP that opens parts one
+  at a time (peak live provider bytes = one part, ordered open/close events), an
+  archive destroyed when the client aborts (no later part opened), stored vs
+  deflated central-directory methods, a preview that emits no response before
+  the scan verdict, and a `Range` answered only after the scan.
+- `backend/src/services/attachments/zipStream.test.ts` pins the metered chunk
+  budget (in-flight bytes return to the budget after each chunk; the cumulative
+  budget does not), entry completion ordering and abort-driven source return;
+  `transferGate.test.ts` covers the global/per-user limits and idempotent
+  release; `byteStream.test.ts` covers standard and base64url slice decoding.
+- `backend/src/services/attachments/pool.test.ts` asserts the input
+  `ArrayBuffer` is in `transferList` and that a possibly-shared view is not
+  transferred; `attachments.test.ts` asserts the upload is one buffer sized from
+  `Content-Length`; `nativeProcessor.test.ts` covers split headers, a payload in
+  many chunks, error/truncated/overlong output and cancellation.
+- `backend/src/services/attachmentRead.test.ts` pins the 8 MB default FETCH
+  window and the existing partial-FETCH safety cases; `scan.test.ts` covers
+  scanning a spooled file and its digest cache.
+- Backend `tsc --noEmit` and ESLint on the touched files pass. The full backend
+  suite passes (399 files, 4,972 passed / 863 skipped).
 ## Frontend navigation and network hygiene
 
 Folder lists were fetched independently by every surface that needed them. Expanding an account in the sidebar fired two identical requests, a failed fetch was retried by every unrelated store update, and a response from an earlier login could still be applied. A mail event also re-listed the folders of every loaded account even though the folder structure had not changed.
@@ -2071,3 +2143,78 @@ clients that do not send it get the bounded live behaviour.
 - The PostgreSQL-backed `mailSearch.integration.test.ts`,
   `graphMailSearch.integration.test.ts` and `mcp.integration.test.ts` pass
   against a throwaway PostgreSQL 16 database with the full migration chain.
+
+## Conversation Engine indexes, bounded realtime fan-out and one-trip rate limiting
+
+The remaining database and realtime findings of the 2026-12 performance audit
+(I11, I13, I18) are addressed without changing mail semantics.
+
+`0190_ce_supporting_indexes.sql` (after `0188_mail_action_claims.sql`, additive,
+`-- no-transaction`, `CREATE INDEX CONCURRENTLY IF NOT EXISTS`) adds four
+supporting indexes, each pinned to the exact query it serves by the
+migration-integrity suite:
+
+- `logical_messages_series_lookup_idx` on
+  `(user_id, account_id, canonical_subject, message_date DESC)` serves the
+  bounded seven-day candidate lookup used by automated-series threading.
+- `unresolved_message_references_pending_idx` on
+  `(user_id, account_id, referenced_message_id) WHERE resolved_at IS NULL`
+  serves the reference-resolution update that only ever matches waiting rows.
+- `unresolved_message_references_resolved_idx` on
+  `(user_id, account_id, resolved_logical_message_id)` serves the merge remap
+  and force-exclude reset, and is the referencing side of the
+  `ON DELETE SET NULL` foreign key.
+- `conversation_evidence_logical_message_idx` on
+  `(user_id, account_id, logical_message_id)` serves the evidence merge and
+  deletes and the `ON DELETE CASCADE` foreign key; the existing unique index
+  leads with `conversation_id` and cannot serve them.
+
+The WebSocket fan-out keeps a per-user socket index (registered on
+authentication, removed on close or drop) instead of iterating every connected
+client for every event. Refresh-hint events for one account
+(`sync_complete`, `folders_synced`, `flags_synced`, `folder_unchanged`,
+`folder_updated`, `gtd_sections_updated`, `snooze_wakeup`) are coalesced for
+100 ms with the newest payload winning; events carrying data are never
+coalesced. The mail-flag batch already emits one `message_flags`,
+`sync_complete`, `folders_synced` and mail-state group per account (250 ms), so
+no further change was needed there. A socket whose `bufferedAmount` exceeds
+1 MiB is dropped (terminated and untracked) instead of accumulating an
+unbounded buffer. Concurrent tabs now share one in-flight
+`connectAllForUser` run per user.
+
+The Redis rate limiter performs one Lua round trip per request
+(INCR + PTTL + conditional PEXPIRE) instead of three commands, with identical
+fixed-window semantics. The in-memory fallback used during a Redis outage is
+swept every 256 writes (and once a minute) and capped at 4096 live windows, so a
+long outage with many distinct keys cannot grow it without bound; an evicted
+key restarts its window, which is the fallback's existing fail-open behaviour.
+
+### Upgrade and migration
+
+Apply `0190_ce_supporting_indexes.sql` before rolling out this backend. The
+indexes are additive and built concurrently; an interrupted concurrent build
+can leave an INVALID index that `IF NOT EXISTS` will not replace, so repair it
+with a forward migration that drops and rebuilds it (the `0175` precedent).
+
+### Known safe limitations
+
+- Coalescing delays a refresh hint by at most 100 ms; the client refetches
+  current state, so no data is lost. Error, connection and data-carrying events
+  are delivered immediately.
+- A dropped slow socket reconnects with its own backoff; the server does not
+  replay missed events, and the client's bounded read fallback covers them.
+- Evicting an in-memory rate-limit window during an outage resets that key's
+  counter; this only affects the fallback while Redis is unavailable.
+
+### Validation
+
+- `migrationIntegrity.test.ts` pins every complete index statement and asserts
+  each index's columns exist in the predicate of its query in
+  `conversationPersistence.ts`.
+- `imapManager.test.ts` covers owner-scoped fan-out (tracked and fallback), the
+  slow-socket drop (no send, terminated, untracked), per-account coalescing and
+  the rule that data-carrying events are never coalesced.
+- `websocket.test.ts` covers one reconnect for two tabs, a fresh run after it
+  settles, and socket tracking/untracking on connect/close.
+- `rateLimiter.test.ts` covers one Redis round trip per request, limit
+  enforcement through the script, the in-memory fallback and its cap.

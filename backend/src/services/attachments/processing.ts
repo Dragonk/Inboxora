@@ -8,7 +8,12 @@ import { parseCalendarEvent } from '../../utils/ical.js';
 
 export const FILE_LIMIT = 50 * 1024 * 1024;
 export type ProcessingAction = 'probe' | 'unlock' | 'eml-parse' | 'eml-part' | 'cards' | 'scan' | 'signatures' | 'archive-index' | 'archive-extract';
-export interface ProcessingInput { action: ProcessingAction; bytes: Uint8Array; password?: string; index?: number; kind?: string; entry?: string; filename?: string; remaining?: number }
+export interface ProcessingInput {
+  action: ProcessingAction; bytes: Uint8Array; password?: string; index?: number; kind?: string; entry?: string; filename?: string; remaining?: number;
+  /** Internal transfer hint: the ArrayBuffer this input exclusively owns
+   * (a pre-sized upload buffer may be larger than the file view). */
+  transferBuffer?: ArrayBuffer;
+}
 export interface ProcessingOutput { json?: Record<string, unknown>; bytes?: Uint8Array; filename?: string; type?: string }
 export class AttachmentProcessingError extends Error {
   constructor(public code: 'LIMIT' | 'WRONG_PASSWORD' | 'UNSUPPORTED' | 'CORRUPT' | 'INVALID_INPUT' | 'CANCELLED' | 'ENCRYPTED_ZIP') { super(code); }

@@ -3,12 +3,13 @@ import express from 'express';
 import session from 'express-session';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import type { ProcessingInput, ProcessingOutput } from '../services/attachments/processing.js';
 const {query}=vi.hoisted(()=>({query:vi.fn()}));
 vi.mock('../services/db.js',()=>({query}));
 vi.mock('../services/redis.js',()=>({redisClient:{}}));
-import { createAttachmentRouter } from './attachments.js';
+import { createAttachmentRouter, readProcessingInput } from './attachments.js';
 import { AttachmentProcessingError } from '../services/attachments/processing.js';
 
 beforeEach(()=>{query.mockReset().mockResolvedValue({rows:[{id:'preview-user'}]});});
@@ -94,3 +95,32 @@ it('all expanded processing actions require current authentication and CSRF', as
   }
   expect(admit).not.toHaveBeenCalled(); expect(process).not.toHaveBeenCalled();
 }));
+
+describe('the upload is read into one pre-sized buffer', () => {
+  const boundary = 'fixture-boundary';
+  const body = Buffer.from([
+    `--${boundary}`, 'Content-Disposition: form-data; name="file"; filename="ignored.txt"', 'Content-Type: text/plain', '', 'hello world', `--${boundary}--`, '',
+  ].join('\r\n'));
+  const request = (headers: Record<string, string>, chunks: Buffer[]) => Object.assign(Readable.from(chunks), { headers });
+
+  it('writes the file into a buffer sized from Content-Length and returns its exact view', async () => {
+    const input = await readProcessingInput(
+      request({ 'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': String(body.length) },
+        [body.subarray(0, 40), body.subarray(40)]) as never,
+      'probe', new AbortController().signal,
+    );
+    expect(input.bytes.byteOffset).toBe(0);
+    // One allocation for the whole request; no chunk array and no final concat.
+    expect(input.bytes.buffer.byteLength).toBe(body.length);
+    expect(input.bytes.byteLength).toBe('hello world'.length);
+    expect(Buffer.from(input.bytes).toString()).toBe('hello world');
+  });
+
+  it('still accepts a chunked upload without Content-Length', async () => {
+    const input = await readProcessingInput(
+      request({ 'content-type': `multipart/form-data; boundary=${boundary}` }, [body]) as never,
+      'probe', new AbortController().signal,
+    );
+    expect(Buffer.from(input.bytes).toString()).toBe('hello world');
+  });
+});

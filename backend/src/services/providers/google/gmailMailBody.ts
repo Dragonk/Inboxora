@@ -1,5 +1,6 @@
 import { GMAIL_USER, fromBase64Url, gmailGet } from './gmailApi.js';
 import type { GoogleApiOptions } from './googleApiClient.js';
+import { decodeBase64Chunks } from '../../attachments/byteStream.js';
 import { GMAIL_METADATA_HEADERS, fetchGmailMessage } from './gmailMail.js';
 import type { GmailMessage, GmailPart } from './gmailMail.js';
 import { decodeGmailText } from './gmailTextDecoder.js';
@@ -239,17 +240,33 @@ export async function fetchGmailAttachmentBytes(
   attachmentId: string,
   limitBytes: number,
 ): Promise<Buffer> {
+  const chunks: Buffer[] = []; let length = 0;
+  for await (const chunk of streamGmailAttachmentBytes(api, messageId, attachmentId, limitBytes)) {
+    chunks.push(chunk); length += chunk.length;
+  }
+  return Buffer.concat(chunks, length);
+}
+
+/** The attachment decoded lazily, so a download can write and release each
+ * slice instead of holding the whole decoded file as a second copy. */
+export async function* streamGmailAttachmentBytes(
+  api: GoogleApiOptions,
+  messageId: string,
+  attachmentId: string,
+  limitBytes: number,
+): AsyncGenerator<Buffer> {
   if (attachmentId.startsWith(GMAIL_PART_REFERENCE_PREFIX)) {
     const partId = attachmentId.slice(GMAIL_PART_REFERENCE_PREFIX.length);
     const message = await fetchGmailMessage(api, messageId, 'full');
     const part = findPartById(message?.payload, partId);
     const data = part?.body?.data;
-    if (data === undefined || data === null) return Buffer.alloc(0);
-    const bytes = fromBase64Url(data);
-    if (bytes.length > limitBytes) {
+    if (data === undefined || data === null) return;
+    // Upper bound of the decoded length; checked before any slice is decoded.
+    if (Math.floor((data.length * 3) / 4) > limitBytes) {
       throw Object.assign(new Error('ATTACHMENT_TOO_LARGE'), { code: 'ATTACHMENT_TOO_LARGE' });
     }
-    return bytes;
+    yield* decodeBase64Chunks(data, { urlSafe: true });
+    return;
   }
   const attachment = await gmailGet<{ size?: number | null; data?: string | null }>(
     api,
@@ -258,12 +275,11 @@ export async function fetchGmailAttachmentBytes(
   if (attachment.size !== null && attachment.size !== undefined && attachment.size > limitBytes) {
     throw Object.assign(new Error('ATTACHMENT_TOO_LARGE'), { code: 'ATTACHMENT_TOO_LARGE' });
   }
-  if (!attachment.data) return Buffer.alloc(0);
-  const bytes = fromBase64Url(attachment.data);
-  if (bytes.length > limitBytes) {
+  if (!attachment.data) return;
+  if (Math.floor((attachment.data.length * 3) / 4) > limitBytes) {
     throw Object.assign(new Error('ATTACHMENT_TOO_LARGE'), { code: 'ATTACHMENT_TOO_LARGE' });
   }
-  return bytes;
+  yield* decodeBase64Chunks(attachment.data, { urlSafe: true });
 }
 
 export interface InlineImageData {
