@@ -62,22 +62,24 @@ describePg('conversation storage and ingest transactions (issue #16)', () => {
     expect(logical.rows[0].raw_headers).toBeNull();
   });
 
-  it('does not write headers while another transaction owns the account lock', async () => {
+  it('does not write headers or wait on a pooled client while another transaction owns the account lock', async () => {
     const id = await insert();
     const guard = await pool.connect();
     const key = conversationSerializeKey(userId, accountId);
     let operation: Promise<void> | undefined;
     let beforeUnlock: StoredRow | undefined;
-    let waiting = false;
+    // The serialize lock is tried, not waited for: a backend blocked in
+    // wait_event='advisory' would mean a pool client is pinned by the wait.
+    let waitedOnAdvisory = false;
     try {
       await guard.query('SELECT pg_advisory_lock(hashtext($1), hashtext($2))', [key, key + ':2']);
       operation = persistConversationCopyForRow(id, account(), { headers: Buffer.from(rawHeaders) });
-      const deadline = Date.now() + 5000;
+      const deadline = Date.now() + 1500;
       while (Date.now() < deadline) {
         const state = await guard.query<{ waiting: boolean }>(`SELECT EXISTS (
           SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'
             AND pid <> pg_backend_pid()) AS waiting`);
-        if (state.rows[0].waiting) { waiting = true; break; }
+        if (state.rows[0].waiting) { waitedOnAdvisory = true; break; }
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       beforeUnlock = await stored(id);
@@ -86,7 +88,7 @@ describePg('conversation storage and ingest transactions (issue #16)', () => {
       guard.release();
       await operation;
     }
-    expect(waiting).toBe(true);
+    expect(waitedOnAdvisory).toBe(false);
     expect(beforeUnlock?.conversation_raw_headers).toBeNull();
     expect((await stored(id)).conversation_raw_headers).toBe(rawHeaders);
   }, 15000);

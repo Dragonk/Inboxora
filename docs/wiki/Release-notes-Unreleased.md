@@ -7,6 +7,95 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Transactions no longer wrap provider I/O or lock waits
+
+A mail action (archive or move through IMAP) used to run its provider round trip
+inside a SERIALIZABLE transaction. `withTransaction` retries that whole
+transaction on a serialization failure or deadlock, so a retry could dispatch
+the same non-idempotent provider move again. `withTransaction` also took a
+session advisory lock while holding a pooled connection, so a busy account
+could pin pool clients just by waiting.
+
+Conversation actions now claim each message durably first, in the existing
+`provider_operations` journal: the claim carries a lease token and a generation,
+and the new partial unique index `provider_operations_mail_action_inflight_idx`
+allows one in-flight mail-action claim per message, so two actions on one
+message (of any action class) serialize. The claim is committed before the
+provider call; the IMAP move runs outside every transaction; the local
+projection then runs in one short transaction that re-reads the claim
+`FOR UPDATE`, checks its token and generation, revalidates the conversation
+ownership and the message row identity, and only then writes. Only that final
+transaction is retried on a serialization failure, so the provider is called
+once. If the provider answer or the final commit is uncertain, the claim is
+parked as `outcome_unknown` and a folder readback is requested; it is never
+retried automatically. A second action on a claimed message waits briefly for
+the claim and otherwise answers `409` instead of overlapping it.
+
+`withTransaction` now opens the transaction first, tries the per-account
+advisory lock with `pg_try_advisory_xact_lock`, bounds every lock wait with
+`lock_timeout`, and retries with jitter only after the pooled client has been
+released. The pool sets `idle_in_transaction_session_timeout` above the
+maximum legal provider I/O time, so an abandoned transaction cannot hold a
+connection forever.
+
+Conversation rebuilds run one job per process with smaller batches that
+checkpoint more often. A dry run is now a real READ ONLY transaction: the exact
+decision path is simulated under a savepoint per row and the would-change
+verdict is computed from the would-be snapshot, so PostgreSQL makes a
+persistent write impossible. A running rebuild job is never evicted from the
+status map, however many later jobs are started. Bulk conversation requests are
+capped at 100 items.
+
+### Upgrade and migration
+
+`0188_mail_action_claims.sql` (after `0186_mail_folder_empty_jobs.sql`) adds the
+partial unique index with `CREATE INDEX CONCURRENTLY` under `-- no-transaction`.
+It is additive: no row is rewritten and no existing index is dropped. Apply the
+migration before rolling out this backend; an interrupted concurrent build can
+leave an INVALID index that `IF NOT EXISTS` will not replace, so repair it with
+a forward migration (the `0175` precedent).
+
+### Known safe limitations
+
+- The in-flight guard is one claim per message, not a queue: a conflicting
+  action waits up to a few seconds and then gets `409`; the first action's
+  result is still applied and broadcast.
+- A claim whose owner died stays until its lease expires; a later action parks
+  it as `outcome_unknown` and asks for a readback rather than guessing whether
+  the provider applied it.
+- The dry-run verdict needs the read-only simulation to reach the attachment
+  UPDATE. Rows rejected earlier are counted as changed, which is what a real
+  rebuild would do for them.
+- `idle_in_transaction_session_timeout` only reaps a connection that is idle in
+  a transaction; a statement still running is bounded by `statement_timeout`.
+
+### Validation
+
+- `backend/src/services/db.test.ts`: no session advisory lock is taken, the
+  client is released before a contended lock is retried, serialization failures
+  and `lock_timeout` retry the whole transaction, a non-retryable error does
+  not, and the pool startup options carry the idle-in-transaction timeout above
+  the maximum provider I/O time.
+- `backend/src/services/conversationActions.test.ts`: provider I/O runs between
+  the claim and final transactions, a serialization failure of the final
+  transaction calls the provider once, an ambiguous provider answer is parked
+  as `outcome_unknown` with a readback, two actions on one message serialize,
+  bulk is capped, and the bulk response shape is unchanged.
+- `backend/src/services/conversationRebuild.test.ts` and
+  `conversationRebuildJobs.test.ts`: dry-run is READ ONLY and writes no
+  checkpoint, a busy rebuild lock is a retryable `55P03`, the batch limit is
+  capped, one job runs per process and a running job is neither evicted nor
+  treated as expired.
+- Full backend suite on this checkout: 395 test files and 4,917 tests passed
+  (858 skipped). Against a throwaway `postgres:16-alpine`: the full migration
+  chain (including 0187), `conversationStorage.integration.test.ts` (17),
+  `conversationPgRegression.integration.test.ts` (10),
+  `conversationRebuildIdempotencyReal.integration.ts` (3, dry-run checksum
+  unchanged), `conversationCopyScopesReal.integration.ts` (4),
+  `conversationConcurrencyReal.integration.ts` (3) and
+  `conversationPostgresIntegration.ts` (dry-run would-change matches the write
+  pass, second pass is idempotent).
+
 ## Gmail synchronization: bounded fetches and fewer redundant writes
 
 A Gmail baseline or history page used to read its threads one at a time and

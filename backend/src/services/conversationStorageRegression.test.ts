@@ -12,17 +12,19 @@ describe('conversation storage/concurrency regression', () => {
     expect(persistence).toMatch(/headerFingerprint: createHash\('sha256'\)/);
   });
 
-  it('serializes live writes by account before SERIALIZABLE begins', () => {
+  it('serializes live writes by account with a non-waiting transaction lock', () => {
     expect(persistence).toMatch(/serializeKey: conversationSerializeKey\(effectiveUserId, accountId\)/);
-    const lock = database.indexOf("pg_advisory_lock(hashtext($1), hashtext($2))");
-    const begin = database.indexOf("BEGIN ISOLATION LEVEL SERIALIZABLE");
-    expect(lock).toBeGreaterThanOrEqual(0);
-    expect(begin).toBeGreaterThan(lock);
+    // The lock is transaction-scoped and tried, never waited for while holding
+    // a pooled client: a contended caller rolls back and retries.
+    expect(database).toMatch(/pg_try_advisory_xact_lock\(hashtext\(\$1\), hashtext\(\$2\)\)/);
+    expect(database).not.toMatch(/\bpg_advisory_lock\(/);
   });
 
   it('makes rebuild share the live-account lock', () => {
     expect(rebuild).toMatch(/const liveLockKey = conversationSerializeKey\(userId, accountId\)/);
-    expect(rebuild).toMatch(/pg_advisory_lock\(hashtext\(\$1\), hashtext\(\$2\)\).*liveLockKey/s);
+    expect(rebuild).toMatch(/tryAdvisoryXactLock\(client, lockKey\)/);
+    expect(rebuild).toMatch(/serializeKey: liveLockKey/);
+    expect(rebuild).not.toMatch(/\bpg_advisory_lock\(/);
   });
 
   it('resolves active failure records on successful ingest and retry', () => {
