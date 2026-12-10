@@ -12,6 +12,7 @@ import { useBackLayer } from '../hooks/useBackNavigation.ts';
 import i18n from '../i18n.ts';
 import { folderLabel } from '../utils/folderLabels.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
+import { useVirtualizer, observeElementRect, type Rect, type Virtualizer } from '@tanstack/react-virtual';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import { api, isAbortError } from '../utils/api.ts';
@@ -70,6 +71,27 @@ import { isElectronShell } from '../utils/desktopShell.ts';
 const DESKTOP_TITLEBAR_SEARCH = isElectronShell();
 const SEARCH_MAX_ATTEMPTS = 4;
 const SEARCH_RETRY_DELAY_MS = 750;
+
+// Mail rows are virtualized: only the rows around the viewport stay mounted.
+// Rows have dynamic heights (snippets, expanded thread children, mobile
+// layout), so this is only the size used until a row reports its real height.
+const MESSAGE_ROW_ESTIMATE_PX = 72;
+const MESSAGE_ROW_OVERSCAN = 6;
+// Assumed viewport until the scroll container reports a height: jsdom has no
+// layout, and a hidden mail panel measures 0. Keeping a plausible height
+// renders a bounded window instead of mounting every row (or none).
+const FALLBACK_LIST_VIEWPORT_PX = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+
+// The default rect observer reports a 0-height viewport for an unmeasurable
+// container. Keep the last known (or fallback) height instead: a hidden list
+// must stay windowed, not collapse to zero rows and not mount all of them.
+function observeListRect(instance: Virtualizer<HTMLDivElement, Element>, callback: (rect: Rect) => void) {
+  let lastHeight = FALLBACK_LIST_VIEWPORT_PX;
+  return observeElementRect(instance, rect => {
+    if (rect.height > 0) lastHeight = rect.height;
+    callback({ width: rect.width, height: rect.height > 0 ? rect.height : lastHeight });
+  });
+}
 
 // Folder icon for move picker
 interface FolderIconProps { specialUse?: string | null; size?: number }
@@ -339,6 +361,12 @@ function MessageList() {
   const [searchLoadingMore, setSearchLoadingMore] = useState(false);
   const searchFetchedOffsetRef = useRef(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+  // Virtualized rows: the sizer wrapper, its offset inside the scroll
+  // container (pull indicator, folder hits, bulk toolbar sit above it) and a
+  // row that a programmatic scroll still has to focus once it is mounted.
+  const virtualRowsRef = useRef<HTMLDivElement | null>(null);
+  const [listScrollMargin, setListScrollMargin] = useState(0);
+  const pendingRowFocusRef = useRef<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null); // for focusSearch shortcut
   const pendingDeleteTimers = useRef(new Map()); // id/thread key -> pending delete metadata
 
@@ -2315,14 +2343,6 @@ function MessageList() {
     };
   }, [captureThreadScope]);
 
-  // Scroll the selected message row into view whenever selection changes.
-  // block:'nearest' is a no-op when the row is already visible, so mouse clicks don't cause jumps.
-  useEffect(() => {
-    if (!selectedMessageId || !listRef.current) return;
-    const row = listRef.current.querySelector(`[data-msgid="${selectedMessageId}"]`);
-    row?.scrollIntoView({ block: 'nearest' });
-  }, [selectedMessageId]);
-
   const handleOpenFolderPicker = useCallback(async (selectedMsgs: StoreMessageRow[]) => {
     if (showFolderPicker) { setShowFolderPicker(false); return; }
     const accountIds = [...new Set(selectedMsgs.map(m => m.account_id))];
@@ -2895,6 +2915,99 @@ function MessageList() {
   const canMove = selectedAccountIds.length === 1;
   const pickerFolderMappings = accounts.find(account => account.id === selectedAccountIds[0])?.folder_mappings;
   const bulkMarkAsRead = selectedMsgs.some(m => !m.is_read);
+
+  // ── Row virtualization ────────────────────────────────────────
+  // Infinite scroll keeps appending pages (up to `pageSize` rows each), so the
+  // list can hold thousands of rows. Only the rows around the viewport are
+  // mounted; the sizer keeps the full scroll height. Each row reports its real
+  // height back, because thread rows grow when a conversation is expanded.
+  const displayMessagesRef = useRef(displayMessages);
+  displayMessagesRef.current = displayMessages;
+  // A row's identity: the thread in threaded view, the physical message in the
+  // flat list/search results. Stable keys keep measured heights and DOM state
+  // attached to the same row while pages are appended or rows are removed.
+  const rowKey = useCallback((message: StoreMessageRow) => (
+    threadedView && !searchQuery.trim() ? (message.thread_id || message.id) : message.id
+  ), [threadedView, searchQuery]);
+  const getRowKey = useCallback((index: number) => {
+    const message = displayMessagesRef.current[index];
+    return message ? rowKey(message) : index;
+  }, [rowKey]);
+  const getScrollElement = useCallback(() => listRef.current, []);
+  const estimateRowSize = useCallback(() => MESSAGE_ROW_ESTIMATE_PX, []);
+  const measureRow = useCallback((element: Element) => {
+    // offsetHeight is 0 for a hidden row (and in jsdom); keep the estimate then
+    // instead of collapsing the row to nothing.
+    const height = (element as HTMLElement).offsetHeight;
+    return height > 0 ? height : MESSAGE_ROW_ESTIMATE_PX;
+  }, []);
+  const virtualizer = useVirtualizer({
+    count: showGtdTab ? 0 : displayMessages.length,
+    getScrollElement,
+    estimateSize: estimateRowSize,
+    overscan: MESSAGE_ROW_OVERSCAN,
+    getItemKey: getRowKey,
+    scrollMargin: listScrollMargin,
+    measureElement: measureRow,
+    observeElementRect: observeListRect,
+    initialRect: { width: 0, height: FALLBACK_LIST_VIEWPORT_PX },
+  });
+
+  // The rows do not start at the top of the scroll container: the pull
+  // indicator, folder search hits and the sticky bulk toolbar sit above them.
+  // The virtualizer works in scroll-container coordinates, so track that
+  // offset. It only changes when one of those blocks changes.
+  useLayoutEffect(() => {
+    const scrollEl = listRef.current;
+    const rowsEl = virtualRowsRef.current;
+    if (!scrollEl || !rowsEl) return;
+    const margin = Math.round(
+      rowsEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop,
+    );
+    setListScrollMargin(previous => (previous === margin ? previous : margin));
+  }, [pullDistance, folderSearchResults, selectionMode, displayMessages.length, loadingMessages, searchInProgress, isMobile, showGtdTab]);
+
+  const findSelectedRow = useCallback((id: string) => (
+    listRef.current?.querySelector<HTMLElement>(`[data-msgid="${id}"], [data-thread-row-child="${id}"]`) ?? null
+  ), []);
+
+  // Scroll the selected message row into view whenever selection changes.
+  // block:'nearest' is a no-op when the row is already visible, so mouse clicks
+  // don't cause jumps. A virtualized row may not be mounted yet: scroll the
+  // virtualizer to its index first and let the post-render effect below focus
+  // and fine-tune the now-mounted row (arrow keys can reach offscreen rows).
+  useEffect(() => {
+    if (!selectedMessageId) return;
+    // Read the latest rows instead of subscribing to the array: a flag or
+    // read-state update must not yank the list back to the selected row.
+    const currentRows = displayMessagesRef.current;
+    const currentThreadMessages = useStore.getState().threadMessages;
+    const rowIndex = currentRows.findIndex(message => (
+      message.id === selectedMessageId
+      || (threadedView && !searchQuery.trim()
+        && (currentThreadMessages[message.thread_id || message.id] || []).some(child => child.id === selectedMessageId))
+    ));
+    if (rowIndex < 0) return;
+    if (virtualizer.getVirtualItems().some(item => item.index === rowIndex)) {
+      findSelectedRow(selectedMessageId)?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    pendingRowFocusRef.current = selectedMessageId;
+    virtualizer.scrollToIndex(rowIndex, { align: 'auto' });
+  }, [selectedMessageId, threadedView, searchQuery, virtualizer, findSelectedRow]);
+
+  // Runs after every render: once the scrolled-to row is mounted, reveal it
+  // exactly and give keyboard navigation a focus target.
+  useEffect(() => {
+    const pending = pendingRowFocusRef.current;
+    if (!pending) return;
+    const row = findSelectedRow(pending);
+    if (!row) return;
+    pendingRowFocusRef.current = null;
+    row.scrollIntoView({ block: 'nearest' });
+    if (row.matches('[tabindex]')) row.focus({ preventScroll: true });
+    else listRef.current?.focus({ preventScroll: true });
+  });
 
   // Rows are memoized: the handlers below close over a lot of list state, so keep
   // the latest implementations in refs and hand the rows stable wrappers. A parent
@@ -3949,81 +4062,96 @@ function MessageList() {
           </div>
         )}
 
-        {threadedView && !searchQuery.trim() ? (
-          displayMessages.map(message => {
+        {/* Virtualized rows: only the rows around the viewport stay mounted.
+            The wrapper keeps the full list height and every row reports its
+            measured height, so expanded threads and previews stay exact. */}
+        <div
+          ref={virtualRowsRef}
+          data-testid="message-list-virtual-rows"
+          style={{ position: 'relative', height: virtualizer.getTotalSize() }}
+        >
+          {virtualizer.getVirtualItems().map(virtualRow => {
+            const message = displayMessages[virtualRow.index];
+            if (!message) return null;
             const tid = message.thread_id || message.id;
             return (
-              <ThreadRow
-                key={tid}
-                message={message}
-                isExpanded={expandedThreadId === tid}
-                threadMsgs={threadMessages[tid] || null}
-                isLoadingThread={loadingThread === tid}
-                selectedMessageId={selectedMessageId}
-                lastViewedMessageId={lastViewedMessageId}
-                showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
-                isNarrow={isNarrow}
-                onThreadClick={onThreadRowClick}
-                showMobileAvatars={showMobileAvatars}
-                showMessagePreviews={showMessagePreviews}
-                onSelect={onRowSelect}
-                onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
-                onMarkRead={onThreadMarkRead}
-                onStar={onRowStar}
-                onDelete={onRowDelete}
-                hoverQuickActions={hoverQuickActions}
-                onContextMenu={onRowContextMenu}
-                onMove={handleRowMove}
-                isMobile={isMobile}
-                swipeLeftAction={swipeLeftAction}
-                swipeRightAction={swipeRightAction}
-                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
-                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
-                isChecked={selectedIds.has(message.id)}
-                selectionMode={selectionMode}
-                onToggleSelect={handleRowToggleSelect}
-                onRangeSelect={handleRangeSelect}
-                onLongPress={isMobile ? onRowLongPress : undefined}
-                accounts={accounts}
-              />
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                ref={virtualizer.measureElement}
+                style={{
+                  position: 'absolute', top: 0, left: 0, width: '100%',
+                  transform: `translateY(${virtualRow.start - listScrollMargin}px)`,
+                }}
+              >
+                {threadedView && !searchQuery.trim() ? (
+                  <ThreadRow
+                    message={message}
+                    isExpanded={expandedThreadId === tid}
+                    threadMsgs={threadMessages[tid] || null}
+                    isLoadingThread={loadingThread === tid}
+                    selectedMessageId={selectedMessageId}
+                    lastViewedMessageId={lastViewedMessageId}
+                    showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
+                    isNarrow={isNarrow}
+                    onThreadClick={onThreadRowClick}
+                    showMobileAvatars={showMobileAvatars}
+                    showMessagePreviews={showMessagePreviews}
+                    onSelect={onRowSelect}
+                    onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
+                    onMarkRead={onThreadMarkRead}
+                    onStar={onRowStar}
+                    onDelete={onRowDelete}
+                    hoverQuickActions={hoverQuickActions}
+                    onContextMenu={onRowContextMenu}
+                    onMove={handleRowMove}
+                    isMobile={isMobile}
+                    swipeLeftAction={swipeLeftAction}
+                    swipeRightAction={swipeRightAction}
+                    onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
+                    onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
+                    isChecked={selectedIds.has(message.id)}
+                    selectionMode={selectionMode}
+                    onToggleSelect={handleRowToggleSelect}
+                    onRangeSelect={handleRangeSelect}
+                    onLongPress={isMobile ? onRowLongPress : undefined}
+                    accounts={accounts}
+                  />
+                ) : (
+                  <MessageRow
+                    message={message}
+                    selected={message.id === selectedMessageId}
+                    lastViewed={lastViewedMessageId === message.id && selectedMessageId !== message.id}
+                    isChecked={selectedIds.has(message.id)}
+                    selectionMode={selectionMode}
+                    showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
+                    isNarrow={isNarrow}
+                    onSelect={onRowSelect}
+                    onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
+                    onToggleSelect={handleRowToggleSelect}
+                    onRangeSelect={handleRangeSelect}
+                    onAvatarClick={!isMobile ? handleAvatarClick : undefined}
+                    showMobileAvatars={showMobileAvatars}
+                    showMessagePreviews={showMessagePreviews}
+                    onMarkRead={onRowMarkRead}
+                    onStar={onRowStar}
+                    onDelete={onRowDelete}
+                    hoverQuickActions={hoverQuickActions}
+                    onContextMenu={onRowContextMenu}
+                    onMove={handleRowMove}
+                    onDragStart={handleRowDragStart}
+                    isMobile={isMobile}
+                    swipeLeftAction={swipeLeftAction}
+                    swipeRightAction={swipeRightAction}
+                    onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
+                    onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
+                    onLongPress={isMobile ? onRowLongPress : undefined}
+                  />
+                )}
+              </div>
             );
-          })
-        ) : (
-          displayMessages.map(message => {
-            return (
-              <MessageRow
-                key={message.id}
-                message={message}
-                selected={message.id === selectedMessageId}
-                lastViewed={lastViewedMessageId === message.id && selectedMessageId !== message.id}
-                isChecked={selectedIds.has(message.id)}
-                selectionMode={selectionMode}
-                showAccount={false} /* No per-account dot on unified rows: it added noise beside the unread indicator; the account is visible in the message pane header. */
-                isNarrow={isNarrow}
-                onSelect={onRowSelect}
-                onOpenWindow={!isMobile ? onRowOpenWindow : undefined}
-                onToggleSelect={handleRowToggleSelect}
-                onRangeSelect={handleRangeSelect}
-                onAvatarClick={!isMobile ? handleAvatarClick : undefined}
-                showMobileAvatars={showMobileAvatars}
-                showMessagePreviews={showMessagePreviews}
-                onMarkRead={onRowMarkRead}
-                onStar={onRowStar}
-                onDelete={onRowDelete}
-                hoverQuickActions={hoverQuickActions}
-                onContextMenu={onRowContextMenu}
-                onMove={handleRowMove}
-                onDragStart={handleRowDragStart}
-                isMobile={isMobile}
-                swipeLeftAction={swipeLeftAction}
-                swipeRightAction={swipeRightAction}
-                onSwipeLeft={selectionMode || swipeLeftAction === 'disabled' ? undefined : onRowSwipeLeft}
-                onSwipeRight={selectionMode || swipeRightAction === 'disabled' ? undefined : onRowSwipeRight}
-                onLongPress={isMobile ? onRowLongPress : undefined}
-              />
-            );
-          })
-        )}
+          })}
+        </div>
 
         {contextMenu && (
           <ContextMenu

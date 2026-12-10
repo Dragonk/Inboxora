@@ -1185,3 +1185,94 @@ reads the grant fresh, so revocation and scope changes keep their semantics.
 - `mcp.integration.test.ts` on PostgreSQL 16: `list_events` paging and
   `search_events` over the real SQL pass, as do the existing calendar CRUD
   flows.
+## Bulk provider moves resolve once and stay bounded
+
+Moving or trashing many messages on a Microsoft Graph or Gmail account used to
+repeat the same metadata lookups for every message and call the provider one
+message at a time. A 500-id request could issue 500 sequential provider calls
+plus thousands of SQL statements just for the per-message resolution.
+
+The shared move helpers now resolve the per-account data once:
+`immutableIdsEnabled` and `graphFolderIdForPath` for a Graph batch, and the
+Gmail path↔label catalog for a Gmail batch (moves and archives). Provider calls
+run with bounded concurrency (four in flight) instead of sequentially, and
+`bulk-delete` passes the account's whole Trash batch to the helper instead of
+wrapping each message separately.
+
+### Impact
+
+- Per-message behaviour is unchanged: each message still gets its own journal
+  claim, idempotency key, `outcome_unknown` handling and local projection
+  (Graph re-identification and UID-collision retry, Gmail label membership).
+- A failure for one message is reported for that message and does not cancel
+  already-started or later messages.
+- The HTTP response shape and which messages are reported as moved/deleted are
+  unchanged.
+- No migration or configuration change.
+
+### Known safe limitations
+
+- Concurrency is capped at four; the provider `$batch` endpoints are not used,
+  so a large batch still performs one provider call per message, just in
+  parallel.
+- Permanent removals already in Trash/Drafts remain per-message calls.
+
+### Validation
+
+- `mail.graphMove.test.ts` counts one Graph folder/immutable-id resolution and
+  one Gmail label-map resolution per request, measures a peak of four in-flight
+  provider calls (never more), proves one failing message does not cancel its
+  siblings, and checks every moved row is still projected exactly once.
+- `gmailMailMove.test.ts` proves a pre-resolved label map produces the same
+  `message_labels` writes as the sequential lookup, and that a concurrent batch
+  matches the sequential projection.
+- `graphMailMove.test.ts` proves a caller-resolved destination folder id is used
+  without another query, including the not-found refusal.
+- Full backend suite, the PostgreSQL 16 mail integration suites
+  (`mail.mixedBulkTrash`, `mail.graphLegacyIdentity`, `mail.cacheAccess`,
+  `graphMailContinuity`, `gmailMailMutations`, `providerMutationService`) and
+  typecheck/lint pass.
+## Virtualized mail list
+
+The mail list rendered every loaded row. Infinite scroll keeps appending
+pages, so a long session could hold thousands of rows and more than a hundred
+thousand DOM nodes, and each new page made rendering and scrolling slower. The
+list now virtualizes its rows over the existing single scroll container: only
+the rows around the viewport (plus a small overscan) are mounted, and the
+wrapper keeps the full scroll height. The dependency is `@tanstack/react-virtual`.
+
+Thread rows, expanded thread children and flat message rows are all rendered
+inside one virtual item per thread or message, so their shapes are unchanged.
+Rows keep a stable identity key (the thread id in threaded view, the physical
+message id in the flat list and search results) and report their measured
+height, so expanded conversations and optional snippets do not overlap or
+leave gaps. Selection and shift-range, selection mode and the bulk toolbar,
+swipe actions, long-press, context menu, hover quick actions, thread
+expand/collapse, infinite-scroll loading, pull-to-refresh, the FAB and
+scroll-top state, search results and the empty/loading states are unchanged.
+Scroll-to-selected now asks the virtualizer for the row's index first and
+queries/focuses the row after it is mounted, so arrow-key navigation to an
+offscreen row still works.
+
+### Impact
+
+- No store, API or backend change. The rows are the same rows with the same
+  props and handlers; only the mounted subset changes.
+- Known safe limitations: a row that scrolls out of the window is unmounted.
+  An in-progress desktop drag or a swipe that leaves the window can therefore
+  lose its DOM target; both gestures start on a visible row and stay within
+  one row height, so this needs a deliberate scroll during the gesture.
+  Expanded-thread heights are measured after mount, so the scrollbar can
+  settle by a few pixels on the first expansion.
+
+### Validation
+
+- `MessageList.virtualization.test.tsx` renders 1,000 loaded messages and
+  asserts fewer than 60 `[data-msgid]` rows are mounted, then scrolls to the
+  end and asserts later rows mount while early ones unmount; a second test
+  selects an offscreen message id and asserts the virtualizer scrolls to it
+  and mounts it.
+- `MessageList.loadMore.test.ts` and `MessageList.performance.test.tsx` pass
+  unchanged, as do the full frontend suite, TypeScript, ESLint, the production
+  build and the mail Playwright specs (`e2e/mail-*.spec.ts`) on
+  chromium-desktop.

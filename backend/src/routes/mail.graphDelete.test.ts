@@ -40,6 +40,7 @@ vi.mock('../index.js', () => ({
   },
 }));
 vi.mock('../services/providerMutationService.js', () => ({ runProviderMutation: mocks.runProviderMutation }));
+vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({ immutableIdsEnabled: vi.fn(async () => true) }));
 // SQL and rollback behavior are exercised with PostgreSQL in
 // graphMailContinuity.integration.test.ts. These route tests keep the real
 // Graph mover and assert its transaction/projector boundary explicitly.
@@ -277,5 +278,22 @@ describe('a Graph message goes to Trash through the provider', () => {
     expect(response.status).toBe(200);
     expect(vi.mocked(imapManager.moveMessage)).toHaveBeenCalled();
     expect(mocks.runProviderMutation).not.toHaveBeenCalled();
+  });
+
+  it('journals each permanent removal of a bulk request separately', async () => {
+    const secondId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow({ folder: 'Trash' }), messageRow({ id: secondId, folder: 'Trash', provider_message_id: 'AAMkAD-2' })], rowCount: 2 })
+      .mockResolvedValueOnce({ rows: [graphAccount()], rowCount: 1 });
+    mocks.runProviderMutation.mockResolvedValue({ status: 'confirmed', operationId: 'op', replayed: false });
+
+    const response = await fetch(`${base}/api/mail/messages/bulk-delete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [MESSAGE_ID, secondId] }),
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json() as { deleted: string[] }).deleted).toEqual([MESSAGE_ID, secondId]);
+    // Grouping the batch must not collapse the per-message journal claims.
+    expect(mocks.runProviderMutation).toHaveBeenCalledTimes(2);
+    expect(mocks.runProviderMutation.mock.calls.map(([request]) => request.resourceId)).toEqual([MESSAGE_ID, secondId]);
   });
 });

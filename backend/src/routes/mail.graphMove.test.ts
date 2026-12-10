@@ -13,6 +13,10 @@ const mocks = vi.hoisted(() => ({
   projectMove: vi.fn<typeof import('../services/providers/microsoft/graphMailContinuity.js').projectGraphMove>(),
   runProviderMutation: vi.fn(),
   graphFolderIdForPath: vi.fn(),
+  immutableIdsEnabled: vi.fn(async () => true),
+  gmailLabelIdsByPath: vi.fn(),
+  gmailFolderPathByLabelId: vi.fn(),
+  moveGmailMessageToLabel: vi.fn(),
   markAllReadImap: vi.fn(),
   resolveArchiveFolder: vi.fn(),
   resolveTrashFolder: vi.fn(),
@@ -49,7 +53,7 @@ vi.mock('../services/providerMailFlagWrite.js', async importOriginal => ({ ...aw
 vi.mock('../services/providerMutationService.js', () => ({ runProviderMutation: mocks.runProviderMutation }));
 // The id form is not what this suite exercises; resolving it through the real service would
 // consume the sequenced account/message rows these route tests arrange.
-vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({ immutableIdsEnabled: vi.fn(async () => true) }));
+vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({ immutableIdsEnabled: mocks.immutableIdsEnabled }));
 // SQL and rollback behavior are exercised with PostgreSQL in
 // graphMailContinuity.integration.test.ts. These route tests keep the real
 // Graph mover and assert its transaction/projector boundary explicitly.
@@ -58,8 +62,12 @@ vi.mock('../services/providers/microsoft/graphMailContinuity.js', () => ({
 }));
 vi.mock('../services/providers/google/gmailMailMove.js', () => ({
   archiveGmailMessage: mocks.archiveGmailMessage,
-  moveGmailMessageToLabel: vi.fn(),
+  moveGmailMessageToLabel: mocks.moveGmailMessageToLabel,
 }));
+vi.mock('../services/providers/google/gmailMailSync.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/providers/google/gmailMailSync.js')>();
+  return { ...actual, gmailLabelIdsByPath: mocks.gmailLabelIdsByPath, gmailFolderPathByLabelId: mocks.gmailFolderPathByLabelId };
+});
 vi.mock('../services/providers/microsoft/graphMailSync.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/providers/microsoft/graphMailSync.js')>();
   return { ...actual, graphFolderIdForPath: mocks.graphFolderIdForPath };
@@ -107,6 +115,20 @@ function graphAccount() {
   return { id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' };
 }
 
+function gmailAccount() {
+  return { id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'gmail_api', provider_connection_id: 'connection-1' };
+}
+
+/** A batch of owned rows followed by the destination check and the account read. */
+function arrangeOwnedBatch(messages: Array<Record<string, unknown>>, account: Record<string, unknown> = graphAccount()) {
+  mocks.query
+    .mockResolvedValueOnce({ rows: messages.map(message => messageRow(message)), rowCount: messages.length })
+    .mockResolvedValueOnce({ rows: [{ id: 'folder-1' }], rowCount: 1 })
+    .mockResolvedValueOnce({ rows: [account], rowCount: 1 });
+}
+
+const batchId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
 let server: Server;
 let base = '';
 
@@ -124,6 +146,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
+  mocks.immutableIdsEnabled.mockResolvedValue(true);
   mocks.withTransaction.mockImplementation(async (
     run: (client: { query: typeof mocks.query }) => Promise<unknown>,
   ) => run({ query: mocks.query }));
@@ -132,6 +155,9 @@ beforeEach(() => {
   });
   mocks.query.mockResolvedValue({ rows: [], rowCount: 1 });
   mocks.graphFolderIdForPath.mockResolvedValue('graph-archive');
+  mocks.gmailLabelIdsByPath.mockResolvedValue(new Map([['INBOX', 'Label_inbox'], ['Archive', 'Label_archive']]));
+  mocks.gmailFolderPathByLabelId.mockResolvedValue(new Map([['Label_inbox', 'INBOX'], ['Label_archive', 'Archive']]));
+  mocks.moveGmailMessageToLabel.mockResolvedValue({ moved: true, folder: 'Archive' });
   mocks.resolveArchiveFolder.mockResolvedValue('Archive');
   mocks.resolveTrashFolder.mockResolvedValue('Trash');
   mocks.resolveAllTrashPaths.mockResolvedValue(new Set(['Trash']));
@@ -275,6 +301,167 @@ describe('bulk-move files a Graph message through the provider', () => {
     expect(response.status).toBe(200);
     expect(mocks.bulkMoveMessages).toHaveBeenCalled();
     expect(mocks.runProviderMutation).not.toHaveBeenCalled();
+  });
+});
+
+describe('bulk provider moves resolve shared data once and stay bounded', () => {
+  const ids = Array.from({ length: 6 }, (_, index) => batchId(index + 1));
+
+  it('resolves the Graph destination folder and immutable-id preference once and projects every row', async () => {
+    arrangeOwnedBatch(ids.map((id, index) => ({ id, provider_message_id: `AAMkAD-${index + 1}` })));
+
+    const response = await post('/messages/bulk-move', { ids, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: true, moved: ids });
+
+    // One resolution for the whole request, not one per message.
+    expect(mocks.graphFolderIdForPath).toHaveBeenCalledTimes(1);
+    expect(mocks.immutableIdsEnabled).toHaveBeenCalledTimes(1);
+    expect(mocks.runProviderMutation).toHaveBeenCalledTimes(ids.length);
+    expect(mocks.projectMove).toHaveBeenCalledTimes(ids.length);
+    const requestsByResource = new Map(mocks.runProviderMutation.mock.calls.map(([request]) => [request.resourceId, request]));
+    for (const [index, id] of ids.entries()) {
+      expect(requestsByResource.get(id)?.payload).toMatchObject({
+        providerMessageId: `AAMkAD-${index + 1}`, destinationFolderId: 'graph-archive',
+      });
+      // The local projection is still one transaction per message, on its own row.
+      expect(mocks.projectMove).toHaveBeenCalledWith({ query: mocks.query }, expect.objectContaining({
+        rowId: id, sourceId: `AAMkAD-${index + 1}`, targetId: 'AAMkAD-2', targetPath: 'Archive',
+      }));
+    }
+  });
+
+  it('runs Graph provider moves concurrently but never above four', async () => {
+    arrangeOwnedBatch(ids.map((id, index) => ({ id, provider_message_id: `AAMkAD-${index + 1}` })));
+    let inFlight = 0;
+    let peak = 0;
+    mocks.runProviderMutation.mockImplementation(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise(resolve => setImmediate(resolve));
+      inFlight -= 1;
+      return { status: 'confirmed', operationId: 'op', value: { id: 'AAMkAD-2' }, replayed: false };
+    });
+
+    const response = await post('/messages/bulk-move', { ids, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: true, moved: ids });
+    expect(peak).toBe(4);
+  });
+
+  it('keeps a failing Graph message from cancelling its siblings', async () => {
+    const batch = ids.slice(0, 3);
+    arrangeOwnedBatch(batch.map((id, index) => ({ id, provider_message_id: `AAMkAD-${index + 1}` })));
+    mocks.runProviderMutation.mockImplementation(async (request: { resourceId: string }) => {
+      if (request.resourceId === batch[0]) throw new Error('graph exploded');
+      if (request.resourceId === batch[1]) return { status: 'permanent', operationId: 'op', code: 'OPERATION_FORBIDDEN', replayed: false };
+      return { status: 'confirmed', operationId: 'op', value: { id: 'AAMkAD-2' }, replayed: false };
+    });
+
+    const response = await post('/messages/bulk-move', { ids: batch, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: false, moved: [batch[2]], failed: [batch[0], batch[1]] });
+    // The third message was projected even though two siblings failed.
+    expect(mocks.projectMove).toHaveBeenCalledTimes(1);
+    expect(mocks.projectMove.mock.calls[0][1]).toMatchObject({ rowId: batch[2] });
+  });
+
+  it('resolves the Gmail label map once and hands it to every move', async () => {
+    const labelIds = new Map([['INBOX', 'Label_inbox'], ['Archive', 'Label_archive']]);
+    mocks.gmailLabelIdsByPath.mockResolvedValue(labelIds);
+    arrangeOwnedBatch(ids.map((id, index) => ({ id, folder: 'INBOX', provider_message_id: `gmail-${index + 1}` })), gmailAccount());
+
+    const response = await post('/messages/bulk-move', { ids, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: true, moved: ids });
+    expect(mocks.gmailLabelIdsByPath).toHaveBeenCalledTimes(1);
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(ids.length);
+    for (const [input] of mocks.moveGmailMessageToLabel.mock.calls) {
+      expect(input).toMatchObject({ labelIdsByPath: labelIds, destinationPath: 'Archive', sourcePath: 'INBOX' });
+    }
+  });
+
+  it('runs Gmail provider moves concurrently but never above four', async () => {
+    arrangeOwnedBatch(ids.map((id, index) => ({ id, folder: 'INBOX', provider_message_id: `gmail-${index + 1}` })), gmailAccount());
+    let inFlight = 0;
+    let peak = 0;
+    mocks.moveGmailMessageToLabel.mockImplementation(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise(resolve => setImmediate(resolve));
+      inFlight -= 1;
+      return { moved: true, folder: 'Archive' };
+    });
+
+    const response = await post('/messages/bulk-move', { ids, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: true, moved: ids });
+    expect(peak).toBe(4);
+    expect(mocks.gmailLabelIdsByPath).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a failing Gmail message from cancelling its siblings', async () => {
+    const batch = ids.slice(0, 3);
+    arrangeOwnedBatch(batch.map((id, index) => ({ id, folder: 'INBOX', provider_message_id: `gmail-${index + 1}` })), gmailAccount());
+    mocks.moveGmailMessageToLabel.mockImplementation(async (input: { resourceId: string }) => {
+      if (input.resourceId === batch[0]) throw new Error('gmail exploded');
+      if (input.resourceId === batch[1]) return { moved: false, code: 'OPERATION_FORBIDDEN' };
+      return { moved: true, folder: 'Archive' };
+    });
+
+    const response = await post('/messages/bulk-move', { ids: batch, folder: 'Archive' });
+    expect(await response.json()).toEqual({ ok: false, moved: [batch[2]], failed: [batch[0], batch[1]] });
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(3);
+  });
+
+  it('resolves the Gmail label catalog once for a multi-message archive', async () => {
+    const pathByLabelId = new Map([['Label_inbox', 'INBOX'], ['Label_archive', 'Archive']]);
+    mocks.gmailFolderPathByLabelId.mockResolvedValue(pathByLabelId);
+    mocks.query
+      .mockResolvedValueOnce({ rows: ids.slice(0, 2).map((id, index) => messageRow({ id, provider_message_id: `gmail-${index + 1}` })), rowCount: 2 })
+      .mockResolvedValueOnce({ rows: [gmailAccount()], rowCount: 1 });
+
+    const response = await post('/messages/bulk-archive', { ids: ids.slice(0, 2) });
+    expect(await response.json()).toMatchObject({ ok: true, archived: ids.slice(0, 2) });
+    expect(mocks.gmailFolderPathByLabelId).toHaveBeenCalledTimes(1);
+    expect(mocks.archiveGmailMessage).toHaveBeenCalledTimes(2);
+    for (const [input] of mocks.archiveGmailMessage.mock.calls) {
+      expect(input).toMatchObject({ pathByLabelId });
+    }
+  });
+});
+
+describe('bulk-delete groups native trash moves per account', () => {
+  const ids = [batchId(11), batchId(12)];
+
+  it('calls the Graph helper once for the whole account batch', async () => {
+    mocks.query
+      .mockResolvedValueOnce({ rows: ids.map(id => messageRow({ id })), rowCount: ids.length })
+      .mockResolvedValueOnce({ rows: [graphAccount()], rowCount: 1 });
+
+    const response = await post('/messages/bulk-delete', { ids });
+    expect(await response.json()).toMatchObject({ ok: true, deleted: ids });
+
+    // Previously one call per message, each re-resolving the destination folder.
+    expect(mocks.graphFolderIdForPath).toHaveBeenCalledTimes(1);
+    expect(mocks.immutableIdsEnabled).toHaveBeenCalledTimes(1);
+    expect(mocks.runProviderMutation).toHaveBeenCalledTimes(ids.length);
+    expect(mocks.projectMove).toHaveBeenCalledTimes(ids.length);
+    expect(mocks._guardMoveUid).toHaveBeenCalledTimes(ids.length);
+    expect(mocks._unguardMoveUid).toHaveBeenCalledTimes(ids.length);
+    // The guard covers provider call -> local projection: it is taken before any
+    // provider call and released only after the last projection committed.
+    const firstProviderCall = Math.min(...mocks.runProviderMutation.mock.invocationCallOrder);
+    const lastProjection = Math.max(...mocks.projectMove.mock.invocationCallOrder);
+    expect(Math.max(...mocks._guardMoveUid.mock.invocationCallOrder)).toBeLessThan(firstProviderCall);
+    expect(Math.min(...mocks._unguardMoveUid.mock.invocationCallOrder)).toBeGreaterThan(lastProjection);
+  });
+
+  it('calls the Gmail helper once for the whole account batch', async () => {
+    mocks.query
+      .mockResolvedValueOnce({ rows: ids.map(id => messageRow({ id, folder: 'INBOX', provider_message_id: `gmail-${id}` })), rowCount: ids.length })
+      .mockResolvedValueOnce({ rows: [gmailAccount()], rowCount: 1 });
+
+    const response = await post('/messages/bulk-delete', { ids });
+    expect(await response.json()).toMatchObject({ ok: true, deleted: ids });
+
+    expect(mocks.gmailLabelIdsByPath).toHaveBeenCalledTimes(1);
+    expect(mocks.moveGmailMessageToLabel).toHaveBeenCalledTimes(ids.length);
   });
 });
 
