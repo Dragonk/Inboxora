@@ -1134,6 +1134,53 @@ selection sets are memoized instead of being recomputed on every render.
 - `npx tsc --noEmit`, ESLint on the touched files and the full frontend suite
   (4064 tests) pass; the production build succeeds.
 
+## Bulk provider moves resolve once and stay bounded
+
+Moving or trashing many messages on a Microsoft Graph or Gmail account used to
+repeat the same metadata lookups for every message and call the provider one
+message at a time. A 500-id request could issue 500 sequential provider calls
+plus thousands of SQL statements just for the per-message resolution.
+
+The shared move helpers now resolve the per-account data once:
+`immutableIdsEnabled` and `graphFolderIdForPath` for a Graph batch, and the
+Gmail path↔label catalog for a Gmail batch (moves and archives). Provider calls
+run with bounded concurrency (four in flight) instead of sequentially, and
+`bulk-delete` passes the account's whole Trash batch to the helper instead of
+wrapping each message separately.
+
+### Impact
+
+- Per-message behaviour is unchanged: each message still gets its own journal
+  claim, idempotency key, `outcome_unknown` handling and local projection
+  (Graph re-identification and UID-collision retry, Gmail label membership).
+- A failure for one message is reported for that message and does not cancel
+  already-started or later messages.
+- The HTTP response shape and which messages are reported as moved/deleted are
+  unchanged.
+- No migration or configuration change.
+
+### Known safe limitations
+
+- Concurrency is capped at four; the provider `$batch` endpoints are not used,
+  so a large batch still performs one provider call per message, just in
+  parallel.
+- Permanent removals already in Trash/Drafts remain per-message calls.
+
+### Validation
+
+- `mail.graphMove.test.ts` counts one Graph folder/immutable-id resolution and
+  one Gmail label-map resolution per request, measures a peak of four in-flight
+  provider calls (never more), proves one failing message does not cancel its
+  siblings, and checks every moved row is still projected exactly once.
+- `gmailMailMove.test.ts` proves a pre-resolved label map produces the same
+  `message_labels` writes as the sequential lookup, and that a concurrent batch
+  matches the sequential projection.
+- `graphMailMove.test.ts` proves a caller-resolved destination folder id is used
+  without another query, including the not-found refusal.
+- Full backend suite, the PostgreSQL 16 mail integration suites
+  (`mail.mixedBulkTrash`, `mail.graphLegacyIdentity`, `mail.cacheAccess`,
+  `graphMailContinuity`, `gmailMailMutations`, `providerMutationService`) and
+  typecheck/lint pass.
 ## Virtualized mail list
 
 The mail list rendered every loaded row. Infinite scroll keeps appending

@@ -443,6 +443,21 @@ export async function gmailLabelIdForPath(input: { connectionId: string; account
   return result.rows[0]?.remote_id ?? null;
 }
 
+/**
+ * Every local path's label id for one connection, resolved once for a batch.
+ *
+ * A bulk move needs the destination and each source path of every message; asking
+ * per message repeats the same catalog read hundreds of times. This is the inverse
+ * of {@link gmailFolderPathByLabelId}, so it answers the same question as
+ * {@link gmailLabelIdForPath} for every path with one query.
+ */
+export async function gmailLabelIdsByPath(input: { connectionId: string; accountId: string }): Promise<Map<string, string>> {
+  const pathByLabelId = await gmailFolderPathByLabelId(input);
+  const labelIdByPath = new Map<string, string>();
+  for (const [labelId, path] of pathByLabelId) labelIdByPath.set(path, labelId);
+  return labelIdByPath;
+}
+
 /** The folder-bearing labels of one account as the message sync reads them. */
 export interface GmailFolderTarget {
   collectionId: string;

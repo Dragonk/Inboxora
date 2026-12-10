@@ -33,14 +33,22 @@ export async function moveGraphMessageToFolder(input: {
   resourceId: string;
   providerMessageId: string;
   destinationPath: string;
+  /**
+   * The destination folder id when a caller already resolved it for a batch.
+   * `undefined` asks this call to resolve it; `null` means it was resolved and
+   * not found, so the refusal is answered without another lookup.
+   */
+  destinationFolderId?: string | null;
 }): Promise<MoveGraphMessageResult> {
   const immutableIds =
     input.immutableIds ?? await immutableIdsEnabled(input.connectionId);
-  const destinationFolderId = await graphFolderIdForPath({
-    connectionId: input.connectionId,
-    accountId: input.accountId,
-    path: input.destinationPath,
-  });
+  const destinationFolderId = input.destinationFolderId !== undefined
+    ? input.destinationFolderId
+    : await graphFolderIdForPath({
+      connectionId: input.connectionId,
+      accountId: input.accountId,
+      path: input.destinationPath,
+    });
   // The destination folder failing to resolve is NOT the message being gone: callers
   // distinguish a ghost (the provider answered RESOURCE_NOT_FOUND about the message
   // itself) from an unresolvable destination, so this failure carries its own code.

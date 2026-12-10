@@ -19,7 +19,7 @@ import type { EmailAccountRow } from '../services/imapManager.js';
 import { GraphApiError } from '../services/providers/microsoft/graphApiClient.js';
 import { GoogleApiError } from '../services/providers/google/googleApiClient.js';
 import { resolveGmailMessageIdentity } from '../services/providers/google/gmailLegacyMessageIdentity.js';
-import { gmailLabelIdForPath, syncGmailMailLabelsForAccount, syncGmailMailMessagesForAccount } from '../services/providers/google/gmailMailSync.js';
+import { gmailFolderPathByLabelId, gmailLabelIdForPath, gmailLabelIdsByPath, syncGmailMailLabelsForAccount, syncGmailMailMessagesForAccount } from '../services/providers/google/gmailMailSync.js';
 import {
   collectGmailInlineImages,
   embedGmailInlineImages,
@@ -41,6 +41,7 @@ import { archiveGmailMessage, moveGmailMessageToLabel } from '../services/provid
 import { graphCreateMailFolder, graphDeleteMailFolder, graphRenameMailFolder } from '../services/providers/microsoft/graphMailMutations.js';
 import { graphFolderIdForPath } from '../services/providers/microsoft/graphMailSync.js';
 import { deleteGraphMessagePermanently, moveGraphMessageToFolder } from '../services/providers/microsoft/graphMailMove.js';
+import type { MoveGraphMessageResult } from '../services/providers/microsoft/graphMailMove.js';
 import {
   fetchGraphMessageHeaders,
   collectGraphInlineImages,
@@ -110,6 +111,7 @@ import { validateHost } from '../services/hostValidation.js';
 import { safeFetch } from '../services/safeFetch.js';
 import { safeFilename, attachmentDisposition } from '../utils/contentDisposition.js';
 import { toAppError } from '../utils/errors.js';
+import { mapConcurrent } from '../utils/mapConcurrent.js';
 import { tokenize, extractFlagFeatures } from '../services/spamTokenizer.js';
 import { recordManualFeedback } from '../services/spamModelStore.js';
 
@@ -1453,13 +1455,26 @@ async function deleteMessageOverGmail(input: {
 
 
 /**
+ * How many provider moves one bulk request runs at once.
+ *
+ * A move is network-bound, so a sequential loop turns a 500-message request into
+ * 500 round trips. Four in flight keeps the request bounded (and well inside the
+ * providers' per-app concurrency limits) without serialising it.
+ */
+const PROVIDER_MOVE_CONCURRENCY = 4;
+
+/**
  * Move several Microsoft Graph messages into one local folder.
  *
- * A thin loop over `moveGraphMessageToFolder`, which owns the mechanics and is also
- * what the snooze wakeup uses. The bulk routes were written around IMAP's per-UIDPLUS
- * move — guards, then a delete-and-re-insert — and a Graph move does not fit that
- * shape, so it gets its own pass and the shared count/broadcast bookkeeping
- * afterwards.
+ * The per-message work stays per message: each move is its own journal claim,
+ * provider call and local projection. What is resolved once is what every message
+ * shares — the immutable-id preference and the destination folder id — and the
+ * moves run with bounded concurrency instead of one after another.
+ *
+ * `moveGraphMessageToFolder` owns the mechanics and is also what the snooze wakeup
+ * uses. The bulk routes were written around IMAP's per-UIDPLUS move — guards, then a
+ * delete-and-re-insert — and a Graph move does not fit that shape, so it gets its own
+ * pass and the shared count/broadcast bookkeeping afterwards.
  */
 async function moveMessagesOverGraph(input: {
   userId: string;
@@ -1480,42 +1495,89 @@ async function moveMessagesOverGraph(input: {
   if (!input.account.provider_connection_id) {
     return { movedIds, failedIds: input.messages.map(message => message.id), newUids, failures: input.messages.map(message => ({ id: message.id, code: null })) };
   }
+  if (input.messages.length === 0) return { movedIds, failedIds, newUids, failures };
 
-  const immutableIds = input.immutableIds ?? await immutableIdsEnabled(input.account.provider_connection_id);
-  const movedCanonicalIds = new Set<string>();
-  for (const message of input.messages) {
-    const identity = await resolveGraphMessageIdentity({ query }, {
-      messageId: message.id, accountId: input.accountId,
-      connectionId: input.account.provider_connection_id,
-      directProviderMessageId: message.provider_message_id ?? null,
-    });
-    if (identity.kind !== 'resolved') {
-      failedIds.push(message.id);
-      failures.push({ id: message.id, code: null });
-      continue;
+  const connectionId = input.account.provider_connection_id;
+  const immutableIds = input.immutableIds ?? await immutableIdsEnabled(connectionId);
+  // The destination is the same for every message of the request: resolve the
+  // path projection once instead of once per move. A null answer is still a
+  // refusal per message, with the code callers distinguish from a ghost.
+  const destinationFolderId = await graphFolderIdForPath({
+    connectionId,
+    accountId: input.accountId,
+    path: input.destinationPath,
+  });
+
+  // An old IMAP row and its canonical Graph projection may both be selected. Move
+  // the provider object once: a later alias waits for the in-flight attempt and
+  // only starts its own when that attempt failed, exactly as the sequential loop
+  // would have retried after a failure.
+  const canonicalAttempts = new Map<string, Promise<MoveGraphMessageResult>>();
+  type Outcome =
+    | { status: 'moved'; id: string; uid: string }
+    | { status: 'skipped' }
+    | { status: 'failed'; id: string; code: string | null };
+  const outcomes = await mapConcurrent(input.messages, PROVIDER_MOVE_CONCURRENCY, async (message): Promise<Outcome> => {
+    try {
+      const identity = await resolveGraphMessageIdentity({ query }, {
+        messageId: message.id, accountId: input.accountId,
+        connectionId,
+        directProviderMessageId: message.provider_message_id ?? null,
+      });
+      if (identity.kind !== 'resolved') return { status: 'failed', id: message.id, code: null };
+
+      for (;;) {
+        const inFlight = canonicalAttempts.get(identity.canonicalMessageId);
+        if (!inFlight) break;
+        try {
+          if ((await inFlight).moved) return { status: 'skipped' };
+          // The sibling attempt failed; retry as the sequential loop would.
+        } catch {
+          // The attempt's owner reports its own failure; this alias retries.
+        }
+      }
+
+      const attempt = moveGraphMessageToFolder({
+        userId: input.userId,
+        accountId: input.accountId,
+        connectionId,
+        config: microsoftConfigFromEnv(),
+        immutableIds,
+        destinationFolderId,
+        resourceId: identity.canonicalMessageId,
+        providerMessageId: identity.providerMessageId,
+        destinationPath: input.destinationPath,
+      });
+      canonicalAttempts.set(identity.canonicalMessageId, attempt);
+      let result: MoveGraphMessageResult;
+      try {
+        result = await attempt;
+      } catch (error) {
+        canonicalAttempts.delete(identity.canonicalMessageId);
+        throw error;
+      }
+      if (!result.moved) {
+        canonicalAttempts.delete(identity.canonicalMessageId);
+        console.error(`bulk-move: Graph refused or did not confirm the move of ${message.id} (${result.code ?? 'unknown'})`);
+        return { status: 'failed', id: message.id, code: result.code ?? null };
+      }
+      return { status: 'moved', id: identity.canonicalMessageId, uid: result.newUid };
+    } catch (error) {
+      // One message's failure must not reject the pool: an uncaught worker would
+      // stop claiming new items and the route could answer while siblings still run.
+      console.error(`bulk-move: Graph move of ${message.id} failed:`, toAppError(error).message);
+      return { status: 'failed', id: message.id, code: null };
     }
-    // An old IMAP row and its canonical Graph projection may both be selected.
-    // Move the provider object once and update only its canonical local identity.
-    if (movedCanonicalIds.has(identity.canonicalMessageId)) continue;
-    const result = await moveGraphMessageToFolder({
-      userId: input.userId,
-      accountId: input.accountId,
-      connectionId: input.account.provider_connection_id,
-      config: microsoftConfigFromEnv(),
-      immutableIds,
-      resourceId: identity.canonicalMessageId,
-      providerMessageId: identity.providerMessageId,
-      destinationPath: input.destinationPath,
-    });
-    if (!result.moved) {
-      console.error(`bulk-move: Graph refused or did not confirm the move of ${message.id} (${result.code ?? 'unknown'})`);
-      failedIds.push(message.id);
-      failures.push({ id: message.id, code: result.code ?? null });
-      continue;
+  });
+
+  for (const outcome of outcomes) {
+    if (outcome.status === 'moved') {
+      movedIds.push(outcome.id);
+      newUids[outcome.id] = outcome.uid;
+    } else if (outcome.status === 'failed') {
+      failedIds.push(outcome.id);
+      failures.push({ id: outcome.id, code: outcome.code });
     }
-    movedCanonicalIds.add(identity.canonicalMessageId);
-    movedIds.push(identity.canonicalMessageId);
-    newUids[identity.canonicalMessageId] = result.newUid;
   }
   return { movedIds, failedIds, newUids, failures };
 }
@@ -1523,10 +1585,12 @@ async function moveMessagesOverGraph(input: {
 /**
  * Move several Gmail API messages into one local folder.
  *
- * A thin loop over `moveGmailMessageToLabel`, which owns the mechanics: Gmail keeps
- * the message's identity across a move, so unlike the Graph pass there is no new
- * provider id and no new `uid` to report — `newUids` is empty by construction, and
- * the caller's UIDPLUS delete-and-re-insert must be skipped for these rows.
+ * Gmail keeps the message's identity across a move, so unlike the Graph pass there
+ * is no new provider id and no new `uid` to report — `newUids` is empty by
+ * construction, and the caller's UIDPLUS delete-and-re-insert must be skipped for
+ * these rows. Each message is still its own journal claim, provider call and local
+ * projection; the label-id catalog is read once for the request and the moves run
+ * with bounded concurrency.
  */
 async function moveMessagesOverGmail(input: {
   userId: string;
@@ -1541,29 +1605,43 @@ async function moveMessagesOverGmail(input: {
   if (!input.account.provider_connection_id) {
     return { movedIds, failedIds: input.messages.map(message => message.id), newUids: {}, failures: input.messages.map(message => ({ id: message.id, code: null })) };
   }
-  for (const message of input.messages) {
-    if (!message.provider_message_id) {
-      failedIds.push(message.id);
-      failures.push({ id: message.id, code: null });
-      continue;
+  if (input.messages.length === 0) return { movedIds, failedIds, newUids: {}, failures };
+
+  const connectionId = input.account.provider_connection_id;
+  // One catalog read answers the destination and every source path; a missing
+  // path is still refused per message by the move helper.
+  const labelIdsByPath = await gmailLabelIdsByPath({ connectionId, accountId: input.accountId });
+  type Outcome = { status: 'moved'; id: string } | { status: 'failed'; id: string; code: string | null };
+  const outcomes = await mapConcurrent(input.messages, PROVIDER_MOVE_CONCURRENCY, async (message): Promise<Outcome> => {
+    try {
+      if (!message.provider_message_id) return { status: 'failed', id: message.id, code: null };
+      const result = await moveGmailMessageToLabel({
+        userId: input.userId,
+        accountId: input.accountId,
+        connectionId,
+        config: googleConfigFromEnv(),
+        resourceId: message.id,
+        providerMessageId: message.provider_message_id,
+        destinationPath: input.destinationPath,
+        labelIdsByPath,
+        ...(message.folder ? { sourcePath: message.folder } : {}),
+      });
+      if (!result.moved) {
+        console.error(`bulk-move: Gmail refused or did not confirm the move of ${message.id} (${result.code ?? 'unknown'})`);
+        return { status: 'failed', id: message.id, code: result.code ?? null };
+      }
+      return { status: 'moved', id: message.id };
+    } catch (error) {
+      console.error(`bulk-move: Gmail move of ${message.id} failed:`, toAppError(error).message);
+      return { status: 'failed', id: message.id, code: null };
     }
-    const result = await moveGmailMessageToLabel({
-      userId: input.userId,
-      accountId: input.accountId,
-      connectionId: input.account.provider_connection_id,
-      config: googleConfigFromEnv(),
-      resourceId: message.id,
-      providerMessageId: message.provider_message_id,
-      destinationPath: input.destinationPath,
-      ...(message.folder ? { sourcePath: message.folder } : {}),
-    });
-    if (!result.moved) {
-      console.error(`bulk-move: Gmail refused or did not confirm the move of ${message.id} (${result.code ?? 'unknown'})`);
-      failedIds.push(message.id);
-      failures.push({ id: message.id, code: result.code ?? null });
-      continue;
+  });
+  for (const outcome of outcomes) {
+    if (outcome.status === 'moved') movedIds.push(outcome.id);
+    else {
+      failedIds.push(outcome.id);
+      failures.push({ id: outcome.id, code: outcome.code });
     }
-    movedIds.push(message.id);
   }
   return { movedIds, failedIds, newUids: {}, failures };
 }
@@ -1587,25 +1665,37 @@ async function archiveMessagesOverGmail(input: {
   if (!input.account.provider_connection_id) {
     return { archivedIds, failedIds: input.messages.map(message => message.id) };
   }
-  for (const message of input.messages) {
-    if (!message.provider_message_id) {
-      failedIds.push(message.id);
-      continue;
+  if (input.messages.length === 0) return { archivedIds, failedIds };
+
+  const connectionId = input.account.provider_connection_id;
+  // Which label is a mailbox is the same catalog answer for every archived
+  // message; read it once and let each message project through it.
+  const pathByLabelId = await gmailFolderPathByLabelId({ connectionId, accountId: input.accountId });
+  const outcomes = await mapConcurrent(input.messages, PROVIDER_MOVE_CONCURRENCY, async (message): Promise<{ status: 'archived' | 'failed'; id: string }> => {
+    try {
+      if (!message.provider_message_id) return { status: 'failed', id: message.id };
+      const result = await archiveGmailMessage({
+        userId: input.userId,
+        accountId: input.accountId,
+        connectionId,
+        config: googleConfigFromEnv(),
+        resourceId: message.id,
+        providerMessageId: message.provider_message_id,
+        pathByLabelId,
+      });
+      if (!result.archived) {
+        console.error(`bulk-archive: Gmail refused or did not confirm archiving ${message.id} (${result.code ?? 'unknown'})`);
+        return { status: 'failed', id: message.id };
+      }
+      return { status: 'archived', id: message.id };
+    } catch (error) {
+      console.error(`bulk-archive: Gmail archive of ${message.id} failed:`, toAppError(error).message);
+      return { status: 'failed', id: message.id };
     }
-    const result = await archiveGmailMessage({
-      userId: input.userId,
-      accountId: input.accountId,
-      connectionId: input.account.provider_connection_id,
-      config: googleConfigFromEnv(),
-      resourceId: message.id,
-      providerMessageId: message.provider_message_id,
-    });
-    if (!result.archived) {
-      console.error(`bulk-archive: Gmail refused or did not confirm archiving ${message.id} (${result.code ?? 'unknown'})`);
-      failedIds.push(message.id);
-      continue;
-    }
-    archivedIds.push(message.id);
+  });
+  for (const outcome of outcomes) {
+    if (outcome.status === 'archived') archivedIds.push(outcome.id);
+    else failedIds.push(outcome.id);
   }
   return { archivedIds, failedIds };
 }
@@ -2349,12 +2439,18 @@ router.post('/messages/bulk-delete', async (req, res) => {
             expungeSucceeded.push({ ...m, id: identity.canonicalMessageId });
           } else console.error(`bulk-delete: Graph did not confirm the removal of ${m.id} (${removed.code ?? 'unknown'})`);
         }
-        for (const m of toMove) {
+        if (toMove.length > 0) {
+          // One provider pass for the account's whole trash batch: the folder id
+          // and immutable-id preference resolve once, each message keeps its own
+          // journal claim and local projection.
           const moved = await moveMessagesOverGraph({
-            userId: sessionUserId(req), accountId, account, messages: [m], destinationPath: trashPath, immutableIds,
+            userId: sessionUserId(req), accountId, account, messages: toMove, destinationPath: trashPath, immutableIds,
           });
-          if (moved.movedIds.length > 0) graphTrashMoved.push({ msg: m, trashPath, newUid: null });
-          else console.error(`bulk-delete: Graph did not confirm the trash move of ${m.id}`);
+          const failed = new Set(moved.failedIds);
+          for (const m of toMove) {
+            if (failed.has(m.id)) console.error(`bulk-delete: Graph did not confirm the trash move of ${m.id}`);
+            else graphTrashMoved.push({ msg: m, trashPath, newUid: null });
+          }
         }
         continue;
       }
@@ -2371,12 +2467,15 @@ router.post('/messages/bulk-delete', async (req, res) => {
           if (removed.deleted) expungeSucceeded.push(m);
           else console.error(`bulk-delete: Gmail did not confirm the removal of ${m.id} (${removed.code ?? 'unknown'})`);
         }
-        for (const m of toMove) {
+        if (toMove.length > 0) {
           const moved = await moveMessagesOverGmail({
-            userId: sessionUserId(req), accountId, account, messages: [m], destinationPath: trashPath,
+            userId: sessionUserId(req), accountId, account, messages: toMove, destinationPath: trashPath,
           });
-          if (moved.movedIds.length > 0) graphTrashMoved.push({ msg: m, trashPath, newUid: null });
-          else console.error(`bulk-delete: Gmail did not confirm the trash move of ${m.id}`);
+          const movedSet = new Set(moved.movedIds);
+          for (const m of toMove) {
+            if (movedSet.has(m.id)) graphTrashMoved.push({ msg: m, trashPath, newUid: null });
+            else console.error(`bulk-delete: Gmail did not confirm the trash move of ${m.id}`);
+          }
         }
         continue;
       }

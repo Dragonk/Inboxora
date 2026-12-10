@@ -100,6 +100,11 @@ export async function moveGmailMessageToLabel(input: {
   /** The local folder being left, when there is one. */
   sourcePath?: string | null;
   /**
+   * The label id of each local path when a caller already resolved them for a
+   * batch. Missing means this call resolves each path it needs.
+   */
+  labelIdsByPath?: ReadonlyMap<string, string>;
+  /**
    * A caller that retries can pass a stable value so a replay answers from the
    * mutation journal instead of re-sending a label change that may already have
    * applied (and could undo a later edit). Defaults to now.
@@ -112,18 +117,18 @@ export async function moveGmailMessageToLabel(input: {
    */
   onProjected?: (client: PoolClient, updated: number) => Promise<void>;
 }): Promise<MoveGmailMessageResult> {
-  const destinationLabelId = await gmailLabelIdForPath({
-    connectionId: input.connectionId,
-    accountId: input.accountId,
-    path: input.destinationPath,
-  });
+  const labelIdForPath = async (path: string): Promise<string | null> =>
+    input.labelIdsByPath
+      ? input.labelIdsByPath.get(path) ?? null
+      : gmailLabelIdForPath({ connectionId: input.connectionId, accountId: input.accountId, path });
+  const destinationLabelId = await labelIdForPath(input.destinationPath);
   // The destination label failing to resolve is NOT the message being gone: callers
   // distinguish a ghost (the provider answered RESOURCE_NOT_FOUND about the message
   // itself) from an unresolvable destination, so this failure carries its own code.
   if (!destinationLabelId) return { moved: false, code: 'DESTINATION_NOT_FOUND' };
 
   const sourceLabelId = input.sourcePath
-    ? await gmailLabelIdForPath({ connectionId: input.connectionId, accountId: input.accountId, path: input.sourcePath })
+    ? await labelIdForPath(input.sourcePath)
     : null;
   const removeLabelIds = sourceLabelId && sourceLabelId !== destinationLabelId ? [sourceLabelId] : [];
   const addLabelIds = [destinationLabelId];
@@ -237,6 +242,11 @@ export async function archiveGmailMessage(input: {
   config: GoogleConfig;
   resourceId: string;
   providerMessageId: string;
+  /**
+   * The label id of each local path when a caller already resolved them for a
+   * batch. Missing means this call reads the lookup itself.
+   */
+  pathByLabelId?: ReadonlyMap<string, string>;
 }): Promise<ArchiveGmailMessageResult> {
   const payload = {
     providerMessageId: input.providerMessageId,
@@ -267,7 +277,7 @@ export async function archiveGmailMessage(input: {
     return { archived: false, ...(result.code ? { code: result.code } : {}) };
   }
 
-  const pathByLabelId = await gmailFolderPathByLabelId({ connectionId: input.connectionId, accountId: input.accountId });
+  const pathByLabelId = input.pathByLabelId ?? await gmailFolderPathByLabelId({ connectionId: input.connectionId, accountId: input.accountId });
   const stored = await query<{ provider_labels: string[] | null }>(
     'SELECT provider_labels FROM messages WHERE id = $1 AND account_id = $2',
     [input.resourceId, input.accountId],
