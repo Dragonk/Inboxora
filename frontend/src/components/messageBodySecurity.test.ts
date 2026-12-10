@@ -184,4 +184,28 @@ describe('style block sanitization', () => {
     }
     assert.equal(parses, 1);
   });
+
+  it('parses a style block once in network-blocked mode instead of once per element', async () => {
+    const postcss = (await import('postcss')).default;
+    const original = postcss.parse;
+    let parses = 0;
+    postcss.parse = ((...args: Parameters<typeof original>) => {
+      parses += 1;
+      return original(...args);
+    }) as typeof original;
+    try {
+      const inline = Array.from({ length: 40 }, (_, index) => `<span style="color:#12345${index % 10};font-weight:${index % 9}">x</span>`).join('');
+      sanitizeMessageHtml(`<div><style>${CSS}</style>${inline}</div>`, { tone: 'dark', blockAllNetwork: true });
+    } finally {
+      postcss.parse = original;
+    }
+    assert.equal(parses, 1);
+  });
+
+  it('still strips resource-loading declarations in network-blocked mode', () => {
+    const sanitized = sanitizeMessageHtml(`<div><style>.a{background:url(https://tracker.example/p.gif);color:#333333}</style><p style="background:url(https://tracker.example/q.gif);color:#444444">x</p></div>`, { blockAllNetwork: true });
+    assert.doesNotMatch(sanitized, /tracker\.example/);
+    assert.match(sanitized, /color:#333333/);
+    assert.match(sanitized, /color:#444444/);
+  });
 });

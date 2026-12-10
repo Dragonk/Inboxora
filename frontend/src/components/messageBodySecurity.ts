@@ -37,6 +37,16 @@ function parseSanitizedEmailCss(css: string, documentLayout: boolean): StyleRoot
 }
 export function sanitizeEmailCss(css = '', documentLayout = false) { const root = parseSanitizedEmailCss(css, documentLayout); return root ? root.toString() : ''; }
 
+// A value can only load a resource (or hide one behind a CSS escape) when it
+// matches this; plain colour/typography declarations never need a postcss pass.
+const RESOURCE_CSS = /(?:url|image-set|cross-fade|paint|element)\s*\(|\\/i;
+function hasResourceCss(value: string) { return RESOURCE_CSS.test(value); }
+/** Drops at-rules and declarations that could make the passive preview fetch. */
+function stripResourceDeclarations(root: StyleRoot): void {
+  root.walkAtRules(rule => { if (!['media','supports'].includes(rule.name.toLowerCase())) rule.remove(); });
+  root.walkDecls(declaration => { if (hasResourceCss(declaration.value)) declaration.remove(); });
+}
+
 // Shared email HTML security policy. This is a leaf module so browser tests and
 // both React renderers exercise the exact same sanitizer/CSP/srcDoc implementation.
 export const EMAIL_SANITIZE_POLICY = {
@@ -249,12 +259,15 @@ export function sanitizeMessageHtml(html: unknown = '', { remoteImages = false, 
   // After sanitising, so adaptation can never reintroduce a property the sanitizer stripped.
   if (tone === 'dark') adaptMessageForDarkCanvas(template.content);
   for (const style of template.content.querySelectorAll('style')) {
-    // One parse for both passes: sanitise the tree, then re-theme the same tree for
-    // the dark tone. Parsing the sanitised string again (the old
-    // sanitizeEmailCss → adaptEmailCssForDarkCanvas chain) produced the same CSS.
+    // One parse for every pass: sanitise the tree, re-theme it for the dark
+    // tone and strip resource-loading declarations for network-blocked
+    // previews. Parsing the sanitised string again for each pass (the old
+    // sanitizeEmailCss → adaptEmailCssForDarkCanvas → resourceCss chain)
+    // produced the same CSS.
     const root = parseSanitizedEmailCss(style.textContent || '', documentLayout);
     if (!root) { style.remove(); continue; }
     if (tone === 'dark') adaptEmailCssRootForDarkCanvas(root);
+    if (blockAllNetwork) stripResourceDeclarations(root);
     const safe = root.toString();
     if (safe) style.textContent = safe; else style.remove();
   }
@@ -279,10 +292,7 @@ export function sanitizeMessageHtml(html: unknown = '', { remoteImages = false, 
     const resourceCss = (css: string): string => {
       let root;
       try { root = postcss.parse(css); } catch { return ''; }
-      root.walkAtRules(rule => { if (!['media', 'supports'].includes(rule.name.toLowerCase())) rule.remove(); });
-      root.walkDecls(declaration => {
-        if (declaration.value.includes(String.fromCharCode(92)) || /(?:url|image-set|cross-fade|paint|element)\s*\(/i.test(declaration.value)) declaration.remove();
-      });
+      stripResourceDeclarations(root);
       return root.toString();
     };
     for (const element of template.content.querySelectorAll('*')) {
@@ -292,8 +302,13 @@ export function sanitizeMessageHtml(html: unknown = '', { remoteImages = false, 
         else if (attribute.localName === 'src' && !(element.tagName === 'IMG' && /^data:image\//i.test(attribute.value))) element.removeAttributeNode(attribute);
         else if (attribute.localName === 'href' && element.tagName !== 'A' && !attribute.value.startsWith('#')) element.removeAttributeNode(attribute);
       }
-      if (element.hasAttribute('style')) element.setAttribute('style', resourceCss(element.getAttribute('style') || ''));
-      if (element.tagName === 'STYLE') element.textContent = resourceCss(element.textContent || '');
+      // <style> blocks were already stripped in the single style pass above.
+      // For inline styles, postcss can only remove something when a resource
+      // function or an escape is present; most attributes skip the parse.
+      if (element.hasAttribute('style')) {
+        const style = element.getAttribute('style') || '';
+        if (hasResourceCss(style)) element.setAttribute('style', resourceCss(style));
+      }
     }
   }
   return template.innerHTML;

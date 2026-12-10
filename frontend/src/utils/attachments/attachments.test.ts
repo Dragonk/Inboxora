@@ -55,6 +55,12 @@ test('Office packages are fully checked before a parser can expand their content
   const entries=await officeEntries(blob('document.docx'));assert.ok(entries.some(entry=>entry.name==='word/document.xml'));
   await assert.rejects(officeEntries(blob('large-entry.zip')),/LIMIT/);
 });
+test('cleaned Office entries are re-zipped in the attachment worker', async () => {
+  const entries = await officeEntries(blob('document.docx'));
+  const rezipped = await processWork({ kind: 'rezip', input: { entries } }) as Blob;
+  const roundTrip = await officeEntries(rezipped);
+  assert.deepEqual(roundTrip.map(entry => entry.name), entries.map(entry => entry.name));
+});
 test('JSONC pretty printing preserves comments, order and integers beyond binary64 precision',async()=>{
   const result=await processWork({kind:'text',input:{blob:blob('data.jsonc'),type:'application/json',kind:'json'}}) as {text:string;failed:boolean};
   assert.equal(result.failed,false);assert.match(result.text,/Preserve this comment/);assert.match(result.text,/9007199254740993/);
