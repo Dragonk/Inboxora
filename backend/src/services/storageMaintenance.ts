@@ -14,6 +14,10 @@ const BATCH_SIZE = 500;
 // Keep them long enough to explain an incident, then remove them; the partial
 // claim index exists so the worker never walks them in the meantime.
 export const PROVIDER_RULE_DEFERRED_TERMINAL_DAYS = 30;
+// The provider-operation journal is an append-only record of intents and their
+// results. A terminal row is kept far longer than any client retry can replay its
+// idempotency key, then removed; unresolved rows are never age-pruned.
+export const PROVIDER_OPERATION_TERMINAL_DAYS = 90;
 const RETIRED = ['calendar_sync_changes_legacy_0146', 'contact_sync_changes_legacy_0146'] as const;
 
 interface Progress extends Record<string, unknown> {
@@ -240,6 +244,51 @@ export async function pruneOperationalHistory(client: PoolClient): Promise<numbe
   return Number(result.rows[0].changed) || 0;
 }
 
+/**
+ * Age-prune the provider-operation journal.
+ *
+ * Only terminal rows are candidates: a `pending`/`in_flight` row is owned work, and
+ * `outcome_unknown`/`conflict` rows are evidence an operator or a reconciliation
+ * still needs. A terminal row is also kept while any durable obligation still
+ * points at its message: an unresolved mail flag intent, a pending flag readback,
+ * a pending Graph removal, or an unprojected calendar collection receipt. The
+ * batch is bounded and skips locked rows so the maintenance pass never waits on
+ * live traffic.
+ *
+ * Sends are not replayed from this journal: `send_idempotency` is the durable
+ * receipt, so pruning a completed operation cannot authorize a second provider
+ * call for the same client key.
+ */
+export async function pruneProviderOperations(client: PoolClient, options: { olderThanDays?: number; limit?: number } = {}): Promise<number> {
+  const olderThanDays = options.olderThanDays ?? PROVIDER_OPERATION_TERMINAL_DAYS;
+  const limit = options.limit ?? BATCH_SIZE;
+  const result = await client.query(`
+    DELETE FROM provider_operations op
+     WHERE op.id IN (
+       SELECT candidate.id FROM provider_operations candidate
+        WHERE candidate.status IN ('committed', 'accepted_pending', 'failed', 'cancelled')
+          AND (candidate.updated_at < NOW() - $1 * INTERVAL '1 day'
+               OR (candidate.expires_at IS NOT NULL AND candidate.expires_at < NOW()))
+          AND NOT EXISTS (
+            SELECT 1 FROM mail_flag_intents intent
+             WHERE intent.message_id = candidate.resource_id
+               AND intent.status IN ('pending', 'writing', 'readback'))
+          AND NOT EXISTS (
+            SELECT 1 FROM mail_flag_readbacks readback
+             WHERE readback.message_id = candidate.resource_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM graph_pending_message_removals removal
+             WHERE removal.message_row_id = candidate.resource_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM calendar_collection_projection_receipts receipt
+             WHERE receipt.operation_id = candidate.id AND receipt.state = 'pending')
+        ORDER BY candidate.updated_at
+        LIMIT $2
+        FOR UPDATE SKIP LOCKED
+     )`, [olderThanDays, limit]);
+  return result.rowCount ?? 0;
+}
+
 export async function readStorageMaintenanceStatus() {
   const current = await query<{
     database_bytes: string;
@@ -271,8 +320,9 @@ async function runDueOperationalRetention(client: PoolClient): Promise<number> {
   if (due.rows.length) return 0;
   try {
     const changed = await pruneOperationalHistory(client);
-    await save(client, 'logs', { changed_last_batch: changed }, changed === 0, changed ? 0 : 3600);
-    return changed;
+    const prunedOperations = await pruneProviderOperations(client);
+    await save(client, 'logs', { changed_last_batch: changed, pruned_provider_operations: prunedOperations }, changed === 0 && prunedOperations === 0, changed || prunedOperations ? 0 : 3600);
+    return changed + prunedOperations;
   } catch (error) {
     await deferTask(client, 'logs', {}, error);
     return 0;

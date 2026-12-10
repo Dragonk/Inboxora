@@ -320,6 +320,28 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     expect(links.rows.map(row => row.remote_id).sort()).toEqual(['DRAFT', 'INBOX', 'Label_2', 'SENT', 'SPAM', 'TRASH']);
   });
 
+  it('re-homes a deleted label larger than one batch with set-based statements', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+
+    // More rows than GMAIL_REHOME_BATCH (500), every one still carrying Private,
+    // so the re-home must commit in more than one bounded batch.
+    await autocommit(client => client.query(
+      `INSERT INTO messages (account_id, uid, folder, subject, provider_message_id, provider_labels)
+       SELECT $1, n, 'Work', 'Batch ' || n, 'batch-' || n, ARRAY['Label_1','Label_2']
+         FROM generate_series(1, 510) n`, [ACCOUNT_ID]));
+
+    const result = await syncGmailMailLabels({
+      userId: USER_ID, connectionId, config: CONFIG,
+      fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(labelless) }]).fetchImpl,
+    });
+    expect(result[0]).toMatchObject({ deleted: 1, relocatedMessages: 510 });
+    const moved = await autocommit(client => client.query<{ count: number; moved: number }>(
+      `SELECT COUNT(*)::int AS count, COUNT(*) FILTER (WHERE folder = 'Private')::int AS moved
+         FROM messages WHERE account_id = $1 AND provider_message_id LIKE 'batch-%'`, [ACCOUNT_ID]));
+    expect(moved.rows[0]).toEqual({ count: 510, moved: 510 });
+  });
+
   it('publishes an owner-scoped invalidation after a real Gmail baseline commit', async () => {
     const connectionId = await seedConnection();
     await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG,
@@ -365,9 +387,11 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     await autocommit(client => client.query("UPDATE sync_states SET cursor='1000' WHERE id=$1", [syncStateId]));
     const changed = fakeGmail([
       { match: /\/history$/, handle: () => json({ historyId: '1001', history: [{ id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] }] }) },
-      { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['UNREAD', 'INBOX'])] }) },
+      { match: /\/messages\/m1$/, handle: () => json({ id: 'm1', threadId: 't1', labelIds: ['UNREAD', 'INBOX'] }) },
     ]);
     await syncGmailMailMessagesForAccount({ userId: USER_ID, accountId: ACCOUNT_ID, connectionId, config: CONFIG, fetchImpl: changed.fetchImpl });
+    // A flag-only history entry reads the message, never the thread.
+    expect(changed.urls.some(raw => new URL(raw).pathname.endsWith('/threads/t1'))).toBe(false);
     expect((await storedMessages())[0]).toMatchObject({ is_read: true, is_starred: true });
     expect((await autocommit(client => client.query('SELECT * FROM mail_flag_readbacks WHERE message_id=$1', [rowId]))).rows).toHaveLength(1);
     if (durable) return; // An active intent must stay protected until its worker settles it.
@@ -725,7 +749,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const provider = fakeGmail([
       { match: /\/history$/, handle: () => json({ historyId: '1002', history: [
         { id: '1001', messagesDeleted: [{ message: { id: 'deleted', threadId: 'gone' } }] },
-        { id: '1002', labelsAdded: [{ message: { id: 'unread-0', threadId: 'live' }, labelIds: ['UNREAD'] }] },
+        { id: '1002', messagesAdded: [{ message: { id: 'unread-0', threadId: 'live' } }] },
       ] }) },
       { match: /\/threads\/gone$/, handle: () => json({ error: { code: 404, message: 'Not found' } }, 404) },
       { match: /\/threads\/live$/, handle: () => json({ id: 'live', messages:
@@ -775,7 +799,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     });
     const provider = fakeGmail([
       { match: /\/history$/, handle: () => json({ historyId: '1002', history: [
-        { id: '1001', labelsAdded: [{ message: { id: 'local-copy', threadId: 'unavailable' }, labelIds: ['STARRED'] }] },
+        { id: '1001', labelsAdded: [{ message: { id: 'local-copy', threadId: 'unavailable' }, labelIds: ['INBOX'] }] },
       ] }) },
       { match: /\/threads\/unavailable$/, handle: () => json({ error: { code: 404 } }, 404) },
     ]);
@@ -920,7 +944,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
         expect(url.searchParams.get('startHistoryId')).toBe('1000');
         expect(url.searchParams.get('pageToken')).toBeNull();
         return json({
-          history: [{ id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] }],
+          history: [{ id: '1001', messagesAdded: [{ message: { id: 'm1', threadId: 't1' } }] }],
           historyId: '1001',
           nextPageToken: 'page-2',
         });
@@ -981,7 +1005,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const provider = fakeGmail([
       { match: /\/history$/, handle: () => json({
         history: [
-          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1001', messagesAdded: [{ message: { id: 'm1', threadId: 't1' } }] },
           { id: '1002', messagesAdded: [{ message: { id: 'm2', threadId: 't2' } }] },
         ],
         historyId: '1002',
@@ -1020,7 +1044,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const failing = fakeGmail([
       { match: /\/history$/, handle: () => json({
         history: [
-          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1001', messagesAdded: [{ message: { id: 'm1', threadId: 't1' } }] },
           { id: '1002', labelsAdded: [{ message: { id: 'm2', threadId: 't2' }, labelIds: ['UNREAD'] }] },
         ],
         historyId: '1002',
@@ -1082,7 +1106,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const first = fakeGmail([
       { match: /\/history$/, handle: () => json({
         history: [
-          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1001', messagesAdded: [{ message: { id: 'm1', threadId: 't1' } }] },
           { id: '1002', messagesDeleted: [{ message: { id: 'm2', threadId: 't2' } }] },
         ],
         historyId: '1002',
@@ -1100,7 +1124,7 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const second = fakeGmail([
       { match: /\/history$/, handle: () => json({
         history: [
-          { id: '1001', labelsAdded: [{ message: { id: 'm1', threadId: 't1' }, labelIds: ['UNREAD'] }] },
+          { id: '1001', messagesAdded: [{ message: { id: 'm1', threadId: 't1' } }] },
           { id: '1002', messagesDeleted: [{ message: { id: 'm2', threadId: 't2' } }] },
         ],
         historyId: '1002',

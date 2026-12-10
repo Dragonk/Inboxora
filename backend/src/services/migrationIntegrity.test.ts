@@ -738,6 +738,21 @@ it('adds CE supporting indexes in 0190 after 0188 without rewriting rows', () =>
   expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
 });
 
+it('adds the provider-operation retention indexes in 0191 after 0190 without rewriting rows', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0191_provider_operation_retention.sql')).toBeGreaterThan(files.indexOf('0190_ce_supporting_indexes.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0191_provider_operation_retention.sql'), 'utf8');
+  expect(sql).toMatch(/^--\s*no-transaction/m);
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_terminal_retention_idx
+  ON provider_operations (updated_at)
+  WHERE status IN ('committed', 'accepted_pending', 'failed', 'cancelled');`);
+  expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_expiry_idx
+  ON provider_operations (expires_at)
+  WHERE expires_at IS NOT NULL;`);
+  const statements = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
+});
+
 it('matches every CE supporting index to the query predicate it serves', () => {
   const sql = readFileSync(join(process.cwd(), 'migrations/0190_ce_supporting_indexes.sql'), 'utf8');
   const persistence = readFileSync(join(process.cwd(), 'src/services/conversationPersistence.ts'), 'utf8');

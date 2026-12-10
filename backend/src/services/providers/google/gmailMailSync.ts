@@ -179,87 +179,46 @@ export async function listGmailMailAccounts(client: PoolClient, input: { userId:
   return result.rows.map(row => row.id);
 }
 
-/** Find or create the local folder a Gmail label projects onto, and link it. */
-async function applyLabel(client: PoolClient, context: LabelContext, remoteId: string, local: LocalMailFolder): Promise<{
-  outcome: 'created' | 'updated';
-  renamed: boolean;
-  movedMessages: number;
-  folderId: string;
-}> {
-  const link = await client.query<{ id: string; local_folder_id: string | null }>(
-    `SELECT id, local_folder_id FROM integration_collections
-      WHERE connection_id = $1 AND kind = 'mail_label' AND remote_id = $2`,
-    [context.connectionId, remoteId],
-  );
-
-  let folderId = link.rows[0]?.local_folder_id ?? null;
-  let previousPath: string | null = null;
-  if (folderId) {
-    const current = await client.query<{ path: string }>(
-      'SELECT path FROM folders WHERE id = $1 AND account_id = $2',
-      [folderId, context.accountId],
-    );
-    // A folder deleted locally is recreated from the source on the next run.
-    if (current.rows[0]) previousPath = current.rows[0].path;
-    else folderId = null;
-  }
-
-  const outcome: 'created' | 'updated' = folderId ? 'updated' : 'created';
-  let movedMessages = 0;
-  if (folderId) {
-    await client.query(
-      `UPDATE folders
-          SET name = $2, delimiter = $3, special_use = $4, total_count = $5, unread_count = $6, updated_at = NOW()
-        WHERE id = $1`,
-      [folderId, local.name, local.delimiter, local.specialUse, local.totalCount, local.unreadCount],
-    );
-    if (previousPath !== null && previousPath !== local.path) {
-      // A path conflict means another folder now owns the new path; resolve it by
-      // taking the path over rather than failing the whole run.
-      await client.query('DELETE FROM folders WHERE account_id = $1 AND path = $2 AND id <> $3', [context.accountId, local.path, folderId]);
-      await client.query('UPDATE folders SET path = $2, updated_at = NOW() WHERE id = $1', [folderId, local.path]);
-      const moved = await client.query('UPDATE messages SET folder = $2 WHERE account_id = $1 AND folder = $3', [context.accountId, local.path, previousPath]);
-      movedMessages = moved.rowCount ?? 0;
-      // Mailbox reads and folder counts join label memberships by path, so a
-      // renamed label must move them in the same transaction as the messages.
-      await client.query('UPDATE message_labels SET folder_path = $2 WHERE account_id = $1 AND folder_path = $3', [context.accountId, local.path, previousPath]);
-    }
-  } else {
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO folders (account_id, path, name, delimiter, special_use, total_count, unread_count)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
-       ON CONFLICT (account_id, path) DO UPDATE SET
-         name = EXCLUDED.name, delimiter = EXCLUDED.delimiter, special_use = EXCLUDED.special_use,
-         total_count = EXCLUDED.total_count, unread_count = EXCLUDED.unread_count, updated_at = NOW()
-       RETURNING id`,
-      [context.accountId, local.path, local.name, local.delimiter, local.specialUse, local.totalCount, local.unreadCount],
-    );
-    folderId = inserted.rows[0]?.id ?? null;
-    if (!folderId) throw new Error('Could not create the Gmail label folder');
-  }
-
-  if (link.rows[0]) {
-    await client.query(
-      `UPDATE integration_collections
-          SET local_folder_id = $2,
-              account_id = COALESCE(account_id, $3),
-              updated_at = NOW()
-        WHERE id = $1
-          AND (account_id IS NULL OR account_id = $3)`,
-      [link.rows[0].id, folderId, context.accountId],
-    );
-  } else {
-    await client.query(
-      `INSERT INTO integration_collections
-         (user_id, connection_id, account_id, kind, remote_id, local_folder_id, enabled, source_access, user_access, dav_mode)
-       VALUES ($1,$2,$3,'mail_label',$4,$5,true,'read_only','source','off')
-       ON CONFLICT DO NOTHING`,
-      [context.userId, context.connectionId, context.accountId, remoteId, folderId],
-    );
-  }
-
-  return { outcome, renamed: previousPath !== null && previousPath !== local.path, movedMessages, folderId };
+/** One stored label link joined to its local folder (folder columns are null when it is gone). */
+interface StoredGmailLabel {
+  collection_id: string;
+  remote_id: string;
+  local_folder_id: string | null;
+  folder_id: string | null;
+  path: string | null;
+  name: string | null;
+  delimiter: string | null;
+  special_use: string | null;
+  total_count: number | null;
+  unread_count: number | null;
 }
+
+/** A label that disappeared from Gmail and still owns a local folder to retire. */
+export interface GmailDeletedLabel {
+  collectionId: string;
+  path: string;
+}
+
+/**
+ * Every stored label link of the connection, with its folder when the folder
+ * belongs to this account. One read replaces the per-label link+folder lookups.
+ */
+async function loadStoredGmailLabels(client: PoolClient, context: LabelContext): Promise<StoredGmailLabel[]> {
+  const result = await client.query<StoredGmailLabel>(
+    `SELECT DISTINCT ON (ic.remote_id)
+            ic.id AS collection_id, ic.remote_id, ic.local_folder_id,
+            f.id AS folder_id, f.path, f.name, f.delimiter, f.special_use, f.total_count, f.unread_count
+       FROM integration_collections ic
+       LEFT JOIN folders f ON f.id = ic.local_folder_id AND f.account_id = $2
+      WHERE ic.connection_id = $1 AND ic.kind = 'mail_label'
+      ORDER BY ic.remote_id, ic.id`,
+    [context.connectionId, context.accountId],
+  );
+  return result.rows;
+}
+
+/** How many message rows one re-home batch locks and rewrites. */
+export const GMAIL_REHOME_BATCH = 500;
 
 /**
  * Re-home the messages filed under a label that no longer exists.
@@ -273,33 +232,89 @@ async function applyLabel(client: PoolClient, context: LabelContext, remoteId: s
  *
  * A row with no stored label set (an IMAP-ingested row, or one written before
  * migration 0111) is left untouched: deleting it would be guessing.
+ *
+ * The former loop locked and updated every message of the label in one
+ * transaction. This walks the same rows by id in bounded, committed batches and
+ * moves each batch with one statement per outcome, so a mailbox with a large
+ * label cannot hold the ingest path for minutes. A re-run after a crash simply
+ * continues: moved rows no longer match the label, archived rows are a no-op.
  */
 async function rehomeMessagesFromDeletedLabel(
-  client: PoolClient,
   context: LabelContext,
   removedPath: string,
   pathByLabelId: ReadonlyMap<string, string>,
+  fenced: <T>(run: (client: PoolClient) => Promise<T>) => Promise<T>,
 ): Promise<number> {
-  const rows = await client.query<{ id: string; provider_labels: string[] | null }>(
-    `SELECT id, provider_labels FROM messages
-      WHERE account_id = $1 AND folder = $2 AND provider_labels IS NOT NULL
-      ORDER BY id FOR UPDATE`,
-    [context.accountId, removedPath],
-  );
   let changed = 0;
-  for (const row of rows.rows) {
-    const labels = row.provider_labels ?? [];
-    const destination = primaryFolderPathForGmailLabels(labels, pathByLabelId);
-    if (destination === null) {
-      await client.query('UPDATE messages SET is_archived = true WHERE id = $1', [row.id]);
-      changed += 1;
-      continue;
-    }
-    if (destination === removedPath) continue;
-    await client.query('UPDATE messages SET folder = $1, synced_at = NOW() WHERE id = $2', [destination, row.id]);
-    changed += 1;
+  let afterId: string | null = null;
+  for (;;) {
+    const batch = await fenced(async client => {
+      const rows = await client.query<{ id: string; provider_labels: string[] | null }>(
+        `SELECT id, provider_labels FROM messages
+          WHERE account_id = $1 AND folder = $2 AND provider_labels IS NOT NULL
+            AND ($3::uuid IS NULL OR id > $3)
+          ORDER BY id LIMIT $4 FOR UPDATE`,
+        [context.accountId, removedPath, afterId, GMAIL_REHOME_BATCH],
+      );
+      if (!rows.rows.length) return { processed: 0, changed: 0, lastId: null as string | null };
+      const archived: string[] = [];
+      const moves: Array<{ id: string; destination: string }> = [];
+      for (const row of rows.rows) {
+        const destination = primaryFolderPathForGmailLabels(row.provider_labels ?? [], pathByLabelId);
+        if (destination === null) archived.push(row.id);
+        else if (destination !== removedPath) moves.push({ id: row.id, destination });
+      }
+      let batchChanged = 0;
+      if (archived.length) {
+        // Already-archived rows stay untouched, so a resumed batch is not rewritten.
+        const result = await client.query(
+          'UPDATE messages SET is_archived = true WHERE id = ANY($1::uuid[]) AND folder = $2 AND is_archived = false',
+          [archived, removedPath],
+        );
+        batchChanged += result.rowCount ?? 0;
+      }
+      if (moves.length) {
+        const result = await client.query(
+          `UPDATE messages m SET folder = v.destination, synced_at = NOW()
+             FROM unnest($2::uuid[], $3::text[]) AS v(id, destination)
+            WHERE m.id = v.id AND m.folder = $1`,
+          [removedPath, moves.map(move => move.id), moves.map(move => move.destination)],
+        );
+        batchChanged += result.rowCount ?? 0;
+      }
+      return { processed: rows.rows.length, changed: batchChanged, lastId: rows.rows[rows.rows.length - 1]!.id };
+    });
+    changed += batch.changed;
+    if (batch.processed < GMAIL_REHOME_BATCH) break;
+    afterId = batch.lastId;
   }
   return changed;
+}
+
+/**
+ * Retire the labels that a complete snapshot no longer lists.
+ *
+ * Runs after the label-apply transaction commits and re-homes in short fenced
+ * batches; the folder and its link are removed only once every message has been
+ * settled. A crash in between leaves the stale link in place, so the next run
+ * repeats the (idempotent) re-home instead of losing it.
+ */
+export async function reconcileDeletedGmailLabels(
+  context: LabelContext,
+  labels: readonly GmailDeletedLabel[],
+  pathByLabelId: ReadonlyMap<string, string>,
+  fenced: <T>(run: (client: PoolClient) => Promise<T>) => Promise<T>,
+): Promise<number> {
+  let relocated = 0;
+  for (const label of labels) {
+    relocated += await rehomeMessagesFromDeletedLabel(context, label.path, pathByLabelId, fenced);
+    await fenced(async client => {
+      await client.query('DELETE FROM folders WHERE account_id = $1 AND path = $2', [context.accountId, label.path]);
+      await client.query('DELETE FROM integration_collections WHERE id = $1', [label.collectionId]);
+      await refreshGmailFolderCounts(client, context.accountId);
+    });
+  }
+  return relocated;
 }
 
 /** Match the list's physical copies and label memberships, not absent labels.list counters. */
@@ -327,57 +342,153 @@ export async function refreshGmailFolderCounts(client: PoolClient, accountId: st
 /**
  * Apply a whole label snapshot for one account inside one transaction.
  *
+ * The snapshot is diffed against the stored projection first: a label whose
+ * identity, path and display data did not change writes nothing, and the
+ * remaining folders, links and renames are written with one set-based statement
+ * per kind instead of five round trips per label.
+ *
  * `complete` says whether the listing was the provider's whole label set. A
  * truncated listing must not be read as "every other label was deleted", so
- * reconciliation only runs on a complete snapshot.
+ * reconciliation only runs on a complete snapshot. A deleted label's messages are
+ * re-homed after this transaction commits (see
+ * {@link reconcileDeletedGmailLabels}); its folder and link are only retired then.
  */
 export async function applyGmailMailLabels(
   client: PoolClient,
   context: LabelContext,
   folders: ReadonlyMap<string, LocalMailFolder>,
   options: { complete?: boolean } = {},
-): Promise<{ created: number; updated: number; renamed: number; deleted: number; relocatedMessages: number }> {
-  const totals = { created: 0, updated: 0, renamed: 0, deleted: 0, relocatedMessages: 0 };
+): Promise<{ created: number; updated: number; renamed: number; deleted: number; relocatedMessages: number; pendingDeletedLabels: GmailDeletedLabel[] }> {
+  const totals = { created: 0, updated: 0, renamed: 0, deleted: 0, relocatedMessages: 0, pendingDeletedLabels: [] as GmailDeletedLabel[] };
+  const stored = await loadStoredGmailLabels(client, context);
+  const storedByRemoteId = new Map(stored.map(row => [row.remote_id, row]));
+  const creates: Array<{ remoteId: string; local: LocalMailFolder; collectionId: string | null }> = [];
+  const updates: Array<{ folderId: string; local: LocalMailFolder }> = [];
+  const renames: Array<{ folderId: string; collectionId: string; previousPath: string; local: LocalMailFolder }> = [];
+
   for (const [remoteId, local] of folders) {
-    const applied = await applyLabel(client, context, remoteId, local);
-    if (applied.outcome === 'created') totals.created += 1;
-    else totals.updated += 1;
-    if (applied.renamed) totals.renamed += 1;
-    totals.relocatedMessages += applied.movedMessages;
-  }
-
-  if (options.complete === false) {
-    // Counts are derived from the message rows, not from labels.list (which
-    // normally omits its counters). A snapshot that changed no label identity
-    // or path cannot have moved a message, so it must not pay the aggregate.
-    if (totals.created || totals.renamed || totals.deleted) await refreshGmailFolderCounts(client, context.accountId);
-    return totals;
-  }
-
-  const stale = await client.query<{ id: string; remote_id: string; path: string | null }>(
-    `SELECT ic.id, ic.remote_id, f.path
-       FROM integration_collections ic
-       LEFT JOIN folders f ON f.id = ic.local_folder_id
-      WHERE ic.connection_id = $1 AND ic.account_id = $2 AND ic.kind = 'mail_label'
-        AND ic.remote_id <> ALL($3::text[])`,
-    [context.connectionId, context.accountId, [...folders.keys()]],
-  );
-
-  const pathByLabelId = new Map<string, string>();
-  for (const [remoteId, local] of folders) pathByLabelId.set(remoteId, local.path);
-
-  for (const row of stale.rows) {
-    if (row.path) {
-      totals.relocatedMessages += await rehomeMessagesFromDeletedLabel(client, context, row.path, pathByLabelId);
-      await client.query('DELETE FROM folders WHERE account_id = $1 AND path = $2', [context.accountId, row.path]);
+    const row = storedByRemoteId.get(remoteId);
+    // A folder deleted locally is recreated from the source on the next run.
+    const folderId = row?.folder_id ?? null;
+    if (!row || !folderId) {
+      creates.push({ remoteId, local, collectionId: row?.collection_id ?? null });
+      continue;
     }
-    await client.query('DELETE FROM integration_collections WHERE id = $1', [row.id]);
-    totals.deleted += 1;
+    if (row.path === local.path) {
+      if (row.name !== local.name || (row.delimiter ?? '/') !== local.delimiter || (row.special_use ?? null) !== local.specialUse) {
+        updates.push({ folderId, local });
+      }
+      continue;
+    }
+    renames.push({ folderId, collectionId: row.collection_id, previousPath: row.path ?? '', local });
+  }
+
+  if (updates.length) {
+    await client.query(
+      `UPDATE folders f
+          SET name = v.name, delimiter = v.delimiter, special_use = v.special_use,
+              total_count = v.total_count, unread_count = v.unread_count, updated_at = NOW()
+         FROM unnest($2::uuid[], $3::text[], $4::text[], $5::text[], $6::int[], $7::int[])
+              AS v(id, name, delimiter, special_use, total_count, unread_count)
+        WHERE f.id = v.id AND f.account_id = $1`,
+      [context.accountId, updates.map(entry => entry.folderId), updates.map(entry => entry.local.name),
+        updates.map(entry => entry.local.delimiter), updates.map(entry => entry.local.specialUse),
+        updates.map(entry => entry.local.totalCount), updates.map(entry => entry.local.unreadCount)],
+    );
+    totals.updated += updates.length;
+  }
+
+  if (creates.length) {
+    const inserted = await client.query<{ id: string; path: string }>(
+      `INSERT INTO folders (account_id, path, name, delimiter, special_use, total_count, unread_count)
+       SELECT $1, v.path, v.name, v.delimiter, v.special_use, v.total_count, v.unread_count
+         FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::int[], $7::int[])
+              AS v(path, name, delimiter, special_use, total_count, unread_count)
+       ON CONFLICT (account_id, path) DO UPDATE SET
+         name = EXCLUDED.name, delimiter = EXCLUDED.delimiter, special_use = EXCLUDED.special_use,
+         total_count = EXCLUDED.total_count, unread_count = EXCLUDED.unread_count, updated_at = NOW()
+       RETURNING id, path`,
+      [context.accountId, creates.map(entry => entry.local.path), creates.map(entry => entry.local.name),
+        creates.map(entry => entry.local.delimiter), creates.map(entry => entry.local.specialUse),
+        creates.map(entry => entry.local.totalCount), creates.map(entry => entry.local.unreadCount)],
+    );
+    const folderIdByPath = new Map(inserted.rows.map(row => [row.path, row.id]));
+    const folderIdOf = (local: LocalMailFolder): string => {
+      const folderId = folderIdByPath.get(local.path);
+      if (!folderId) throw new Error('Could not create the Gmail label folder');
+      return folderId;
+    };
+    const linked = creates.filter(entry => entry.collectionId !== null);
+    if (linked.length) {
+      await client.query(
+        `UPDATE integration_collections ic
+            SET local_folder_id = v.folder_id, account_id = COALESCE(ic.account_id, $3), updated_at = NOW()
+           FROM unnest($4::uuid[], $5::uuid[]) AS v(collection_id, folder_id)
+          WHERE ic.id = v.collection_id AND (ic.account_id IS NULL OR ic.account_id = $3)`,
+        [context.userId, context.connectionId, context.accountId,
+          linked.map(entry => entry.collectionId), linked.map(entry => folderIdOf(entry.local))],
+      );
+    }
+    const unlinked = creates.filter(entry => entry.collectionId === null);
+    if (unlinked.length) {
+      await client.query(
+        `INSERT INTO integration_collections
+           (user_id, connection_id, account_id, kind, remote_id, local_folder_id, enabled, source_access, user_access, dav_mode)
+         SELECT $1, $2, $3, 'mail_label', v.remote_id, v.folder_id, true, 'read_only', 'source', 'off'
+           FROM unnest($4::text[], $5::uuid[]) AS v(remote_id, folder_id)
+         ON CONFLICT DO NOTHING`,
+        [context.userId, context.connectionId, context.accountId,
+          unlinked.map(entry => entry.remoteId), unlinked.map(entry => folderIdOf(entry.local))],
+      );
+    }
+    totals.created += creates.length;
+  }
+
+  // A rename is rare and order-sensitive (two labels can exchange paths), so it
+  // stays one label at a time; its message moves are set-based.
+  for (const rename of renames) {
+    // A path conflict means another folder now owns the new path; resolve it by
+    // taking the path over rather than failing the whole run.
+    await client.query('DELETE FROM folders WHERE account_id = $1 AND path = $2 AND id <> $3', [context.accountId, rename.local.path, rename.folderId]);
+    await client.query(
+      `UPDATE folders
+          SET path = $2, name = $3, delimiter = $4, special_use = $5, total_count = $6, unread_count = $7, updated_at = NOW()
+        WHERE id = $1`,
+      [rename.folderId, rename.local.path, rename.local.name, rename.local.delimiter, rename.local.specialUse, rename.local.totalCount, rename.local.unreadCount],
+    );
+    const moved = await client.query('UPDATE messages SET folder = $2 WHERE account_id = $1 AND folder = $3', [context.accountId, rename.local.path, rename.previousPath]);
+    // Mailbox reads and folder counts join label memberships by path, so a
+    // renamed label must move them in the same transaction as the messages.
+    await client.query('UPDATE message_labels SET folder_path = $2 WHERE account_id = $1 AND folder_path = $3', [context.accountId, rename.local.path, rename.previousPath]);
+    await client.query(
+      `UPDATE integration_collections SET account_id = COALESCE(account_id, $2), updated_at = NOW()
+        WHERE id = $1 AND (account_id IS NULL OR account_id = $2)`,
+      [rename.collectionId, context.accountId],
+    );
+    totals.renamed += 1;
+    totals.relocatedMessages += moved.rowCount ?? 0;
+  }
+
+  if (options.complete !== false) {
+    const stale = await client.query<{ id: string; remote_id: string; path: string | null }>(
+      `SELECT ic.id, ic.remote_id, f.path
+         FROM integration_collections ic
+         LEFT JOIN folders f ON f.id = ic.local_folder_id
+        WHERE ic.connection_id = $1 AND ic.account_id = $2 AND ic.kind = 'mail_label'
+          AND ic.remote_id <> ALL($3::text[])`,
+      [context.connectionId, context.accountId, [...folders.keys()]],
+    );
+    for (const row of stale.rows) {
+      if (row.path) totals.pendingDeletedLabels.push({ collectionId: row.id, path: row.path });
+      else await client.query('DELETE FROM integration_collections WHERE id = $1', [row.id]);
+      totals.deleted += 1;
+    }
   }
 
   // A label that was only re-applied unchanged cannot have moved a message; the
-  // aggregate is reserved for a snapshot that created, renamed or deleted one.
-  if (totals.created || totals.renamed || totals.deleted) await refreshGmailFolderCounts(client, context.accountId);
+  // aggregate is reserved for a snapshot that created or renamed one. Deferred
+  // deletions refresh the counts once their messages are re-homed.
+  if (totals.created || totals.renamed) await refreshGmailFolderCounts(client, context.accountId);
   return totals;
 }
 
@@ -497,8 +608,15 @@ async function syncGmailMailLabelsForAccountLocked(input: {
     // pure overhead. A truncated listing is never treated as unchanged.
     const unchanged = complete && !await withTransaction(client => gmailLabelSnapshotChanged(client, context, mapped));
     const applied = unchanged
-      ? { created: 0, updated: 0, renamed: 0, deleted: 0, relocatedMessages: 0 }
+      ? { created: 0, updated: 0, renamed: 0, deleted: 0, relocatedMessages: 0, pendingDeletedLabels: [] as GmailDeletedLabel[] }
       : await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGmailMailLabels(client, context, mapped, { complete }) });
+    // Retire deleted labels after the apply transaction commits: each re-home
+    // batch is short and fenced, so one large label cannot hold ingest for minutes.
+    const pathByLabelId = new Map([...mapped].map(([remoteId, local]) => [remoteId, local.path]));
+    const relocatedMessages = applied.relocatedMessages + await reconcileDeletedGmailLabels(
+      context, applied.pendingDeletedLabels, pathByLabelId,
+      run => withFencedSyncLease({ syncStateId, generation: lease.generation, run }),
+    );
     // The label snapshot completed its declared scope, so this is a finished run, not a progress checkpoint.
     const committed = await withTransaction(async client => {
       const saved = await commitSyncCheckpoint(client, {
@@ -526,7 +644,7 @@ async function syncGmailMailLabelsForAccountLocked(input: {
       updated: applied.updated,
       renamed: applied.renamed,
       deleted: applied.deleted,
-      relocatedMessages: applied.relocatedMessages,
+      relocatedMessages,
     };
   } catch (caught) {
     // See the Graph mail sync: an authorization failure is a `ProviderAuthError`, not a `GoogleApiError`, and
@@ -846,8 +964,77 @@ export async function applyGmailMessage(
   // Persist before the delta/history cursor can advance, including when the
   // protected value happens to agree: the provider may change again meanwhile.
   if (applied.flags_protected) await deferMailFlagReadback(applied.id, client);
-  await recordGmailMessageLabels(client, context, applied.id, local);
+  await recordGmailMessageLabels(client, context, applied.id, local.labels);
   return applied;
+}
+
+/** One `format=minimal` message read: its id and complete current label set. */
+export interface GmailFlagSnapshot {
+  providerMessageId: string;
+  labelIds: string[];
+}
+
+/**
+ * Apply flag-only history changes from minimal message reads.
+ *
+ * Gmail's `labelsAdded`/`labelsRemoved` for `UNREAD`/`STARRED` change two booleans,
+ * not membership, so the whole thread does not need to be re-read. The update keeps
+ * the same protections as the full thread projector: a pending mail-flag intent or
+ * a local flag change inside the local-wins window keeps the local value, and a
+ * protected row records a readback instead of being silently overwritten.
+ */
+export async function applyGmailFlagChanges(
+  client: PoolClient,
+  context: GmailMessageContext,
+  messages: readonly GmailFlagSnapshot[],
+): Promise<number> {
+  let changed = 0;
+  for (const message of messages) {
+    const labels = message.labelIds.filter(label => typeof label === 'string' && label);
+    const isRead = !labels.includes('UNREAD');
+    const isStarred = labels.includes('STARRED');
+    const result = await client.query<{ id: string; flags_protected: boolean }>(
+      `UPDATE messages m SET
+         is_read = CASE
+           WHEN NOT EXISTS (
+               SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = m.id
+                 AND intent.flag = '\\Seen' AND intent.status IN ('pending','writing','readback'))
+             AND (m.read_changed_at IS NULL OR m.read_changed_at < NOW() - make_interval(secs => $4))
+             THEN $2 ELSE m.is_read END,
+         is_starred = CASE
+           WHEN NOT EXISTS (
+               SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = m.id
+                 AND intent.flag = '\\Flagged' AND intent.status IN ('pending','writing','readback'))
+             AND (m.star_changed_at IS NULL OR m.star_changed_at < NOW() - make_interval(secs => $4))
+             THEN $3 ELSE m.is_starred END,
+         provider_labels = $5::text[],
+         synced_at = NOW()
+       WHERE m.account_id = $1 AND m.provider_message_id = $6
+       RETURNING m.id,
+         (m.read_changed_at >= NOW() - make_interval(secs => $4)
+          OR m.star_changed_at >= NOW() - make_interval(secs => $4)
+          OR EXISTS (SELECT 1 FROM mail_flag_intents intent WHERE intent.message_id = m.id
+                      AND intent.status IN ('pending','writing','readback'))) IS TRUE AS flags_protected`,
+      [context.accountId, isRead, isStarred, LOCAL_WINS_SECONDS, labels, message.providerMessageId],
+    );
+    const row = result.rows[0];
+    if (!row) continue;
+    // Persist the protected readback before the history cursor can advance.
+    if (row.flags_protected) await deferMailFlagReadback(row.id, client);
+    await recordGmailMessageLabels(client, context, row.id, labels);
+    changed += 1;
+  }
+  return changed;
+}
+
+/** Which of these provider message ids already have a local row. */
+async function existingGmailMessageIds(accountId: string, providerMessageIds: readonly string[]): Promise<Set<string>> {
+  if (providerMessageIds.length === 0) return new Set();
+  const result = await query<{ provider_message_id: string }>(
+    'SELECT provider_message_id FROM messages WHERE account_id = $1 AND provider_message_id = ANY($2::text[])',
+    [accountId, [...providerMessageIds]],
+  );
+  return new Set(result.rows.map(row => row.provider_message_id));
 }
 
 /**
@@ -867,9 +1054,9 @@ async function recordGmailMessageLabels(
   client: PoolClient,
   context: GmailMessageContext,
   messageId: string,
-  local: LocalGmailMessage,
+  labels: readonly string[],
 ): Promise<void> {
-  const labelIds = Array.isArray(local.labels) ? local.labels.filter(label => typeof label === 'string' && label) : [];
+  const labelIds = labels.filter(label => typeof label === 'string' && label);
   const folderPaths = labelIds.map(labelId => context.pathByLabelId.get(labelId) ?? null);
   await client.query(
     `WITH desired AS (
@@ -1732,11 +1919,25 @@ async function runIncremental(
     if (fetched.historyId) nextHistoryId = fetched.historyId;
     const nextPageToken = fetched.nextPageToken ?? null;
 
+    // Flag-only entries (UNREAD/STARRED) name one message whose row already models
+    // the attribute: read that message minimally instead of the whole thread. A
+    // message not stored yet may be new, so its thread is read as before.
+    const localFlagIds = changes.flagOnlyMessages.length
+      ? await existingGmailMessageIds(context.accountId, changes.flagOnlyMessages.map(entry => entry.messageId))
+      : new Set<string>();
+    const flagOnlyMessageIds = changes.flagOnlyMessages
+      .filter(entry => localFlagIds.has(entry.messageId))
+      .map(entry => entry.messageId);
+    const threadChanges = [...new Set([
+      ...changes.threadIds,
+      ...changes.flagOnlyMessages.filter(entry => !localFlagIds.has(entry.messageId)).map(entry => entry.threadId),
+    ])];
+
     // Fetch what this run can afford, with bounded concurrency. A thread that keeps
     // failing transiently is left pending: the checkpoint below keeps the page, so
     // the next run retries it instead of the delta being thrown away.
     const pending: string[] = [];
-    for (const threadId of changes.threadIds) {
+    for (const threadId of threadChanges) {
       if (appliedThreadIds.has(threadId)) continue;
       if (pending.length >= Math.max(0, budget)) break;
       pending.push(threadId);
@@ -1745,16 +1946,31 @@ async function runIncremental(
     let fetchFailure: GmailHistoryFailure | null = null;
     let stopFetching = false;
     let renewChain: Promise<void> = Promise.resolve();
+    const fetchedSinceRenewTick = (): void => {
+      fetchedSinceRenew += 1;
+      if (fetchedSinceRenew < 25) return;
+      fetchedSinceRenew = 0;
+      // Serialize renewals: concurrent workers must not race the lease update.
+      renewChain = renewChain.then(renew);
+    };
+    // Flags are cheap reads and do not consume the thread budget. A 404 means the
+    // message is gone; its deletion evidence (or the next thread read) settles it.
+    const flagSnapshots = (await mapConcurrent(flagOnlyMessageIds, GMAIL_FETCH_CONCURRENCY, async messageId => {
+      try {
+        const message = await retryGmailRequest(() => fetchGmailMessage(api, messageId, 'minimal'), retry);
+        fetchedSinceRenewTick();
+        if (!message || !Array.isArray(message.labelIds)) return null;
+        return { providerMessageId: messageId, labelIds: message.labelIds.filter(label => typeof label === 'string') };
+      } catch (caught) {
+        if (caught instanceof GoogleApiError && caught.status === 404) return null;
+        throw caught;
+      }
+    })).filter((snapshot): snapshot is GmailFlagSnapshot => snapshot !== null);
     const fetchedThreads = await mapConcurrent(pending, GMAIL_FETCH_CONCURRENCY, async threadId => {
       if (stopFetching) return { threadId, thread: null, settled: false, failed: false, code: null };
       try {
         const thread = await retryGmailRequest(() => fetchGmailThread(api, threadId), retry);
-        fetchedSinceRenew += 1;
-        if (fetchedSinceRenew >= 25) {
-          fetchedSinceRenew = 0;
-          // Serialize renewals: concurrent workers must not race the lease update.
-          renewChain = renewChain.then(renew);
-        }
+        fetchedSinceRenewTick();
         return { threadId, thread, settled: thread === null, failed: false, code: null };
       } catch (caught) {
         // Retries are exhausted: a transient error leaves the thread pending for the
@@ -1775,8 +1991,12 @@ async function runIncremental(
 
     const applied = await retryGmailRequest(() => fenced(async client => {
       let savepoint = 0;
-      return applyGmailHistoryPage({
-        pageThreadIds: changes.threadIds,
+      // Flags first: they are part of this page, so their commit and the page
+      // checkpoint are one transaction (a re-read after a rollback reapplies them
+      // idempotently).
+      const flagsUpdated = flagSnapshots.length ? await applyGmailFlagChanges(client, context, flagSnapshots) : 0;
+      const page = await applyGmailHistoryPage({
+        pageThreadIds: threadChanges,
         threads,
         deletedMessageIds: changes.deletedMessageIds,
         appliedThreadIds: [...appliedThreadIds],
@@ -1795,11 +2015,13 @@ async function runIncremental(
           });
         },
       });
+      return { ...page, flagsUpdated };
     }), { ...retry, retryable: error => isRetryableGmailError(error) || isTransientDatabaseError(error), attempts: retry.attempts ?? 3 });
 
     await persistConversations(applied.rowIds, account);
     await afterIngest(applied.rowIds, 'INBOX', applied.insertedRowIds);
     addTotals(totals, applied);
+    totals.updated += applied.flagsUpdated;
 
     if (applied.failure) {
       // Never skip it while advancing: the checkpoint keeps the failing page and

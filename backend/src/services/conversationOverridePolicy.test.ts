@@ -31,10 +31,20 @@ describe('conversation override policy', () => {
     expect(result.forceExclude).toMatchObject({ override_type: 'force-exclude' });
   });
 
-  it('rejects alias cycles', async () => {
-    const client = { query: vi.fn()
-      .mockResolvedValueOnce({ rows: [{ canonical_conversation_id: 'b' }] })
-      .mockResolvedValueOnce({ rows: [{ canonical_conversation_id: 'a' }] }) };
+  it('rejects alias cycles from the single recursive resolution', async () => {
+    const client = { query: vi.fn().mockResolvedValue({ rows: [{ id: 'a', next_id: 'b', depth: 3, cycle: true }] }) };
     await expect(resolveConversationAlias(client, { userId: 'u', conversationId: 'a' })).rejects.toThrow('cycle');
+    // The whole chain is one statement, not one round trip per hop.
+    expect(client.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an alias chain that reaches the depth cap', async () => {
+    const client = { query: vi.fn().mockResolvedValue({ rows: [{ id: 'a20', next_id: 'a21', depth: 20, cycle: false }] }) };
+    await expect(resolveConversationAlias(client, { userId: 'u', conversationId: 'a' })).rejects.toThrow('too deep');
+  });
+
+  it('returns the deepest canonical id when the chain ends', async () => {
+    const client = { query: vi.fn().mockResolvedValue({ rows: [{ id: 'b', next_id: null, depth: 1, cycle: false }] }) };
+    await expect(resolveConversationAlias(client, { userId: 'u', conversationId: 'a' })).resolves.toBe('b');
   });
 });

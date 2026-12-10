@@ -27,6 +27,7 @@ vi.mock('../services/redis.js', () => ({
 }));
 
 import sendRouter from './send.js';
+import { pruneProviderOperations } from '../services/storageMaintenance.js';
 
 const enabled = process.env.REQUIRE_SEND_POSTGRES === '1';
 
@@ -120,5 +121,30 @@ describe.skipIf(!enabled)('a size refusal and the durable send ledger (PostgreSQ
       'SELECT COUNT(*)::text AS count FROM provider_operations WHERE user_id = $1', [userId],
     );
     expect(operationsAfterSend.rows[0]?.count).toBe('0');
+  });
+
+  it('replays a completed send from its durable receipt after the provider journal is pruned', async () => {
+    const key = `p06-replay-${randomUUID()}`;
+    const first = await post(key, {});
+    expect(first.status).toBe(200);
+    expect(draftMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+
+    // A terminal journal row for this exact idempotency key, old enough to prune.
+    const operation = await query<{ id: string }>(
+      `INSERT INTO provider_operations(user_id,account_id,connection_id,resource_type,operation,idempotency_key,payload_hash,status,updated_at)
+       VALUES($1,$2,$3,'message','send',$4,'hash','committed',NOW()-INTERVAL '91 days') RETURNING id`,
+      [userId, accountId, connectionId, key],
+    );
+    const client = await pool.connect();
+    try { await pruneProviderOperations(client); } finally { client.release(); }
+    expect((await query('SELECT id FROM provider_operations WHERE id = $1', [operation.rows[0]!.id])).rows).toHaveLength(0);
+
+    // The replay is answered by send_idempotency, never by a second provider call.
+    const replay = await post(key, {});
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ ok: true, sentFolder: 'Sent' });
+    expect(draftMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledTimes(1);
   });
 });
