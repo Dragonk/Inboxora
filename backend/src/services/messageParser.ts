@@ -190,6 +190,71 @@ function extractHtmlSnippetText(html: string, visibleCap = SNIPPET_VISIBLE_CAP) 
   return out;
 }
 
+// Plain-text mail readers (the MCP bridge and its text-only body reads) used to
+// sanitize the whole HTML document just to return a small window of its text.
+// This extracts one window with the same parser, fed in chunks and stopped as
+// soon as the window is full, so a multi-MB body costs one bounded prefix scan.
+// Tags whose content sanitize-html's `nonTextTags` drops are skipped exactly as
+// before; entities are decoded by the parser.
+export interface HtmlTextRange {
+  text: string;
+  /** Length of the whole text when the scan reached the end, otherwise null. */
+  totalCharacters: number | null;
+  /** True when the scan stopped because the requested window was filled. */
+  truncated: boolean;
+  /** HTML characters fed to the parser (for bounded-work assertions). */
+  scannedCharacters: number;
+}
+
+const TEXT_RANGE_SKIP_TAGS = new Set(['script', 'style', 'textarea', 'option']);
+const TEXT_RANGE_CHUNK = 65536;
+
+export function extractHtmlTextRange(html: string, offset: number, maxCharacters: number): HtmlTextRange {
+  const start = Math.max(0, offset);
+  const wanted = start + Math.max(0, maxCharacters);
+  if (!html) return { text: '', totalCharacters: 0, truncated: false, scannedCharacters: 0 };
+  if (wanted <= start) return { text: '', totalCharacters: null, truncated: true, scannedCharacters: 0 };
+  let out = '';
+  let position = 0; // visible text characters seen so far
+  let skipDepth = 0;
+  let stopped = false;
+  let scanned = 0;
+  const parser = new Parser({
+    onopentag(name) { if (TEXT_RANGE_SKIP_TAGS.has(name)) skipDepth++; },
+    onclosetag(name) { if (TEXT_RANGE_SKIP_TAGS.has(name) && skipDepth) skipDepth--; },
+    ontext(text) {
+      if (skipDepth) return;
+      const from = position;
+      position += text.length;
+      if (stopped) return; // keep the length exact for the chunk already fed
+      if (position <= start) return;
+      const sliceStart = Math.max(0, start - from);
+      const sliceEnd = Math.min(text.length, wanted - from);
+      if (sliceEnd > sliceStart) out += text.slice(sliceStart, sliceEnd);
+      if (position >= wanted) stopped = true;
+    },
+  }, { decodeEntities: true, lowerCaseTags: true });
+
+  let fed = 0;
+  while (fed < html.length && !stopped) {
+    const chunk = html.slice(fed, fed + TEXT_RANGE_CHUNK);
+    parser.write(chunk);
+    fed += chunk.length;
+    scanned += chunk.length;
+  }
+  if (!stopped) {
+    parser.end();
+    return { text: out, totalCharacters: position, truncated: false, scannedCharacters: scanned };
+  }
+  // If the whole document was already fed, finishing the parser is cheap and
+  // gives the exact total; otherwise the rest is deliberately never parsed.
+  if (fed >= html.length) {
+    parser.end();
+    return { text: out, totalCharacters: position, truncated: position > wanted, scannedCharacters: scanned };
+  }
+  return { text: out, totalCharacters: null, truncated: true, scannedCharacters: scanned };
+}
+
 // Build a plain-text snippet from an HTML body. Extraction is done by the parser above;
 // only the post-extraction text cleanup stays as regex — ##marker## placeholders, residual
 // invisibles, decorative divider runs, and whitespace collapse — all operating on already

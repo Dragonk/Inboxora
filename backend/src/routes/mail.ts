@@ -113,7 +113,7 @@ interface ReadMessageRow {
 }
 
 import { sanitizeEmail, stripEmailHead, hasRemoteImages, blockRemoteImages, rewriteEbayImageserUrls, rewriteAnchorHrefs, shouldBlockRemoteImages, type RemoteImagePreferences } from '../services/emailSanitizer.js';
-import { snippetFromBody, decodeMimeWords, parseRawHeaders, buildHeadersFromMessage, buildSnippetFromHtml } from '../services/messageParser.js';
+import { snippetFromBody, decodeMimeWords, parseRawHeaders, buildHeadersFromMessage, buildSnippetFromHtml, extractHtmlTextRange } from '../services/messageParser.js';
 import { resolveTrashFolder, resolveAllTrashPaths, resolveAllDraftsPaths, resolveArchiveFolder, isAllMailFolder, resolveSpamFolder, resolveAllSpamPaths, getDeleteStrategy, adjustFolderCounts } from '../utils/mailUtils.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { decodeMailListCursor, listMessages } from '../services/messageService.js';
@@ -526,6 +526,70 @@ interface BodyServePolicy {
   includeText: boolean;
 }
 
+// Bounded body reads (used by the MCP bridge). A caller that needs a small text
+// window must not make this route serialise, sanitise or parse the whole body.
+// Absent range parameters keep the historical full-body behavior.
+const BODY_TEXT_MAX_CHARACTERS = 200_000;
+const BODY_TEXT_MAX_OFFSET = 10_000_000;
+interface BodyReadRange {
+  textOnly: boolean;
+  offset: number;
+  /** null means "no upper bound" (the parameter was absent). */
+  maxCharacters: number | null;
+}
+
+function nonNegativeIntegerQuery(value: unknown): number | null | undefined {
+  const raw = queryString(value);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parseBodyReadRange(req: ExpressRequest): BodyReadRange | { error: string } {
+  const rawOffset = nonNegativeIntegerQuery(req.query.offset);
+  if (rawOffset === null) return { error: 'offset must be a non-negative integer' };
+  const rawMax = nonNegativeIntegerQuery(req.query.maxCharacters);
+  if (rawMax === null || rawMax === 0) return { error: 'maxCharacters must be a positive integer' };
+  return {
+    textOnly: queryString(req.query.textOnly) === '1',
+    offset: Math.min(rawOffset ?? 0, BODY_TEXT_MAX_OFFSET),
+    maxCharacters: rawMax === undefined ? null : Math.min(rawMax, BODY_TEXT_MAX_CHARACTERS),
+  };
+}
+
+interface BodyTextWindow {
+  text: string;
+  textOffset: number;
+  maxCharacters: number | null;
+  totalCharacters: number | null;
+  nextTextOffset: number | null;
+  truncated: boolean;
+}
+
+/** One bounded window of a body's plain text. The stored text part is sliced
+ * directly; HTML is scanned with a streaming parser that stops once the window
+ * is full, so a huge body is never sanitized or parsed end to end. */
+function bodyTextWindow(source: { text?: unknown; html?: unknown }, range: BodyReadRange): BodyTextWindow {
+  const stored = typeof source.text === 'string' ? source.text : '';
+  if (stored.length) {
+    const from = Math.min(range.offset, stored.length);
+    const end = range.maxCharacters === null ? stored.length : Math.min(stored.length, range.offset + range.maxCharacters);
+    return { text: stored.slice(from, end), textOffset: range.offset, maxCharacters: range.maxCharacters,
+      totalCharacters: stored.length, nextTextOffset: end < stored.length ? end : null, truncated: end < stored.length };
+  }
+  const html = typeof source.html === 'string' ? source.html : '';
+  const scan = extractHtmlTextRange(html, range.offset, range.maxCharacters ?? Number.POSITIVE_INFINITY);
+  return { text: scan.text, textOffset: range.offset, maxCharacters: range.maxCharacters, totalCharacters: scan.totalCharacters,
+    nextTextOffset: scan.truncated ? range.offset + scan.text.length : null, truncated: scan.truncated };
+}
+
+function sendTextOnlyPayload(res: ExpressResponse, window: BodyTextWindow, extra: Record<string, unknown> = {}): void {
+  // A range response is not a cacheable representation of the whole body.
+  res.set('Cache-Control', 'private, no-store');
+  res.json({ ...window, ...extra });
+}
+
 function bodyServePolicy(req: ExpressRequest, message: ReadMessageRow): BodyServePolicy {
   // Exactly the legacy opt-in of this route: a bare `remoteImages=1` loosens
   // blocking. The stored preference/whitelist decides the default policy.
@@ -655,14 +719,16 @@ async function serveCachedMessageBody(
   req: ExpressRequest,
   res: ExpressResponse,
   message: ReadMessageRow,
-  options: { ignoreCidUnresolved?: boolean } = {},
+  options: { ignoreCidUnresolved?: boolean; range?: BodyReadRange } = {},
 ): Promise<boolean> {
+  const range = options.range ?? { textOnly: false, offset: 0, maxCharacters: null };
   // Re-fetch when the cached HTML still contains unresolved cid: references
   // (unless a recent failed resolution was recorded), or http:// image URLs
   // cached before the http→https upgrade (they would be blocked as mixed content).
-  const hasCidRefs = Boolean(message.body_html && /\bcid:/i.test(message.body_html)
+  // A text-only read returns no HTML, so neither image condition can affect it.
+  const hasCidRefs = !range.textOnly && Boolean(message.body_html && /\bcid:/i.test(message.body_html)
     && !cidMarkerBlocksRefetch(message.body_cid_unresolved_at) && !options.ignoreCidUnresolved);
-  const hasHttpImgs = message.body_html && (
+  const hasHttpImgs = !range.textOnly && message.body_html && (
     // <img src="http://"> cached before the http→https upgrade
     hasHttpImgSources(message.body_html) ||
     // background="http://" on table/td/tr elements (marketing email table layouts)
@@ -681,6 +747,13 @@ async function serveCachedMessageBody(
   const attachmentMetadataMissing = message.has_attachments && (!Array.isArray(attachmentList) || attachmentList.length === 0);
   if (!(message.body_html || message.body_text) || hasCidRefs || hasHttpImgs || attachmentMetadataMissing || !gmailReaderComplete || !graphReaderComplete) {
     return false;
+  }
+
+  if (range.textOnly) {
+    sendTextOnlyPayload(res, bodyTextWindow({ text: message.body_text, html: message.body_html }, range), {
+      attachments: attachmentList ?? [],
+    });
+    return true;
   }
 
   const policy = bodyServePolicy(req, message);
@@ -817,10 +890,19 @@ async function loadImapBody(message: ReadMessageRow, account: EmailAccountRow): 
   }
 }
 
+// Only the columns the body route and the provider loaders it can call read.
+// `SELECT m.*` used to pull the full body plus every unrelated column on each open.
+const BODY_MESSAGE_COLUMNS = `m.id,m.account_id,m.uid,m.folder,m.message_id,m.provider_message_id,m.subject,m.from_email,m.date,
+  m.body_html,m.body_text,m.body_cid_unresolved_at,m.attachments,m.has_attachments,m.snippet,m.sender_email,m.sender_name,
+  m.gmail_reader_body_complete,m.gmail_attachment_metadata_complete,m.graph_reader_body_complete,m.graph_attachment_metadata_complete,
+  a.mail_transport,u.preferences,ci.message_id AS calendar_invitation_id`;
+
 // Get full message body + attachments list
 router.get('/messages/:id/body', async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid message id' });
+  const range = parseBodyReadRange(req);
+  if ('error' in range) return res.status(400).json({ error: range.error });
 
   // Record this opening only when the last one is outside the debounce window.
   // The data-modifying CTE still runs when the outer SELECT doesn't read it, so
@@ -833,7 +915,7 @@ router.get('/messages/:id/body', async (req, res) => {
         AND ${BODY_ACCESS_DEBOUNCE_SQL}
       RETURNING m.id
     )
-    SELECT m.*, a.user_id, a.mail_transport, u.preferences, ci.message_id AS calendar_invitation_id FROM messages m
+    SELECT ${BODY_MESSAGE_COLUMNS} FROM messages m
     JOIN email_accounts a ON m.account_id = a.id
     JOIN users u ON u.id = a.user_id
     LEFT JOIN inbound_calendar_invitations ci ON ci.message_id = m.id
@@ -843,7 +925,7 @@ router.get('/messages/:id/body', async (req, res) => {
   if (!result.rows.length) return res.status(404).json({ error: 'Message not found' });
   const message = result.rows[0];
 
-  if (await serveCachedMessageBody(req, res, message)) return;
+  if (await serveCachedMessageBody(req, res, message, { range })) return;
 
   // A cached body that still has cid: references is the only reason to retry
   // the provider on every open. After one failed attempt the marker is
@@ -862,7 +944,17 @@ router.get('/messages/:id/body', async (req, res) => {
   // page on every open: record the failure and serve the cache from now on.
   if (cidForcedFetch && outcome.status >= 500 && (message.body_html || message.body_text)) {
     await markCidUnresolved(id);
-    if (await serveCachedMessageBody(req, res, message, { ignoreCidUnresolved: true })) return;
+    if (await serveCachedMessageBody(req, res, message, { ignoreCidUnresolved: true, range })) return;
+  }
+  if (range.textOnly) {
+    if (outcome.status !== 200) return void res.status(outcome.status).json(outcome.payload);
+    const attachments = Array.isArray(outcome.payload.attachments) ? outcome.payload.attachments : [];
+    sendTextOnlyPayload(res, bodyTextWindow({ text: outcome.payload.text, html: outcome.payload.html }, range), {
+      attachments,
+      attachmentsIncomplete: outcome.payload.attachmentsIncomplete === true,
+      ...(outcome.payload.attachmentError ? { attachmentError: outcome.payload.attachmentError } : {}),
+    });
+    return;
   }
   const policy = bodyServePolicy(req, message);
   sendBodyPayload(req, res, policy, payloadEtag(outcome.payload, policy), outcome.payload, outcome.status);

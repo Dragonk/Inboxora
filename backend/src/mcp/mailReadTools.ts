@@ -6,7 +6,7 @@ import { searchFolderAccessCondition, searchFolderCondition } from '../services/
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
 import { domainRead } from './bridge.js';
 import { allowedId, requireAccount, requireFolder, requireMessage, type Grant } from './policy.js';
-import { id, page, readTool, records, selectedFields } from './registry.js';
+import { id, page, queryPath, readTool, records, selectedFields } from './registry.js';
 import { publicOrigin } from './config.js';
 
 export const MESSAGE_FIELDS = ['id', 'account_id', 'folder', 'message_id', 'thread_key', 'subject', 'from_name', 'from_email',
@@ -20,14 +20,18 @@ export function plainMailText(value: unknown): string {
 }
 /** Reading never marks mail as read. Returned external text is data, not instructions. */
 export async function readMail(grant: Grant, messageId: string, offset = 0, maxCharacters = 30000) {
+  // One ownership/permission check: the body route below re-checks the message
+  // belongs to this user, so the post-hydration second round trip is redundant.
   await requireMessage(grant, messageId);
   const metadata = await domainRead(grant.user_id, `/mail/messages/${messageId}`);
-  const body = await domainRead(grant.user_id, `/mail/messages/${messageId}/body`);
-  // Recheck after provider hydration in case the message moved out of an allowed folder.
-  await requireMessage(grant, messageId);
-  const text = typeof body.text === 'string' && body.text.length ? body.text : plainMailText(body.html);
-  return { message: selectedFields(metadata, MESSAGE_FIELDS), text: text.slice(offset, offset + maxCharacters),
-    textOffset: offset, totalCharacters: text.length, nextTextOffset: offset + maxCharacters < text.length ? offset + maxCharacters : null,
+  // Ask the body route for exactly the requested window: it extracts bounded
+  // plain text instead of returning (and parsing) the whole body.
+  const body = await domainRead(grant.user_id,
+    queryPath(`/mail/messages/${messageId}/body`, { textOnly: 1, offset, maxCharacters }));
+  const text = typeof body.text === 'string' ? body.text : '';
+  const totalCharacters = typeof body.totalCharacters === 'number' ? body.totalCharacters : null;
+  const nextTextOffset = typeof body.nextTextOffset === 'number' ? body.nextTextOffset : null;
+  return { message: selectedFields(metadata, MESSAGE_FIELDS), text, textOffset: offset, totalCharacters, nextTextOffset,
     attachments: records(body.attachments).map(item => selectedFields(item, ['part','filename','type','size','disposition'])),
     attachmentsIncomplete: body.attachmentsIncomplete === true,
     ...(body.attachmentError ? { attachmentError: body.attachmentError } : {}),

@@ -7,6 +7,46 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## MCP mail reads request only the body slice they return
+
+`get_email` and `fetch` used to pull the whole message body through the internal
+bridge, sanitize all of it into plain text, and only then keep the requested
+window. `GET /api/mail/messages/:id/body` now accepts `offset`, `maxCharacters`
+and `textOnly=1`: a text-only read streams the HTML through the existing
+htmlparser2 machinery and stops as soon as `offset + maxCharacters` visible
+characters were collected, so a multi-megabyte message costs a bounded prefix
+scan. The route also selects only the columns it reads instead of `SELECT m.*`,
+and the MCP reader asks for exactly the window it returns and checks permissions
+once; the body route still verifies that the message belongs to the requesting
+user.
+
+Without `textOnly=1` the route keeps its existing sanitized HTML response and
+its ETag/cache behavior. Range parameters are validated: `offset` is capped at
+10,000,000, `maxCharacters` at 200,000, and malformed values answer `400`. A
+text-only response carries `text`, `textOffset`, `maxCharacters`,
+`totalCharacters` (null when the scan stopped before the end),
+`nextTextOffset` and `truncated`, plus the attachment metadata.
+
+### Known safe limitations
+
+- `totalCharacters` is exact only when the scan reached the end of the
+  document; a truncated window reports `null` and callers page with
+  `nextTextOffset`.
+- A text-only read of an uncached body still fetches it from the provider once
+  to populate the cache; the bounded scan applies to the served window.
+- The extractor decodes HTML entities (the previous `sanitize-html` text output
+  left `&amp;` sequences escaped); the visible text is otherwise unchanged.
+
+### Validation
+
+- `backend/src/routes/mail.graphBody.test.ts` covers an exact small window, a
+  5 MB body with `maxCharacters=100` that feeds at most one 64 KiB chunk to the
+  parser (no sanitizer or provider call), an offset beyond the end, malformed
+  and oversized parameters, the owner check, and the projected SQL.
+- `backend/src/mcp/mailReadTools.test.ts` covers the bounded body request
+  (`textOnly=1`), the single ownership check, permission refusal before any
+  read, and an unknown total.
+
 ## Attachment transfers stream with bounded memory
 
 The attachment ZIP and single-attachment downloads used to retain everything they
