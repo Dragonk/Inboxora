@@ -4,11 +4,10 @@
 // the frontend twin of backend/src/plugins/gtd. Imported for its side effects by plugins/index.js.
 // (The GTD UI components/utils still live under components/ & utils/ for now; later slices relocate
 // them wholesale into this directory.)
+import { lazy, Suspense } from 'react';
 import { registerSlot, registerPluginMeta, registerRuntime, registerCollector } from '../registry.ts';
 import { registerWsHandler, registerReconnectHandler } from '../events.ts';
 import GtdSidebarContent from '../../components/GtdSidebarContent.tsx';
-import GtdRuntime from './GtdRuntime.tsx';
-import GtdSettings from './GtdSettings.tsx';
 import GtdRowDone from './GtdRowDone.tsx';
 import { buildGtdContextItems } from './GtdContextMenu.tsx';
 import { gtdActiveForContext } from '../../utils/gtd.ts';
@@ -17,6 +16,17 @@ import { useStore } from '../../store/index.ts';
 import type { MouseEvent, ReactNode } from 'react';
 import type { GtdAccountLike } from '../../utils/gtd.ts';
 import type { StoreMessageRow } from '../../store/index.ts';
+
+// Settings are admin-only and the runtime only mounts for an activated plugin, so
+// both stay out of the entry chunk as lazy references. The registration itself is
+// still eager (slots must exist before the first render); only the component code
+// is fetched when the slot or runtime actually renders.
+const GtdSettings = lazy(() => import('./GtdSettings.tsx'));
+const GtdRuntime = lazy(() => import('./GtdRuntime.tsx'));
+
+function GtdRuntimeBoundary() {
+  return <Suspense fallback={null}><GtdRuntime /></Suspense>;
+}
 
 type SlotRecord = Record<string, unknown>;
 type GtdContextMessage = { id: string; folders?: string[]; [key: string]: unknown };
@@ -79,7 +89,10 @@ registerPluginMeta('gtd', {
 });
 
 // Headless runtime: owns the GTD sections fetch (mounted only while GTD is activated).
-registerRuntime({ pluginId: 'gtd', component: GtdRuntime });
+// <PluginRuntime/> gates on enabledPlugins, so the lazy chunk is requested only for a
+// user who has GTD on; its own Suspense boundary keeps that fetch from suspending the
+// surrounding mail shell.
+registerRuntime({ pluginId: 'gtd', component: GtdRuntimeBoundary });
 
 // Settings: GTD's per-account + pet settings block, shown under the Categories tab (rendered only
 // while GTD is activated). ctx: { initialSubTab } — 'gtd' deep-links the block open.
@@ -90,7 +103,7 @@ registerSlot('settings-categories', {
     const initialSubTab = ctx.initialSubTab;
     if (initialSubTab !== undefined && initialSubTab !== null && typeof initialSubTab !== 'string') return null;
     const settingsSubTab = typeof initialSubTab === 'string' ? initialSubTab : undefined;
-    return <GtdSettings initialSubTab={settingsSubTab} />;
+    return <Suspense fallback={null}><GtdSettings initialSubTab={settingsSubTab} /></Suspense>;
   },
 });
 

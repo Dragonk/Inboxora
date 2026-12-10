@@ -20,6 +20,17 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/inboxora-envelope-180.png"/>
 
   <!--
+    Pre-paint appearance bootstrap: applies the locally stored theme/font/layout
+    before the stylesheets and the app bundle, so a light-theme user never sees the
+    dark :root defaults. Generated from src/themes.ts, src/fonts.ts and
+    src/layouts.ts by `npm run appearance:boot`; App.tsx re-applies the server
+    preferences afterwards. A classic (blocking) script is required here: the
+    appearance must be on the document before the first paint. The web CSP allows
+    only 'self' scripts, so this cannot be an inline script.
+  -->
+  <script src="/appearance-boot.js"></script>
+
+  <!--
     Self-hosted fonts — no external font requests. Generated into public/fonts/ by
     scripts/selfhost-fonts, covering every family/weight/subset the app font sets and
     chrome use. fonts.js only swaps CSS variables at runtime.

@@ -45,6 +45,7 @@
     "test:e2e": "playwright test",
     "docs:screenshots": "DOCS_SCREENSHOTS=1 playwright test e2e/docs-screenshots.spec.ts --project=chromium-desktop --project=chromium-mobile-390",
     "native:locales": "node packages/scripts/generate-native-locales.cjs",
+    "appearance:boot": "node --import tsx scripts/generate-appearance-boot.mjs",
     "prebuild": "node scripts/prepare-pdf-assets.mjs",
     "predev": "node scripts/prepare-pdf-assets.mjs"
   },

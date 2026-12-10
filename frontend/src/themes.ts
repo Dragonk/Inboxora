@@ -901,6 +901,11 @@ function refreshAccentDerived() {
 export function applyTheme(themeName: string) {
   const theme = isThemeName(themeName) ? THEMES[themeName] : THEMES.dark;
 
+  // The pre-paint boot script (public/appearance-boot.js) applied the stored
+  // palette with doubled :root specificity. Now that the authoritative theme is
+  // known, drop it: keeping it would out-rank custom CSS at :root specificity.
+  document.getElementById('mailflow-theme-boot')?.remove();
+
   // Expose the active theme as an attribute so a theme can layer scoped skeuomorphic
   // chrome (beveled scrollbars, selection tint) via CSS in index.css without adding
   // structural tokens to every palette. Retro themes (winxp/win9x) use this.
