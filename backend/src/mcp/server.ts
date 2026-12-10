@@ -32,16 +32,19 @@ function limiter(limit: number, key: (req: Request) => string): RequestHandler {
   };
 }
 export function createProtocolServer(grant: Grant, tools: RegisteredTool[], version = 'dev'): Server {
+  // This server is created for one HTTP request and closes over that request's
+  // live grant: the bearer middleware already read it once, so listing and
+  // invoking must not hit mcp_grants again. A Server cannot be shared across
+  // concurrent stateless POSTs because the SDK binds one transport at a time.
   const server = new Server({ name: 'inboxora', version }, { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: GUIDE });
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const active = await liveGrant(grant.id, grant.user_id, grant.scopes);
-    return { tools: tools.filter(tool => !tool.scope || active.scopes.includes(tool.scope)).map(tool => tool.definition) };
+    return { tools: tools.filter(tool => !tool.scope || grant.scopes.includes(tool.scope)).map(tool => tool.definition) };
   });
   server.setRequestHandler(CallToolRequestSchema, async request => {
     const tool = tools.find(candidate => candidate.definition.name === request.params.name);
     if (!tool) throw new ProtocolError(ErrorCode.InvalidParams, 'Unknown Inboxora tool.');
     try {
-      const result = await tool.invoke(grant, request.params.arguments ?? {});
+      const result = await tool.invoke(grant, request.params.arguments ?? {}, grant);
       const text = JSON.stringify(result);
       if (Buffer.byteLength(text) > 2 * 1024 * 1024) throw new McpError('RESULT_TOO_LARGE', 'Request a smaller page or a shorter body segment.', 413);
       return { content: [{ type: 'text' as const, text }], structuredContent: result,

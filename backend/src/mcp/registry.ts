@@ -7,7 +7,12 @@ import type { DomainResult } from './bridge.js';
 export interface RegisteredTool {
   definition: Tool & { securitySchemes: Array<{ type: 'oauth2'; scopes: string[] }> };
   scope: Scope | null;
-  invoke: (grant: Grant, input: unknown) => Promise<Record<string, unknown>>;
+  /**
+   * `activeGrant` is the live grant the HTTP entry point already resolved for
+   * this request. Callers without one (tests, direct invocation) omit it and the
+   * tool re-reads the grant itself, exactly as before.
+   */
+  invoke: (grant: Grant, input: unknown, activeGrant?: Grant) => Promise<Record<string, unknown>>;
 }
 export function readTool<S extends z.ZodRawShape>(name: string, description: string, scope: Scope | null,
   shape: S, read: (grant: Grant, args: z.output<z.ZodObject<S>>) => Promise<Record<string, unknown>>): RegisteredTool {
@@ -17,8 +22,8 @@ export function readTool<S extends z.ZodRawShape>(name: string, description: str
     definition: { name, description, securitySchemes: [{ type: 'oauth2', scopes: scope ? [scope] : [] }],
       _meta: { securitySchemes: [{ type: 'oauth2', scopes: scope ? [scope] : [] }] }, inputSchema: z.toJSONSchema(schema, { io: 'input' }) as Tool['inputSchema'],
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } },
-    async invoke(grant, input) {
-      const current = await liveGrant(grant.id, grant.user_id, grant.scopes);
+    async invoke(grant, input, activeGrant) {
+      const current = activeGrant ?? await liveGrant(grant.id, grant.user_id, grant.scopes);
       if (scope) requireScope(current, scope);
       return read(current, schema.parse(input));
     },
@@ -36,12 +41,12 @@ export function writeTool<S extends z.ZodRawShape>(name: string, description: st
       _meta: { securitySchemes: [{ type: 'oauth2', scopes: [scope] }] }, description: `${description} Writes may require user approval in Inboxora. A pending approval is not a completed operation.`,
       inputSchema: z.toJSONSchema(schema, { io: 'input' }) as Tool['inputSchema'],
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true } },
-    async invoke(grant, input) {
+    async invoke(grant, input, activeGrant) {
       const args = schema.parse(input);
-      requireScope(grant, scope);
+      requireScope(activeGrant ?? grant, scope);
       return runOperation(grant, name, args, async current => { requireScope(current, scope); await authorize(current, args); },
         (operationId, prepared) => execute(grant, args, operationId, prepared),
-        prepare ? () => prepare(grant, args) : undefined);
+        prepare ? () => prepare(grant, args) : undefined, activeGrant);
     },
   };
 }

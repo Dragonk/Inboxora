@@ -424,6 +424,17 @@ function mockEventRead({ events = [], contacts = [], occurrences = [] }: {
   });
 }
 
+function occurrenceRow(id: string, startsAt: string) {
+  return {
+    id, series_id: null, recurring: false, recurrence_id: '', starts_at: startsAt,
+    ends_at: new Date(new Date(startsAt).getTime() + 3_600_000).toISOString(), all_day: false, timezone: null,
+    summary: id, description: null, location: null, url: null, organizer: null, attendees: [],
+    calendar_id: '11111111-1111-4111-8111-111111111111', uid: id, etag: `etag-${id}`,
+    invite_account_id: null, invitation_sequence: 0, source_message_id: null, source_folder: null,
+    source_account_id: null, calendar_name: 'Work', calendar_color: '#123456', source: 'local', read_only: false,
+  };
+}
+
 describe('external calendar source pause state', () => {
   it('persists a pause and cancels that source scheduler without deleting its projection', async () => {
     query.mockResolvedValueOnce({ rows: [{ id: 'source-1', kind: 'ical_url', url: 'encrypted', display_name: 'Work', interval_min: 60, enabled: false, last_sync_at: null, last_error: null }] });
@@ -926,6 +937,56 @@ describe('local calendar API', () => {
     expect(events).toHaveLength(2);
     expect(events[0].summary).toBe('Built');
     expect(events[1].id).toBe('fallback-1');
+  });
+
+  it('pages the materialised occurrence read in SQL and slices the merged page', async () => {
+    mockEventRead({ occurrences: [
+      occurrenceRow('built-1', '2026-09-02T07:00:00.000Z'),
+      occurrenceRow('built-2', '2026-09-02T08:00:00.000Z'),
+      occurrenceRow('built-3', '2026-09-02T09:00:00.000Z'),
+    ] });
+
+    const response = await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z&limit=2&offset=1`);
+    const { events } = calendarEventsResponse(await response.json());
+
+    expect(response.status).toBe(200);
+    const [sql, parameters] = queryCallContaining('FROM calendar_occurrences o');
+    expect(sql).toMatch(/ORDER BY o\.starts_at ASC, o\.id ASC LIMIT \$\d+/);
+    expect(sql).not.toContain('OFFSET');
+    // offset+limit rows are read from the start so the merge with the fallback stays exact.
+    expect(parameters.slice(-1)).toEqual([3]);
+    expect(events.map(event => event.id)).toEqual(['built-2', 'built-3']);
+  });
+
+  it('pushes an ASCII search term into the materialised occurrence SQL', async () => {
+    mockEventRead({ occurrences: [occurrenceRow('built-1', '2026-09-02T07:00:00.000Z')] });
+
+    const response = await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z&q=Planning`);
+
+    expect(response.status).toBe(200);
+    const [sql, parameters] = queryCallContaining('FROM calendar_occurrences o');
+    expect(sql).toContain('position(lower($');
+    expect(sql).toContain('jsonb_path_query');
+    expect(parameters).toContain('Planning');
+    // A search keeps the unbounded read: the SQL predicate is a prefilter, not the exact page.
+    expect(sql).not.toMatch(/LIMIT \$\d+/);
+  });
+
+  it('keeps a non-ASCII search term in memory instead of SQL', async () => {
+    mockEventRead();
+
+    const response = await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z&q=%C5%BCaneta`);
+
+    expect(response.status).toBe(200);
+    const [sql] = queryCallContaining('FROM calendar_occurrences o');
+    expect(sql).not.toContain('jsonb_path_query');
+  });
+
+  it('rejects an invalid event page before querying', async () => {
+    const response = await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z&limit=0`);
+
+    expect(response.status).toBe(400);
+    expect(query).not.toHaveBeenCalled();
   });
 
   // "Cancel this and every following occurrence". The series has to be ended by truncating

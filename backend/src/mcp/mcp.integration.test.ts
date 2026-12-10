@@ -213,6 +213,13 @@ describe.skipIf(!enabled)('native MCP over HTTP and PostgreSQL', () => {
     expect(stored).toBeDefined();
     const listed = await client.callTool({name:'list_events',arguments:{from:'2026-10-03T00:00:00Z',to:'2026-10-04T00:00:00Z'}});
     expect(record(listed.structuredContent).events).toEqual(expect.arrayContaining([expect.objectContaining({summary:'Synthetic appointment'})]));
+    // The page is bounded by the domain read, not by slicing a fully materialised range.
+    const paged = record((await client.callTool({name:'list_events',arguments:{from:'2026-10-03T00:00:00Z',to:'2026-10-04T00:00:00Z',limit:1,offset:0}})).structuredContent);
+    expect(paged.events).toEqual([expect.objectContaining({summary:'Synthetic appointment'})]);
+    expect(paged.nextOffset).toBeNull();
+    // The search runs as a SQL predicate over the materialised rows (and still matches a fallback occurrence).
+    const searched = record((await client.callTool({name:'search_events',arguments:{from:'2026-10-03T00:00:00Z',to:'2026-10-04T00:00:00Z',query:'Synthetic'}})).structuredContent);
+    expect(searched.events).toEqual([expect.objectContaining({summary:'Synthetic appointment'})]);
     await invoke('update_event',{...event,eventId:stored.id,expectedEtag:stored.etag,summary:'Changed appointment'});
     const updated = (await query<{etag:string}>('SELECT etag FROM calendar_events WHERE id=$1',[stored.id])).rows[0];
     await invoke('delete_event',{calendarId,eventId:stored.id,expectedEtag:updated.etag});
