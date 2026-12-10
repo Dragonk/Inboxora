@@ -7,27 +7,41 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.8-informational" alt="Version 4.4.8">
+  <img src="https://img.shields.io/badge/version-4.4.9-informational" alt="Version 4.4.9">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.8.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.8)
+**Current release: 4.4.9.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.9)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.8
+## What's new in 4.4.9
 
-- **Auth rate limiting** no longer locks out a whole address after a success, while a per-account
-  counter keeps brute force bounded.
-- **Frontend identity reset**: privacy and folder preferences of the previous user are cleared on
-  a user change.
-- **`main` test suite** repaired (TOTP setup test method, stray `node_modules` symlink removed).
+A performance pass across the whole application, driven by a full audit of the mail, calendar,
+contacts, search, MCP, sync and worker paths.
 
-See the release notes for [4.4.8](docs/wiki/Release-notes-4.4.8.md) for the full
-changes and upgrade notes.
+- **Faster mailbox navigation.** Message lists stop after the requested page instead of counting
+  the whole mailbox on every page; folder membership uses an ordered indexed predicate; threads
+  page by keyset; views are cached and prefetched in memory; the message list is virtualized.
+- **Faster sync.** Gmail baselines skip already-seen threads and history deltas resume in bounded
+  pages; Graph batches page ingest and calendar expansion, resumes folder syncs from a cursor and
+  no longer blocks account creation on a baseline; IMAP persists a FETCH page in one transaction
+  and bounds new-mail fetches.
+- **Faster actions.** Bulk moves resolve provider metadata once and run bounded; rules batch their
+  provider actions and run in the background; unread counters are signed deltas instead of full
+  recounts.
+- **Faster rendering.** Only the active locale, the MCP route and the startup routes are loaded
+  initially; the frontend subscribes to store fields instead of the whole store; message bodies are
+  sanitized once, cached by size and measured in batched frames.
+- **Safer serving.** Attachment downloads and ZIPs stream with bounded memory, remote-image
+  blocking and ClamAV ordering are unchanged, and several quadratic HTML scanners were replaced by
+  linear passes.
+
+See the release notes for [4.4.9](docs/wiki/Release-notes-4.4.9.md) for the full changes and
+upgrade notes.
 
 ## Highlights
 
@@ -97,8 +111,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.8/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.8/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.9/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.9/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d
