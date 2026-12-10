@@ -5,6 +5,17 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 
 const sanitizer = vi.hoisted(() => ({ blockRemoteImages: vi.fn() }));
+const parserStats = vi.hoisted(() => ({ written: 0 }));
+
+// Count how much HTML the streaming plain-text extractor feeds to the parser. A
+// bounded read must stop after a small prefix instead of parsing the whole body.
+vi.mock('htmlparser2', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('htmlparser2')>();
+  class CountingParser extends actual.Parser {
+    write(chunk: string): void { parserStats.written += chunk.length; super.write(chunk); }
+  }
+  return { ...actual, Parser: CountingParser };
+});
 
 vi.mock('../services/emailSanitizer.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/emailSanitizer.js')>();
@@ -135,6 +146,7 @@ afterAll(async () => {
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
   sanitizer.blockRemoteImages.mockReset();
+  parserStats.written = 0;
   resetBodyServeCachesForTests();
   mocks.query.mockResolvedValue({ rows: [], rowCount: 0 });
   mocks.immutableIdsEnabled.mockResolvedValue(true);
@@ -216,7 +228,7 @@ describe('a Graph message body is read from the provider and cached', () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({ text: 'fresh body', attachmentsIncomplete: false });
     expect(mocks.fetchGraphAttachments).toHaveBeenCalledTimes(1);
-    const cache = mocks.query.mock.calls.find(([sql]) => String(sql).includes('graph_attachment_metadata_complete'));
+    const cache = mocks.query.mock.calls.find(([sql]) => String(sql).includes('graph_attachment_metadata_complete = CASE'));
     expect(cache?.[1]?.[5]).toBe(true);
   });
 
@@ -591,5 +603,83 @@ describe('the cached body serve path', () => {
     expect(plain).not.toHaveProperty('text');
     const withText = await (await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body?includeText=1`)).json() as Record<string, unknown>;
     expect(withText).toMatchObject({ html: '<p>html</p>', text: 'text version' });
+  });
+});
+
+// ── Bounded text reads: the MCP bridge asks for one small window ──────────
+describe('bounded text reads', () => {
+  const readBody = async (qs = '') => {
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/body${qs}`);
+    return { response, payload: await response.json() as Record<string, unknown> };
+  };
+
+  it('returns exactly the requested text window', async () => {
+    const text = 'Hello world, this is a longer body.';
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: `<p>${text}</p>`, body_text: null, snippet: 'x' })], rowCount: 1 });
+
+    const { response, payload } = await readBody('?textOnly=1&offset=6&maxCharacters=5');
+    expect(response.status).toBe(200);
+    expect(payload).toMatchObject({ text: 'world', textOffset: 6, nextTextOffset: 11, totalCharacters: text.length, truncated: true });
+    expect(payload).not.toHaveProperty('html');
+  });
+
+  it('stops parsing a multi-MB body after the requested window', async () => {
+    const huge = `<p>${'A'.repeat(5 * 1024 * 1024)}</p><p>tail</p>`;
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: huge, body_text: null, snippet: 'x' })], rowCount: 1 });
+
+    const { response, payload } = await readBody('?textOnly=1&maxCharacters=100');
+    expect(response.status).toBe(200);
+    expect(payload.text).toBe('A'.repeat(100));
+    // One 64 KiB chunk is fed; the remaining ~5 MB is never parsed or sanitized.
+    expect(parserStats.written).toBeLessThanOrEqual(64 * 1024);
+    expect(parserStats.written).toBeLessThan(huge.length / 50);
+    expect(sanitizer.blockRemoteImages).not.toHaveBeenCalled();
+    expect(mocks.fetchGraphMessageBody).not.toHaveBeenCalled();
+    expect(mocks.fetchMessageBody).not.toHaveBeenCalled();
+  });
+
+  it('returns an empty window for an offset beyond the end', async () => {
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: '<p>short</p>', body_text: null, snippet: 'x' })], rowCount: 1 });
+
+    const { payload } = await readBody('?textOnly=1&offset=100&maxCharacters=10');
+    expect(payload).toMatchObject({ text: '', textOffset: 100, totalCharacters: 5, nextTextOffset: null, truncated: false });
+  });
+
+  it('rejects malformed range parameters', async () => {
+    for (const qs of ['?textOnly=1&offset=-1', '?textOnly=1&offset=1.5', '?textOnly=1&maxCharacters=abc', '?textOnly=1&maxCharacters=0']) {
+      const { response } = await readBody(qs);
+      expect(response.status, qs).toBe(400);
+    }
+  });
+
+  it('clamps an oversized window and offset to their caps', async () => {
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: null, body_text: 'B'.repeat(300_000), snippet: 'x' })], rowCount: 1 });
+
+    const { payload } = await readBody('?textOnly=1&maxCharacters=999999999');
+    expect(payload.maxCharacters).toBe(200_000);
+    expect((payload.text as string)).toHaveLength(200_000);
+    expect(payload.nextTextOffset).toBe(200_000);
+    expect(payload.totalCharacters).toBe(300_000);
+
+    const far = await readBody('?textOnly=1&offset=99999999999&maxCharacters=10');
+    expect(far.payload).toMatchObject({ text: '', textOffset: 10_000_000, totalCharacters: 300_000, nextTextOffset: null });
+  });
+
+  it('keeps the owner check: another user cannot read the text', async () => {
+    mocks.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const { response } = await readBody('?textOnly=1&maxCharacters=10');
+    expect(response.status).toBe(404);
+    expect(sanitizer.blockRemoteImages).not.toHaveBeenCalled();
+  });
+
+  it('projects only the columns the body route reads', async () => {
+    mocks.query.mockResolvedValue({ rows: [messageRow({ body_html: null, body_text: 'hello', snippet: 'x' })], rowCount: 1 });
+    await readBody('?textOnly=1&maxCharacters=3');
+    const sql = String(mocks.query.mock.calls[0]?.[0]);
+    expect(sql).not.toMatch(/m\.\*/);
+    expect(sql).toContain('m.body_html');
+    expect(sql).toContain('m.sender_email');
+    expect(sql).toContain('u.preferences');
+    expect(sql).not.toContain('m.spam_score');
   });
 });
