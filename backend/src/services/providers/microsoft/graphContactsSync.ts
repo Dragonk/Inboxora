@@ -17,6 +17,8 @@ import {
 } from '../../syncCoordinator.js';
 import { GraphApiError } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
+import { graphDatabaseNowIso, parseGraphPageCheckpoint } from './graphPageCheckpoint.js';
+import type { GraphPageCheckpoint } from './graphPageCheckpoint.js';
 import { contactUidForGraphContact, DEFAULT_GRAPH_CONTACTS_TARGET, discoverGraphContactFolders, fetchContactsPage, graphContactToVCard } from './graphContacts.js';
 import type { GraphContact, GraphContactFolder } from './graphContacts.js';
 import { ProviderAuthError, graphGrantCoversScope, REQUIRED_GRAPH_CONTACT_WRITE_SCOPE } from '../../providerAuthService.js';
@@ -415,9 +417,17 @@ async function syncGraphContactFolder(input: {
     }
 
     const state = await withTransaction(client => readSyncState(client, syncStateId));
+    let checkpoint = parseGraphPageCheckpoint(state?.pageCheckpoint);
     let cursor = state?.cursor ?? null;
-    let fullSync = cursor === null;
-    let nextLink: string | null = null;
+    // A checkpoint written before baselineStartedAt existed cannot safely support
+    // destructive reconciliation. Restart that baseline instead of guessing.
+    if (checkpoint?.fullSync && checkpoint.baselineStartedAt === null) checkpoint = null;
+    const resumedFromCheckpoint = checkpoint !== null;
+    let fullSync = checkpoint?.fullSync ?? cursor === null;
+    let nextLink: string | null = checkpoint?.nextLink ?? null;
+    let baselineStartedAt: string | null = fullSync
+      ? (checkpoint?.baselineStartedAt ?? await graphDatabaseNowIso())
+      : null;
     let deltaLink: string | null = null;
     // Only a baseline needs the seen-set: a delta reports deletions explicitly.
     const seen = new Set<string>();
@@ -432,17 +442,26 @@ async function syncGraphContactFolder(input: {
           nextLink, deltaLink: nextLink ? null : cursor, top: PAGE_SIZE,
         });
       } catch (caught) {
-        // The delta token expired: rebuild from a baseline instead of failing.
-        if (caught instanceof GraphApiError && caught.code === 'INVALID_SYNC_CURSOR' && cursor) {
+        // The delta token expired: rebuild from a baseline instead of failing. The rejected
+        // continuation is cleared durably first, so a restart cannot resume it for ever.
+        if (caught instanceof GraphApiError && caught.code === 'INVALID_SYNC_CURSOR' && (cursor || nextLink)) {
           cursor = null;
           nextLink = null;
           fullSync = true;
+          baselineStartedAt = await graphDatabaseNowIso();
           seen.clear();
+          const resetSaved = await withTransaction(client => commitSyncCheckpoint(client, {
+            syncStateId,
+            generation: lease.generation,
+            cursor: null,
+            clearPageCheckpoint: true,
+            lastErrorCode: null,
+          }));
+          if (!resetSaved) throw new SyncLeaseLostError();
           continue;
         }
         throw caught;
       }
-      if (page === 0 && cursor === null) fullSync = true;
       const applied = await withAddressBookCollectionSyncFence({ ...input, remoteAddressBookId: folder.id }, { syncStateId, generation: lease.generation, run: client => applyGraphContactsPage(client, context, fetched.contacts, seen) });
       totals.created += applied.created;
       totals.updated += applied.updated;
@@ -452,18 +471,30 @@ async function syncGraphContactFolder(input: {
       if (fetched.deltaLink) deltaLink = fetched.deltaLink;
       nextLink = fetched.nextLink;
       if (!nextLink) { complete = true; break; }
+      const continuation = nextLink;
+
+      // Persist the continuation only after the page it follows was applied.
+      const checkpointSaved = await withTransaction(client => commitSyncCheckpoint(client, {
+        syncStateId,
+        generation: lease.generation,
+        pageCheckpoint: JSON.stringify({ nextLink: continuation, fullSync, baselineStartedAt } satisfies GraphPageCheckpoint),
+        lastErrorCode: null,
+      }));
+      if (!checkpointSaved) throw new SyncLeaseLostError();
     }
 
     if (!complete) {
       // The page cap was reached before the delta ended. Reconciling deletions against a prefix would remove
       // contacts that were merely not read yet, and storing a cursor would skip the rest for ever (SYNC-04). The
-      // stored cursor is left as it is and the run does not claim a successful synchronisation.
+      // stored cursor is left as it is and the run does not claim a successful synchronisation; the page
+      // checkpoint is what lets the next run continue rather than start over.
       await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
       return { addressBookId: ensured.addressBookId, ...totals, fullSync, cursor, incomplete: true, disabled: false };
     }
 
-    if (fullSync) {
-      // A baseline lists everything that still exists, so anything else is gone.
+    if (fullSync && !resumedFromCheckpoint) {
+      // A baseline lists everything that still exists, so anything else is gone. A resumed baseline is not
+      // reconciled: its earlier pages are not in `seen`, so they would look deleted.
       const removed = await withAddressBookCollectionSyncFence({ ...input, remoteAddressBookId: folder.id }, { syncStateId, generation: lease.generation, run: client => reconcileGraphContacts(client, context, seen) });
       totals.deleted += removed;
     }

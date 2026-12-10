@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  fetchMailFolderDeltaPage,
   fetchMailFolderSnapshot,
   fetchMailFolders,
   fetchGraphMessageLocation,
@@ -183,35 +184,87 @@ describe('reading the folder tree from Graph', () => {
 });
 
 describe('resolving well-known folder aliases to real ids', () => {
-  const aliasOf = (url: string) => new URL(url).pathname.split('/').pop() ?? '';
+  const batchRequests = (init?: RequestInit) =>
+    (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+  const aliasOf = (url: string) => /\/me\/mailFolders\/([^/?]+)/.exec(url)?.[1] ?? '';
 
-  it('resolves every alias through a v1.0 path segment and maps it to the returned id', async () => {
+  it('resolves every alias through one v1.0 JSON batch and maps it to the returned id', async () => {
     const urls: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const batches: Array<Array<{ id: string; url: string }>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       urls.push(String(url));
-      return jsonResponse({ id: `id-${aliasOf(String(url))}` });
+      const requests = batchRequests(init);
+      batches.push(requests);
+      return jsonResponse({
+        responses: requests.map(request => ({ id: request.id, status: 200, body: { id: `id-${aliasOf(request.url)}` } })),
+      });
     }));
     const byId = await fetchWellKnownFolderIds(OPTIONS);
     expect(byId.get('id-inbox')).toBe('inbox');
     expect(byId.get('id-sentitems')).toBe('sentitems');
     expect(byId.get('id-deleteditems')).toBe('deleteditems');
-    expect(urls.every(url => url.includes('/me/mailFolders/'))).toBe(true);
+    // One round trip for the whole role map, not eight.
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain('/$batch');
+    expect(batches[0]).toHaveLength(8);
+    expect(batches[0]!.every(request => request.url.includes('/me/mailFolders/'))).toBe(true);
     // v1.0 accepts the alias in the path; it does not accept the property in `$select`.
-    expect(urls.every(url => !url.includes('wellKnownName'))).toBe(true);
+    expect(batches[0]!.every(request => !request.url.includes('wellKnownName'))).toBe(true);
   });
 
   it('skips an alias this mailbox does not have, but rethrows any other failure', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (aliasOf(String(url)) === 'archive') return new Response('not found', { status: 404 });
-      return jsonResponse({ id: `id-${aliasOf(String(url))}` });
-    }));
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => jsonResponse({
+      responses: batchRequests(init).map(request =>
+        aliasOf(request.url) === 'archive'
+          ? { id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'no archive' } } }
+          : { id: request.id, status: 200, body: { id: `id-${aliasOf(request.url)}` } }),
+    })));
     const byId = await fetchWellKnownFolderIds(OPTIONS);
     expect(byId.has('id-archive')).toBe(false);
     expect(byId.get('id-inbox')).toBe('inbox');
 
     // A 500 is not "this mailbox has no Inbox": an incomplete role map must not be treated as a complete one.
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('boom', { status: 500 })));
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => jsonResponse({
+      responses: batchRequests(init).map(request => ({ id: request.id, status: 500, body: { error: { code: 'InternalServerError', message: 'boom' } } })),
+    })));
     await expect(fetchWellKnownFolderIds(OPTIONS)).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+  });
+});
+
+describe('reading a folder delta page', () => {
+  it('starts at the delta endpoint with selected fields and a page-size preference', async () => {
+    const urls: string[] = [];
+    const prefers: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      urls.push(String(url));
+      prefers.push(new Headers(init?.headers).get('prefer'));
+      return jsonResponse({ value: [{ id: 'inbox' }], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=1' });
+    }));
+    const page = await fetchMailFolderDeltaPage(OPTIONS);
+    expect(urls[0]).toContain('/me/mailFolders/delta');
+    expect(urls[0]).toContain('select=');
+    expect(prefers[0]).toContain('odata.maxpagesize=100');
+    expect(page.folders).toEqual([{ id: 'inbox' }]);
+    expect(page.deltaLink).toContain('$deltatoken=1');
+  });
+
+  it('follows the opaque continuation and the stored cursor as-is', async () => {
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      seen.push(String(url));
+      return jsonResponse({ value: [] });
+    }));
+    await fetchMailFolderDeltaPage(OPTIONS, { nextLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$skiptoken=2' });
+    await fetchMailFolderDeltaPage(OPTIONS, { deltaLink: 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=stored' });
+    expect(seen).toEqual([
+      'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$skiptoken=2',
+      'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=stored',
+    ]);
+  });
+
+  it('rejects a malformed delta page instead of treating it as an empty one', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ value: [{ displayName: 'no id' }] })));
+    await expect(fetchMailFolderDeltaPage(OPTIONS)).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
   });
 });
 

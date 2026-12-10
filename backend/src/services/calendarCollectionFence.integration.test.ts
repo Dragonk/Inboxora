@@ -158,7 +158,17 @@ suite('calendar collection lifecycle fences (real PostgreSQL)', { timeout: 30_00
     });
     it.each([false, true])('rejects in-flight projection/checkpoint after a confirmed fence (empty page: %s)', async emptyPage => {
       const f = await fixture(provider); let calls = 0;
-      const fetchImpl = async () => {
+      const fetchImpl = async (input: string, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (provider === 'microsoft' && url.pathname.endsWith('/$batch')) {
+          const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string }> }).requests;
+          return json({
+            responses: requests.map(request => ({
+              id: request.id, status: 200,
+              body: { id: 'event', subject: 'Late event', start: { dateTime: '2026-01-01T09:00:00', timeZone: 'UTC' }, end: { dateTime: '2026-01-01T10:00:00', timeZone: 'UTC' } },
+            })),
+          });
+        }
         if (++calls === 1) return json(discovery(f));
         await fence(f);
         return json(provider === 'google'

@@ -1276,3 +1276,76 @@ offscreen row still works.
   unchanged, as do the full frontend suite, TypeScript, ESLint, the production
   build and the mail Playwright specs (`e2e/mail-*.spec.ts`) on
   chromium-desktop.
+
+## Microsoft Graph calendar and folder sync batching
+
+The 2026-12 Microsoft Graph performance audit's remaining findings are fixed
+without changing what a sync stores or which cursor it trusts.
+
+- **Calendar expansion (`CG3`).** The beta event delta answers a reduced
+  resource, so every changed event used to be read back with its own sequential
+  HTTP GET. The expansion now uses Graph JSON `$batch` (at most 20 sub-requests
+  per call): a 100-event page costs 5 round trips instead of 100. Sub-responses
+  are matched back by id, so event identity and page order are preserved. A
+  sub-request that answers `404`/`410` becomes the deletion tombstone the
+  projection already handles (a sub-request's `410` is never mistaken for an
+  expired delta cursor); throttling, auth or server failures still raise a typed
+  provider error, so the cursor cannot advance past an event that was not read.
+- **Calendar page transaction (`CG5`).** One delta page of event groups is now
+  applied in **one** fenced transaction with a `SAVEPOINT` per group, instead of
+  one transaction (collection lock, lease fence and projection statements) per
+  group. A bad event rolls back only to its savepoint; the page's other groups
+  are kept, and the run fails before the cursor moves.
+- **Durable page checkpoints (`CG9`).** Calendar and contacts deltas persist
+  `{nextLink, fullSync, baselineStartedAt}` in `sync_states.page_checkpoint`
+  after every applied page, exactly like Graph mail. A restart follows the
+  stored continuation instead of re-reading the delta from the start, and the
+  sync cursor is still committed only after the last page. An expired
+  continuation is cleared durably before a baseline, so a restart cannot restore
+  it for ever.
+- **Folder sync (`CG6`/`CG7`).** The eight well-known folder aliases are
+  resolved in one `$batch` per connection instead of eight GETs per account;
+  folder discovery reads `/me/mailFolders/delta` from a stored cursor and walks
+  the whole tree only when the delta shows a structural change (new, renamed,
+  moved or deleted folder), while counts-only changes update the counters in
+  place. INBOX, Sent and Drafts are projected (and their messages synced) first
+  instead of following an opaque provider-id order.
+
+### Operator impact
+
+- No migration and no configuration change. Existing connections pick the new
+  behaviour up on their next scheduled or manual sync; the stored folder delta
+  cursor starts from a baseline on the first run after the upgrade.
+
+### Known safe limitations
+
+- A baseline that is resumed from a page checkpoint is not reconciled at the
+  end: the ids of the pages read before the restart are not in memory, so
+  absence from the resumed part is not deletion evidence. A later complete
+  rebuild reconciles them; nothing is deleted on a guess.
+- The folder delta fast path trusts Graph's `@removed` entries for deletions. A
+  mailbox whose delta never reports a removal keeps the folder until a
+  structural change triggers the authoritative tree snapshot.
+- Page size and batch size are fixed caps (100 and 20); a very large calendar
+  page is still split into several batch calls.
+
+### Validation
+
+- `graphCalendar.test.ts` proves a >20-event page is expanded in order in two
+  batches (20 + 5) with every id and subject preserved, that a 404 sub-request
+  becomes a tombstone while a 429 keeps its typed retryable error, and that a
+  failed expansion is not a deletion.
+- `graphCalendarSync.integration.test.ts` (PostgreSQL 16) proves a 25-event
+  page is stored completely, a failed sub-request stores nothing and leaves the
+  cursor and checkpoint empty, a capped run resumes from its checkpoint without
+  re-reading page 1, and a savepoint failure keeps the page's earlier and later
+  groups in one transaction.
+- `graphContactsSync.integration.test.ts` proves a capped contacts delta
+  resumes from its checkpoint, does not re-request page 1 and commits the delta
+  cursor only at the end.
+- `graphMail.test.ts` and `graphMailSync.integration.test.ts` prove the role map
+  is one batch request, a counts-only folder delta does not walk the tree, the
+  role map is resolved once for a connection with several accounts, INBOX sorts
+  first, and a deleted folder is still reconciled by the snapshot.
+- Backend `tsc --noEmit`, ESLint on the touched files and the full backend suite
+  (451 files, 5,605 tests passed, 61 skipped) against PostgreSQL 16 pass.

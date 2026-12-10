@@ -15,6 +15,8 @@ import {
 } from '../../syncCoordinator.js';
 import { GraphApiError } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
+import { graphDatabaseNowIso, parseGraphPageCheckpoint } from './graphPageCheckpoint.js';
+import type { GraphPageCheckpoint } from './graphPageCheckpoint.js';
 import {
   buildGraphSeriesICalendar,
   fetchGraphCalendarEventsPage,
@@ -178,6 +180,41 @@ export async function applyGraphEventGroup(client: PoolClient, context: ApplyCon
   return applyProviderCalendarEventGroup(client, context, remoteId, group, GRAPH_PROJECTION);
 }
 
+/**
+ * Apply one page of master groups inside one already-fenced transaction, each group under its own
+ * SAVEPOINT.
+ *
+ * A page used to open one transaction per group (the collection lock, the lease fence and a handful of
+ * projection statements each). One transaction for the page keeps the same fencing and ordering while a
+ * single bad event only rolls back to its own savepoint: the rest of the page is still applied, and the
+ * caller can then refuse to advance the cursor because the page was not fully read.
+ */
+export async function applyGraphEventGroupsPage(
+  client: PoolClient,
+  context: ApplyContext,
+  groups: ReadonlyMap<string, { master: GraphEvent | null; overrides: GraphEvent[] }>,
+  apply: typeof applyGraphEventGroup = applyGraphEventGroup,
+): Promise<{
+  created: number; updated: number; deleted: number; skipped: number;
+  failures: Array<{ remoteId: string; error: unknown }>;
+}> {
+  const totals = {
+    created: 0, updated: 0, deleted: 0, skipped: 0,
+    failures: [] as Array<{ remoteId: string; error: unknown }>,
+  };
+  let index = 0;
+  for (const [remoteId, group] of groups) {
+    try {
+      const outcome = await withSavepoint(client, `graph_event_${index}`, () => apply(client, context, remoteId, group));
+      totals[outcome] += 1;
+    } catch (error) {
+      totals.failures.push({ remoteId, error });
+    }
+    index += 1;
+  }
+  return totals;
+}
+
 async function listAllCalendars(api: GraphApiOptions, heartbeat: () => Promise<void>, maxPages = MAX_PAGES): Promise<GraphCalendar[]> {
   const calendars: GraphCalendar[] = [];
   let link: string | null = null;
@@ -216,67 +253,119 @@ async function syncCollection(api: GraphApiOptions, collection: CalendarCollecti
   const totals = { created: 0, updated: 0, deleted: 0, skipped: 0, fullSync: false };
   try {
     const state = await withTransaction(client => readSyncState(client, syncStateId));
+    let checkpoint = parseGraphPageCheckpoint(state?.pageCheckpoint);
     let cursor = state?.cursor ?? null;
-    totals.fullSync = cursor === null;
-    // A resumed run follows the stored delta link; a first run (or a rebuild) starts from the endpoint.
-    let link: string | null = cursor;
-    let rebuilt = false;
+    // A checkpoint written before baselineStartedAt existed cannot safely support
+    // destructive reconciliation. Restart that baseline instead of guessing.
+    if (checkpoint?.fullSync && checkpoint.baselineStartedAt === null) checkpoint = null;
+    const resumedFromCheckpoint = checkpoint !== null;
+    let fullSync = checkpoint?.fullSync ?? cursor === null;
+    totals.fullSync = fullSync;
+    // The continuation is followed first; the stored delta link is only the start of a run that has
+    // no page checkpoint. Nothing here lets the cursor pass an unapplied page: it is committed at the end.
+    let link: string | null = checkpoint?.nextLink ?? null;
+    let baselineStartedAt: string | null = fullSync
+      ? (checkpoint?.baselineStartedAt ?? await graphDatabaseNowIso())
+      : null;
+    // Only a complete baseline read in one run may reconcile: after a resume, the
+    // earlier pages' ids are not in this set and absence would not be deletion evidence.
+    const seen = new Set<string>();
     let complete = false;
-    const events: GraphEvent[] = [];
 
     for (let page = 0; page < (maxPages ?? MAX_PAGES); page++) {
       let fetched;
       try {
-        // A resumed run starts from the stored delta link; a first run starts from the endpoint.
-        fetched = await fetchGraphCalendarEventsPage(api, collection.remoteId, { link, pageSize: PAGE_SIZE });
+        // A resumed run starts from the stored continuation; a first run starts from the delta link.
+        fetched = await fetchGraphCalendarEventsPage(api, collection.remoteId, { link: link ?? cursor, pageSize: PAGE_SIZE });
       } catch (caught) {
         // A delta link Graph rejects (410, or a cursor it no longer honours) means the history is gone:
-        // reconcile the whole calendar from a fresh baseline instead of trusting a partial batch.
+        // reconcile the whole calendar from a fresh baseline instead of trusting a partial batch. The
+        // rejected continuation is cleared durably first, so a restart cannot restore it for ever.
         if (caught instanceof GraphApiError && caught.code === 'INVALID_SYNC_CURSOR' && (link ?? cursor)) {
-          link = null;
           cursor = null;
-          events.length = 0;
+          link = null;
+          fullSync = true;
           totals.fullSync = true;
-          rebuilt = true;
+          baselineStartedAt = await graphDatabaseNowIso();
+          seen.clear();
+          const resetSaved = await withTransaction(client => commitSyncCheckpoint(client, {
+            syncStateId,
+            generation: lease.generation,
+            cursor: null,
+            clearPageCheckpoint: true,
+            lastErrorCode: null,
+          }));
+          if (!resetSaved) throw new SyncLeaseLostError();
           continue;
         }
         throw caught;
       }
-      events.push(...fetched.events);
+      const groups = groupGraphEvents(fetched.events);
+      for (const remoteId of groups.keys()) seen.add(remoteId);
+      const applyContext: ApplyContext = {
+        ...context,
+        collectionId: collection.id,
+        remoteCalendarId: collection.remoteId,
+        calendarId: collection.localCalendarId,
+      };
+      // One fenced transaction for the whole page, a SAVEPOINT per group: a bad event is isolated
+      // instead of discarding the page's good work.
+      const applied = await withCalendarCollectionSyncFence(collectionIdentity, {
+        syncStateId,
+        generation: lease.generation,
+        run: client => applyGraphEventGroupsPage(client, applyContext, groups),
+      });
+      totals.created += applied.created;
+      totals.updated += applied.updated;
+      totals.deleted += applied.deleted;
+      totals.skipped += applied.skipped;
+      if (applied.failures.length) {
+        for (const failure of applied.failures.slice(1)) {
+          console.warn(`Microsoft Graph calendar: event ${failure.remoteId} could not be applied:`, failure.error instanceof Error ? failure.error.message : failure.error);
+        }
+        // The page was only partially applied, so the run must not claim success and the cursor
+        // must not move. The next run re-reads this page from the previous checkpoint.
+        throw applied.failures[0]!.error;
+      }
       if (fetched.deltaLink) cursor = fetched.deltaLink;
       link = fetched.nextLink;
       if (!link) { complete = true; break; }
-    }
+      const nextLink = link;
 
-    const applyContext: ApplyContext = {
-      ...context,
-      collectionId: collection.id,
-      remoteCalendarId: collection.remoteId,
-      calendarId: collection.localCalendarId,
-    };
-    const groups = groupGraphEvents(events);
-    for (const [remoteId, group] of groups) {
-      const applied = await withCalendarCollectionSyncFence(collectionIdentity, { syncStateId, generation: lease.generation, run: client => applyGraphEventGroup(client, applyContext, remoteId, group) });
-      totals[applied] += 1;
-    }
-    // A rebuild read a complete baseline, so anything it does not mention was deleted at the provider
-    // while the cursor was unusable. An incremental batch must never be reconciled this way: there,
-    // omission means "unchanged". A capped run read only a prefix, so it must not reconcile either (SYNC-04).
-    if (rebuilt && complete) {
-      const removed = await withCalendarCollectionSyncFence(collectionIdentity, { syncStateId, generation: lease.generation, run: client => reconcileProviderCalendarCollection(
-        client, { userId: context.userId, collectionId: collection.id }, new Set(groups.keys()),
-      ) });
-      totals.deleted += removed;
+      // Persist the continuation only after the page it follows was applied.
+      const checkpointSaved = await withTransaction(client => commitSyncCheckpoint(client, {
+        syncStateId,
+        generation: lease.generation,
+        pageCheckpoint: JSON.stringify({ nextLink, fullSync, baselineStartedAt } satisfies GraphPageCheckpoint),
+        lastErrorCode: null,
+      }));
+      if (!checkpointSaved) throw new SyncLeaseLostError();
     }
 
     if (!complete) {
       // The page cap was reached before the end. Leave the stored cursor untouched — it still points at the
-      // start of this batch — and do not claim a successful synchronisation; the next run re-reads and finishes.
+      // start of this batch — and do not claim a successful synchronisation; the next run resumes from the
+      // page checkpoint and finishes.
       await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
       return { ...totals, incomplete: true };
     }
 
-    // The cursor advances only after every group was applied, so a crash mid-run re-reads from the
+    // A rebuild read a complete baseline, so anything it does not mention was deleted at the provider
+    // while the cursor was unusable. An incremental batch must never be reconciled this way: there,
+    // omission means "unchanged". A resumed baseline is not reconciled either: its earlier pages are
+    // not in `seen`, so they would look deleted (the next complete rebuild repairs them).
+    if (fullSync && !resumedFromCheckpoint) {
+      const removed = await withCalendarCollectionSyncFence(collectionIdentity, {
+        syncStateId,
+        generation: lease.generation,
+        run: client => reconcileProviderCalendarCollection(
+          client, { userId: context.userId, collectionId: collection.id }, new Set(seen),
+        ),
+      });
+      totals.deleted += removed;
+    }
+
+    // The cursor advances only after every page was applied, so a crash mid-run re-reads from the
     // previous link instead of skipping changes.
     const committed = await withTransaction(async client => {
       await assertCalendarCollectionPresent(client, collectionIdentity);

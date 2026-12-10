@@ -2,6 +2,7 @@ import { deferMailFlagReadback } from '../../mailFlagState.js';
 import { publishMailStateChanged } from '../../mailStateEvents.js';
 import type { PoolClient } from 'pg';
 import { graphDeltaFields } from './graphDeltaFields.js';
+import { graphDatabaseNowIso, parseGraphPageCheckpoint } from './graphPageCheckpoint.js';
 import { lockGraphMailWrites, admitGraphDeltaLocation, prepareGraphDeltaPage, readGraphLocationSnapshots } from './graphMailContinuity.js';
 import type { GraphLocationChecks } from './graphMailContinuity.js';
 import { query, withTransaction } from '../../db.js';
@@ -24,14 +25,17 @@ import { GraphApiError, graphGet, graphUrl } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
 import {
   GRAPH_MESSAGE_SELECT,
+  compareGraphFoldersForSync,
+  fetchMailFolderDeltaPage,
   fetchMailFolderSnapshot,
   fetchWellKnownFolderIds,
   fetchMessagesDeltaPage,
   graphFolderPathMap,
+  localFolderForGraphFolder,
   localMessageForGraphMessage,
   providerUidForGraphMessage,
 } from './graphMail.js';
-import type { GraphMessage, LocalGraphMessage, LocalMailFolder } from './graphMail.js';
+import type { GraphMailFolder, GraphMailFolderSnapshot, GraphMessage, LocalGraphMessage, LocalMailFolder } from './graphMail.js';
 import { applyIngestRulesToRows } from '../../providerIngestRules.js';
 import { scheduleProviderMailNotifications } from '../../providerMailNotifications.js';
 import { persistConversationCopiesForRows } from '../../conversationRowIngest.js';
@@ -53,10 +57,12 @@ import type { FetchLike } from '../../providerAuthService.js';
  * later message sync has somewhere to put its cursor and a rename is recognised as
  * a rename.
  *
- * A folder listing is a full snapshot rather than a delta — Graph's folder delta
- * carries the same five-minute reconciliation caveat as the message one, and a
- * folder tree is small enough that a snapshot is the simpler correct answer. The
- * run still takes the P03 sync lease, so two passes cannot interleave.
+ * A folder sync starts from Graph's folder delta with a stored cursor: the delta is
+ * the cheap steady-state read, and the authoritative tree walk only runs when it
+ * reports a structural change (a new, renamed, moved or removed folder). Counters
+ * are refreshed in place, because message delivery changes them constantly and a
+ * full walk on every tick would be the cost this design removes. The run still
+ * takes the P03 sync lease, so two passes cannot interleave.
  *
  * When a folder's derived path changes, the messages stored under the old path are
  * moved with it. Skipping that would orphan every message in a renamed folder —
@@ -273,6 +279,8 @@ export async function syncGraphMailFolders(input: {
   config?: GraphApiOptions['config'];
   fetchImpl?: FetchLike;
   owner?: string;
+  /** Bound on delta rounds read before falling back to a tree snapshot; injectable for tests. */
+  maxDeltaPages?: number;
 }): Promise<GraphMailFolderSyncResult[]> {
   const resolution = await withTransaction(async client => {
     const accountIds = await listGraphMailAccounts(client, {
@@ -297,11 +305,60 @@ export async function syncGraphMailFolders(input: {
     });
   }
 
+  // One role map for the whole connection: every account of it belongs to the same mailbox owner,
+  // and resolving the eight well-known aliases once (one JSON `$batch`) is the cost we refuse to pay
+  // per account and per tick.
+  const wellKnownById = resolution.accountIds.length > 0
+    ? await fetchWellKnownFolderIds({
+      userId: input.userId,
+      connectionId: input.connectionId,
+      ...(input.config ? { config: input.config } : {}),
+      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+    })
+    : new Map<string, string>();
+
   const results: GraphMailFolderSyncResult[] = [];
   for (const accountId of resolution.accountIds) {
-    results.push(await syncGraphMailFoldersForAccount({ ...input, accountId }));
+    results.push(await syncGraphMailFoldersForAccount({ ...input, accountId, wellKnownById }));
   }
   return results;
+}
+
+/**
+ * Whether a folder-delta entry is a structural change rather than a counter refresh.
+ *
+ * Counts change on every delivered message, so treating any delta entry as "the tree changed" would
+ * walk the whole tree on every tick. A new id, a removal, a rename, a move (the parent's stored path no
+ * longer matches) or an id whose parent is unknown is structural and needs the authoritative snapshot.
+ */
+function graphFolderStructureChanged(
+  folder: GraphMailFolder,
+  localByRemoteId: ReadonlyMap<string, { path: string; name: string }>,
+  wellKnownById: ReadonlyMap<string, string>,
+): boolean {
+  if (folder['@removed']) return true;
+  const local = localByRemoteId.get(folder.id);
+  if (!local) return true;
+  const name = (folder.displayName ?? '').trim() || folder.id;
+  if (local.name !== name) return true;
+  const parentPath = folder.parentFolderId ? localByRemoteId.get(folder.parentFolderId)?.path ?? null : null;
+  if (folder.parentFolderId && parentPath === null) return true;
+  return localFolderForGraphFolder(folder, parentPath, wellKnownById.get(folder.id) ?? null).path !== local.path;
+}
+
+/** Refresh the counts a counts-only delta reported, without walking the tree. */
+async function applyGraphFolderCounts(client: PoolClient, context: FolderContext, folders: readonly GraphMailFolder[]): Promise<void> {
+  for (const folder of folders) {
+    if (folder['@removed']) continue;
+    await client.query(
+      `UPDATE folders f
+          SET total_count = $3, unread_count = $4, updated_at = NOW()
+         FROM integration_collections ic
+        WHERE ic.connection_id = $1 AND ic.account_id = $2 AND ic.kind = 'mail_folder'
+          AND ic.remote_id = $5 AND f.id = ic.local_folder_id`,
+      [context.connectionId, context.accountId, Math.max(0, folder.totalItemCount ?? 0), Math.max(0, folder.unreadItemCount ?? 0), folder.id],
+    );
+  }
 }
 
 /** Discover the folders of one Graph mail account under the P03 sync lease. */
@@ -312,6 +369,10 @@ export async function syncGraphMailFoldersForAccount(input: {
   config?: GraphApiOptions['config'];
   fetchImpl?: FetchLike;
   owner?: string;
+  /** Resolved once per connection by the caller; a standalone pass resolves it itself. */
+  wellKnownById?: ReadonlyMap<string, string>;
+  /** Bound on delta rounds read in one run; injectable for tests. */
+  maxDeltaPages?: number;
 }): Promise<GraphMailFolderSyncResult> {
   const syncStateId = await withTransaction(client => ensureSyncState(client, {
     userId: input.userId,
@@ -352,16 +413,92 @@ export async function syncGraphMailFoldersForAccount(input: {
     // The listing carries no role: `wellKnownName` is a beta-only property and requesting it from v1.0 can fail
     // the whole request (GRAPH-01). Roles come from resolving each well-known alias to its real id instead. The
     // snapshot's completeness decides whether a folder that is absent may be retracted (GRAPH-06).
-    const [snapshot, wellKnownById] = await Promise.all([
-      fetchMailFolderSnapshot(api),
-      fetchWellKnownFolderIds(api),
-    ]);
+    const wellKnownById = input.wellKnownById ?? await fetchWellKnownFolderIds(api);
+    const state = await withTransaction(client => readSyncState(client, syncStateId));
+    let storedCursor = state?.cursor ?? null;
+    let link: string | null = null;
+    let deltaLink: string | null = storedCursor;
+    let baseline = storedCursor === null;
+    let deltaComplete = false;
+    const deltaFolders: GraphMailFolder[] = [];
+
+    // The folder delta is the cheap steady-state read: no entry means no tree walk at all. A rejected
+    // cursor clears durably before the baseline, so a restart cannot restore it for ever.
+    for (let page = 0; page < (input.maxDeltaPages ?? 10); page++) {
+      let fetched;
+      try {
+        fetched = await fetchMailFolderDeltaPage(api, { nextLink: link, deltaLink: link ? null : deltaLink, top: FOLDER_DELTA_PAGE_SIZE });
+      } catch (caught) {
+        if (caught instanceof GraphApiError && caught.code === 'INVALID_SYNC_CURSOR' && deltaLink) {
+          const reset = await withTransaction(client => commitSyncCheckpoint(client, {
+            syncStateId, generation: lease.generation, cursor: null, clearPageCheckpoint: true, lastErrorCode: null,
+          }));
+          if (!reset) throw new SyncLeaseLostError();
+          storedCursor = null;
+          deltaLink = null;
+          link = null;
+          baseline = true;
+          deltaFolders.length = 0;
+          continue;
+        }
+        throw caught;
+      }
+      deltaFolders.push(...fetched.folders);
+      if (fetched.deltaLink) deltaLink = fetched.deltaLink;
+      link = fetched.nextLink;
+      if (!link) { deltaComplete = true; break; }
+    }
+
+    const localRows = await withTransaction(client => client.query<{ remote_id: string; path: string; name: string }>(
+      `SELECT ic.remote_id, f.path, f.name
+         FROM integration_collections ic JOIN folders f ON f.id = ic.local_folder_id
+        WHERE ic.connection_id = $1 AND ic.account_id = $2 AND ic.kind = 'mail_folder'`,
+      [input.connectionId, input.accountId],
+    ));
+    const localByRemoteId = new Map(localRows.rows.map(row => [row.remote_id, { path: row.path, name: row.name }]));
+    const structural = baseline || deltaFolders.some(folder => graphFolderStructureChanged(folder, localByRemoteId, wellKnownById));
+
+    if (deltaComplete && !structural) {
+      // Only counters (or nothing) moved: refresh them in place and store the cursor. The tree walk and
+      // the per-folder link writes are skipped entirely.
+      await withTransaction(client => applyGraphFolderCounts(client, context, deltaFolders));
+      const nextCursor = deltaLink ?? storedCursor;
+      const committed = await withTransaction(async client => {
+        const saved = await commitSyncCheckpoint(client, {
+          syncStateId, generation: lease.generation, cursor: nextCursor, clearPageCheckpoint: true, lastErrorCode: null,
+        });
+        return saved && finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null });
+      });
+      if (!committed) {
+        throw new GraphApiError({
+          code: 'MUTATION_OUTCOME_UNKNOWN',
+          message: 'The sync lease was lost before the folder delta cursor could be stored',
+          status: 409,
+        });
+      }
+      await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
+      return { accountId: input.accountId, folders: localByRemoteId.size, created: 0, updated: 0, renamed: 0, relocatedMessages: 0 };
+    }
+
+    // Structural change (or a first run): read the authoritative tree. The first delta round *is* the
+    // complete folder list, so a baseline that reached its delta link does not need a second walk.
+    let snapshot: GraphMailFolderSnapshot;
+    if (baseline && deltaComplete) {
+      snapshot = { folders: deltaFolders.filter(folder => !folder['@removed']), complete: true };
+    } else {
+      snapshot = await fetchMailFolderSnapshot(api);
+    }
     const mapped = graphFolderPathMap(snapshot.folders, wellKnownById);
-    const applied = await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGraphMailFolders(client, context, mapped, { complete: snapshot.complete }) });
+    // INBOX, Sent and Drafts first, then parents before their children: the folders a user notices
+    // first are projected first instead of following an opaque provider id order.
+    const ordered = new Map([...mapped.entries()].sort((a, b) => compareGraphFoldersForSync(a[1], b[1])));
+    const applied = await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGraphMailFolders(client, context, ordered, { complete: snapshot.complete }) });
+    const cursorToStore = deltaComplete && snapshot.complete ? (deltaLink ?? storedCursor) : storedCursor;
     const committed = await withTransaction(async client => {
       const saved = await commitSyncCheckpoint(client, {
         syncStateId,
         generation: lease.generation,
+        cursor: cursorToStore,
         clearPageCheckpoint: true,
         lastErrorCode: null,
       });
@@ -377,7 +514,7 @@ export async function syncGraphMailFoldersForAccount(input: {
       });
     }
     await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
-    return { accountId: input.accountId, folders: mapped.size, ...applied };
+    return { accountId: input.accountId, folders: ordered.size, ...applied };
   } catch (caught) {
     // `ProviderAuthError` is not a `GraphApiError`, and a token or grant problem is the most common reason a
     // provider sync fails. Classifying it as INTERNAL_ERROR hid the one instruction that helps — reconnect or
@@ -452,54 +589,18 @@ interface MessageContext {
 }
 
 const MESSAGE_MAX_PAGES = 1000;
-
-async function graphDatabaseNowIso(): Promise<string> {
-  const result = await query<{ now: Date }>(
-    'SELECT clock_timestamp() AS now',
-  );
-  const value = result.rows[0]?.now;
-  if (!value) throw new Error('Database did not return a baseline timestamp');
-  return new Date(value).toISOString();
-}
+/** Folder-delta page size preference; the tree walk in the adapter pages at the same size. */
+const FOLDER_DELTA_PAGE_SIZE = 100;
 
 /**
  * Graph message delta is folder-scoped: @removed(reason=deleted) may mean a
  * true deletion or a move out of this folder. Tombstones therefore never
  * authorize an immediate local DELETE. They are persisted for delayed,
  * repeatable reconciliation after the normal folder deltas have run.
+ *
+ * The paging checkpoint itself is shared with the calendar and contacts
+ * deltas (`GraphPageCheckpoint`), so all three resume the same way.
  */
-interface GraphMessagePageCheckpoint {
-  nextLink: string;
-  fullSync: boolean;
-  /**
-   * Wall-clock start of the full baseline.
-   *
-   * Every Graph row observed during the baseline receives synced_at = NOW().
-   * Reconciliation may therefore delete only rows that still pre-date this
-   * watermark. Mail received or refreshed while the historical baseline is
-   * running is protected even if that baseline snapshot did not contain it.
-   */
-  baselineStartedAt: string | null;
-}
-
-/** Parse a durable Graph paging checkpoint, rejecting malformed or legacy-unsafe state. */
-function parseGraphMessagePageCheckpoint(value: string | null | undefined): GraphMessagePageCheckpoint | null {
-  if (!value) return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const checkpoint = parsed as Partial<GraphMessagePageCheckpoint>;
-    if (typeof checkpoint.nextLink !== 'string' || typeof checkpoint.fullSync !== 'boolean') return null;
-    const baselineStartedAt =
-      typeof checkpoint.baselineStartedAt === 'string'
-      && Number.isFinite(Date.parse(checkpoint.baselineStartedAt))
-        ? checkpoint.baselineStartedAt
-        : null;
-    return { nextLink: checkpoint.nextLink, fullSync: checkpoint.fullSync, baselineStartedAt };
-  } catch {
-    return null;
-  }
-}
 
 /** The local-wins window the IMAP path uses, in seconds. */
 const LOCAL_WINS_SECONDS = 30;
@@ -768,7 +869,8 @@ export async function listGraphFolderTargets(client: PoolClient, input: { connec
            ic.account_id = $2
            OR (ic.account_id IS NULL AND f.account_id = $2)
          )
-      ORDER BY ic.remote_id`,
+      ORDER BY CASE f.path WHEN 'INBOX' THEN 0 WHEN 'Sent' THEN 1 WHEN 'Drafts' THEN 2 ELSE 3 END,
+               f.path`,
     [input.connectionId, input.accountId],
   );
   return result.rows.map(row => ({ collectionId: row.collection_id, remoteId: row.remote_id, folderPath: row.path }));
@@ -1052,7 +1154,7 @@ export async function syncGraphMailMessagesForFolder(input: {
 
   try {
     const state = await withTransaction(client => readSyncState(client, syncStateId));
-    let checkpoint = parseGraphMessagePageCheckpoint(state?.pageCheckpoint);
+    let checkpoint = parseGraphPageCheckpoint(state?.pageCheckpoint);
     let cursor = state?.cursor ?? null;
 
     // A checkpoint written before baselineStartedAt existed cannot safely support

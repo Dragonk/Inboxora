@@ -49,10 +49,12 @@ vi.mock('../../syncCoordinator.js', () => ({
 }));
 vi.mock('./graphMail.js', () => ({
   GRAPH_MESSAGE_SELECT: '',
+  fetchMailFolderDeltaPage: vi.fn(),
   fetchMailFolderSnapshot: vi.fn(),
   fetchWellKnownFolderIds: vi.fn(),
   fetchMessagesDeltaPage: mocks.fetchMessagesDeltaPage,
   graphFolderPathMap: vi.fn(),
+  localFolderForGraphFolder: vi.fn(),
   localMessageForGraphMessage: vi.fn(),
   providerUidForGraphMessage: vi.fn(),
 }));
