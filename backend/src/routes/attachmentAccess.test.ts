@@ -4,13 +4,13 @@ import express from 'express';
 import session from 'express-session';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-const mocks = vi.hoisted(() => ({ query: vi.fn(), fetchAttachment: vi.fn(), scan: vi.fn() }));
+const mocks = vi.hoisted(() => ({ query: vi.fn(), consumeAttachment: vi.fn(), scan: vi.fn() }));
 vi.mock('../services/db.js', () => ({ query: mocks.query, withTransaction: vi.fn() }));
 vi.mock('../services/redis.js', () => ({ redisClient: {} }));
-vi.mock('../index.js', () => ({ imapManager: { fetchAttachment: mocks.fetchAttachment } }));
+vi.mock('../index.js', () => ({ imapManager: { consumeAttachment: mocks.consumeAttachment } }));
 vi.mock('../services/attachments/scan.js', async importOriginal => {
   const original = await importOriginal<typeof import('../services/attachments/scan.js')>();
-  return { ...original, approveAttachmentPreview: mocks.scan };
+  return { ...original, approveAttachmentPreview: mocks.scan, approveAttachmentFilePreview: mocks.scan };
 });
 import mail from './mail.js';
 import scheduled from './scheduledMail.js';
@@ -21,7 +21,11 @@ const payload = Buffer.from('Private attachment fixture');
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.scan.mockResolvedValue(true); mocks.fetchAttachment.mockResolvedValue(payload);
+  mocks.scan.mockResolvedValue(true);
+  mocks.consumeAttachment.mockImplementation(async (_account, _uid, _folder, _part, _maxBytes, consume: (chunks: AsyncIterable<Buffer>) => Promise<void>) => {
+    async function* chunks() { yield payload; }
+    return consume(chunks());
+  });
   mocks.query.mockImplementation(async (sql: string, values: unknown[]) => {
     if (sql.includes('SELECT id FROM users')) return { rows: ['owner', 'other'].includes(String(values[0])) ? [{ id: values[0] }] : [] };
     if (sql.includes('FROM messages m') && sql.includes('a.user_id = $2')) return { rows: values[0] === messageId && values[1] === 'owner' ? [{ id: messageId, account_id: accountId, uid: 1, folder: 'INBOX', attachments: [{ part: '1', filename: 'private.txt', type: 'text/plain', size: payload.length }] }] : [] };
@@ -47,7 +51,7 @@ describe('attachment links never grant access by themselves', () => {
         expect(await response.text()).not.toContain(payload.toString());
       }
     }
-    expect(mocks.fetchAttachment).not.toHaveBeenCalled(); expect(mocks.scan).not.toHaveBeenCalled();
+    expect(mocks.consumeAttachment).not.toHaveBeenCalled(); expect(mocks.scan).not.toHaveBeenCalled();
   }));
   it('authorizes the displayed physical copy and exact queue revision', async () => serverFor(async origin => {
     const headers = { 'X-Test-Identity': 'owner', 'X-Requested-With': 'MailFlow' };
@@ -65,7 +69,7 @@ describe('attachment links never grant access by themselves', () => {
 });
 
 it('rejects an actual-byte read overflow before previewing or scanning', async () => serverFor(async origin => {
-  mocks.fetchAttachment.mockRejectedValue(new AttachmentReadLimitError());
+  mocks.consumeAttachment.mockRejectedValue(new AttachmentReadLimitError());
   const response = await fetch(`${origin}/api/mail/messages/${messageId}/attachments/1?preview=1`, {
     headers: { 'X-Test-Identity': 'owner', 'X-Requested-With': 'MailFlow' },
   });

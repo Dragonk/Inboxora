@@ -1,6 +1,6 @@
 import { imapSearchQuery } from './mailSearchRemoteQuery.js';
 import type { RemoteSearchInput, RemoteSearchResult } from './mailSearchRemote.js';
-import { readImapAttachment, AttachmentReadLimitError, AttachmentByteBudget, ATTACHMENT_READ_BYTES, ATTACHMENT_BATCH_BYTES } from './attachmentRead.js';
+import { readImapAttachment, streamImapAttachment, AttachmentReadLimitError, AttachmentByteBudget, ATTACHMENT_READ_BYTES, ATTACHMENT_BATCH_BYTES } from './attachmentRead.js';
 import { assertImapAccount, assertCurrentImapAccount, isImapAccount, isImapAccountChanged, readCurrentImapAccount, IMAP_TRANSPORT_GUARD } from './imapTransportGuard.js';
 import { prefetchVisibleBodies, readNativePrefetchBody } from './mailBodyPrefetch.js';
 import { ImapFlow } from 'imapflow';
@@ -5371,6 +5371,23 @@ export class ImapManager {
           if (message.bodyStructure) walkStructure(message.bodyStructure, structure);
           return attachmentTransferEncoding(structure, partNum);
         }, maxBytes === undefined ? {} : { maxBytes });
+      } finally { lock.release(); }
+    });
+  }
+
+  /** Stream one attachment to a consumer under the mailbox lock. The consumer
+   * decides whether to forward each chunk, write it to a file or scan it; nothing
+   * here retains the whole part. */
+  async consumeAttachment<T>(account: EmailAccountRow, uid: number | string, folder: string, partNum: string,
+    maxBytes: number, consume: (chunks: AsyncIterable<Buffer>) => Promise<T>): Promise<T> {
+    return withFreshClient(account, async client => {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        return await consume(streamImapAttachment(client, uid, partNum, message => {
+          const structure: { textParts: BodyPartRef[]; attachments: AttachmentRef[] } = { textParts: [], attachments: [] };
+          if (message.bodyStructure) walkStructure(message.bodyStructure, structure);
+          return attachmentTransferEncoding(structure, partNum);
+        }, { maxBytes }));
       } finally { lock.release(); }
     });
   }

@@ -25,9 +25,18 @@ export async function readProcessingInput(req: Request, action: ProcessingAction
     let parser: ReturnType<typeof busboy>;
     try { parser = busboy({ headers: req.headers, limits: { fileSize: FILE_LIMIT, files: 1, fields: 6, fieldSize: 1024, parts: 7, headerPairs: 100 } }); }
     catch { reject(new AttachmentProcessingError('INVALID_INPUT')); return; }
-    const fields = new Map<string, string>(); const chunks: Buffer[] = []; let size = 0; let files = 0; let failed = false;
+    const fields = new Map<string, string>();
+    // Pre-size one buffer from the declared request length when possible: the
+    // file is written into it directly instead of retaining a chunk array and
+    // copying everything once more with Buffer.concat at the end.
+    const declared = Number(req.headers['content-length'] || 0);
+    let target: Buffer | null = declared > 0 && declared <= FILE_LIMIT + 16384 ? Buffer.allocUnsafeSlow(declared) : null;
+    let chunks: Buffer[] = target ? [] : [];
+    let size = 0; let files = 0; let failed = false;
     const fail = (code: AttachmentProcessingError['code']) => {
-      if (failed) return; failed = true; req.unpipe(parser); parser.destroy(); chunks.length = 0; cleanup(); reject(new AttachmentProcessingError(code));
+      if (failed) return; failed = true; req.unpipe(parser); parser.destroy(); chunks.length = 0;
+      if (target) { target.fill(0); target = null; }
+      cleanup(); reject(new AttachmentProcessingError(code));
     };
     const abort = () => fail('CANCELLED');
     let received = 0;
@@ -40,7 +49,18 @@ export async function readProcessingInput(req: Request, action: ProcessingAction
       if (name !== 'file' || files !== 1) { stream.resume(); fail('INVALID_INPUT'); return; }
       stream.on('limit', () => fail('LIMIT'));
       stream.on('error', () => fail('CORRUPT'));
-      stream.on('data', (chunk: Buffer) => { size += chunk.length; if (size > FILE_LIMIT) fail('LIMIT'); else if (!failed) chunks.push(chunk); });
+      stream.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > FILE_LIMIT) { fail('LIMIT'); return; }
+        if (failed) return;
+        if (!target) { chunks.push(chunk); return; }
+        if (size > target.length) {
+          // The declared length lied; grow once by doubling rather than failing.
+          const grown = Buffer.allocUnsafeSlow(Math.min(FILE_LIMIT, Math.max(target.length * 2, size)));
+          target.copy(grown, 0, 0, size - chunk.length); target.fill(0); target = grown;
+        }
+        chunk.copy(target, size - chunk.length);
+      });
     });
     parser.on('field', (name, value, info) => {
       if (info.valueTruncated || !['password', 'index', 'kind', 'entry', 'filename', 'remaining'].includes(name) || fields.has(name)) { fail('INVALID_INPUT'); return; }
@@ -50,11 +70,15 @@ export async function readProcessingInput(req: Request, action: ProcessingAction
     parser.on('error', () => fail('CORRUPT'));
     parser.on('close', () => {
       cleanup(); if (failed) return;
-      if (files !== 1 || !size || (fields.get('password')?.length || 0) > 256) { reject(new AttachmentProcessingError('INVALID_INPUT')); return; }
+      if (files !== 1 || !size || (fields.get('password')?.length || 0) > 256) { if (target) { target.fill(0); target = null; } reject(new AttachmentProcessingError('INVALID_INPUT')); return; }
       const rawIndex = fields.get('index');
-      if (rawIndex !== undefined && !/^(?:0|[1-9]\d{0,2})$/.test(rawIndex)) { reject(new AttachmentProcessingError('INVALID_INPUT')); return; }
+      if (rawIndex !== undefined && !/^(?:0|[1-9]\d{0,2})$/.test(rawIndex)) { if (target) { target.fill(0); target = null; } reject(new AttachmentProcessingError('INVALID_INPUT')); return; }
       const index = rawIndex === undefined ? undefined : Number(rawIndex);
-      resolve({ action, bytes: Buffer.concat(chunks, size), password: fields.get('password'), kind: fields.get('kind'), entry: fields.get('entry'), filename: fields.get('filename'), remaining: fields.has('remaining') ? Number(fields.get('remaining')) : undefined, index });
+      // One view over the written prefix; the rest of a pre-sized buffer is never read.
+      const transferBuffer = target && target.byteOffset === 0 && target.buffer instanceof ArrayBuffer ? target.buffer : undefined;
+      const bytes = target ? new Uint8Array(target.buffer, target.byteOffset, size) : new Uint8Array(Buffer.concat(chunks, size));
+      chunks.length = 0; target = null;
+      resolve({ action, bytes, ...(transferBuffer ? { transferBuffer } : {}), password: fields.get('password'), kind: fields.get('kind'), entry: fields.get('entry'), filename: fields.get('filename'), remaining: fields.has('remaining') ? Number(fields.get('remaining')) : undefined, index });
     });
     req.pipe(parser);
   });
@@ -97,7 +121,9 @@ export function createAttachmentRouter(dependencies: Dependencies = { admit, pro
         res.status(code === 'LIMIT' ? 413 : code === 'UNSUPPORTED' ? 415 : code === 'WRONG_PASSWORD' || code === 'INFECTED' ? 422 : code === 'SCAN_UNAVAILABLE' || code === 'SCAN_LIMIT' ? 503 : 400).json({ code });
       }
     } finally {
-      input?.bytes.fill(0); if (input) input.password = undefined;
+      // A transferred input is detached in this thread (the worker owns and
+      // zeroes it); only a cloned input is still writable here.
+      if (input) { if (input.bytes.byteLength) input.bytes.fill(0); input.password = undefined; }
       clearTimeout(timer); req.off('aborted', abort); res.off('close', abort); controller.abort(); active--; users.delete(userId);
     }
   });
