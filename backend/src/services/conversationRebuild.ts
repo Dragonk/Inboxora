@@ -1,11 +1,23 @@
 import type { PoolClient } from 'pg';
 import { resolveOwnIdentityAddresses } from './conversationIngestEnvelope.js';
 import { providerIdentityForCopy } from './conversationProviderEnvelope.js';
-import { pool, query } from './db.js';
+import { query, withTransaction } from './db.js';
 import { _upsertConversationCopyWithClient, conversationSerializeKey } from './conversationPersistence.js';
 import type { ConversationCopyInput } from './conversationPersistence.js';
 
 const ALL_ACCOUNTS_SCOPE = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * Rows per rebuild transaction.
+ *
+ * A rebuild races with live ingest, so every batch is a SERIALIZABLE
+ * transaction that may be retried. Keeping it small bounds both the work a
+ * retry repeats and the number of rows a crash can lose; the checkpoint is
+ * committed with the batch, so the job resumes from the last committed row.
+ */
+export const REBUILD_BATCH_MAX = 100;
+/** The background job uses even smaller batches so its checkpoint advances more often. */
+export const REBUILD_JOB_BATCH = 25;
 
 function scopeId(accountId: string) {
   return accountId || ALL_ACCOUNTS_SCOPE;
@@ -16,6 +28,20 @@ function scopeId(accountId: string) {
  * owning account, so the message id and the non-null account_id are both present.
  */
 type RebuildMessageRow = ConversationCopyInput & { id: string; account_id: string };
+
+/** The public resume cursor; `date` is empty when `isNull` orders the NULL-date rows. */
+export interface RebuildCursor {
+  date: string;
+  id: string;
+  isNull: boolean;
+}
+
+function nextCursor(last: RebuildMessageRow | undefined): RebuildCursor | null {
+  if (!last) return null;
+  const raw = last.date;
+  if (raw === null || raw === undefined) return { date: '', id: last.id, isNull: true };
+  return { date: raw instanceof Date ? raw.toISOString() : String(raw), id: last.id, isNull: false };
+}
 
 /**
  * Cursor state for the next batch: either the public caller-supplied cursor
@@ -87,45 +113,117 @@ function ceSnapshotChanged(before: CeSnapshotRow | null, after: CeSnapshotRow | 
   return JSON.stringify(before) !== JSON.stringify(after);
 }
 
-/** True when a thrown value carries PostgreSQL's serialization/deadlock code. */
-function isRetryableWriteError(err: unknown): boolean {
+/** PostgreSQL's code for a write attempted in a READ ONLY transaction. */
+const READ_ONLY_VIOLATION = '25006';
+
+function isReadOnlyViolation(err: unknown): boolean {
   if (err === null || (typeof err !== 'object' && typeof err !== 'function')) return false;
-  if (!('code' in err)) return false;
-  return err.code === '40001' || err.code === '40P01';
+  return 'code' in err && (err as { code?: unknown }).code === READ_ONLY_VIOLATION;
+}
+
+const WRITE_STATEMENT = /^\s*(INSERT|UPDATE|DELETE)\b/i;
+/** Derived-counter refreshes: they cannot change the compared CE snapshot. */
+const AGGREGATE_ONLY_WRITE = [
+  /^\s*UPDATE logical_messages SET updated_at/i,
+  /^\s*UPDATE conversations c SET first_message_at/i,
+];
+/** The one statement that attaches the copy to its logical message and conversation. */
+const MESSAGE_CE_UPDATE = /^\s*UPDATE messages SET logical_message_id = \$1, conversation_id = \$2/;
+
+function fakeWriteResult(sql: string): { rows: unknown[]; rowCount: number } {
+  if (/RETURNING id/i.test(sql)) return { rows: [{ id: 'dry-run' }], rowCount: 1 };
+  return { rows: [], rowCount: 0 };
 }
 
 /**
- * Faithful dry-run: run the EXACT same decision + persistence path as a write,
- * but inside a transaction that is ALWAYS rolled back. Zero persistent writes,
- * zero side effects, but the wouldChange count reflects real conversation/logical/
- * provider/parent state changes — not just "missing IDs".
- *
- * This fixes P1-01: the old dry-run counted only !conversation_id ||
- * !logical_message_id || threading_algorithm_version !== 'conversation-v2',
- * which gave wouldChange=0 for records that were historically over-merged but
- * still carry complete CE IDs.
+ * Faithful dry-run without a write: the EXACT decision + persistence path runs
+ * inside a READ ONLY transaction, one SAVEPOINT per row. PostgreSQL makes a
+ * persistent write impossible; the proxy below answers the derived-counter
+ * writes and the final attachment UPDATE locally (comparing the would-be
+ * snapshot), so the row's CE verdict is still exact instead of "any write".
  */
 async function dryRunBatch(client: PoolClient, rows: RebuildMessageRow[], userId: string) {
   let wouldChange = 0;
   for (const row of rows) {
     const before = await snapshotMessage(client, row);
-    // Do not isolate rows with savepoints: later rows must observe the CE state
-    // produced by earlier rows exactly as they do in a write rebuild. The enclosing
-    // transaction is rolled back by the caller after the complete batch. A failure
-    // aborts the batch instead of being misreported as an ordinary would-change.
-    await _upsertConversationCopyWithClient(client, row, {
-      identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
-      provider: providerIdentityForCopy(row, row),
-      userId,
-      repairExisting: true,
+    await client.query('SAVEPOINT rebuild_dry_run');
+    let decided = false;
+    const tracked = new Proxy(client, {
+      get(target, property, receiver) {
+        if (property !== 'query') return Reflect.get(target, property, receiver);
+        return async (...args: unknown[]) => {
+          const sql = String(args[0] ?? '');
+          const params = (Array.isArray(args[1]) ? args[1] : []) as unknown[];
+          if (decided && WRITE_STATEMENT.test(sql)) return fakeWriteResult(sql);
+          if (MESSAGE_CE_UPDATE.test(sql)) {
+            // Reproduce the snapshot the UPDATE would produce instead of
+            // executing it, so the dry-run verdict matches a real rebuild.
+            const after: CeSnapshotRow = {
+              conversation_id: (params[1] as string | null) ?? null,
+              logical_message_id: (params[0] as string | null) ?? null,
+              canonical_message_id: (params[3] as string | null) ?? null,
+              provider_message_id: (params[4] as string | null) ?? before?.provider_message_id ?? null,
+              provider_thread_id: (params[5] as string | null) ?? before?.provider_thread_id ?? null,
+              threading_reason: (params[7] as string | null) ?? null,
+              threading_confidence: (params[8] as number | null) ?? null,
+              threading_algorithm_version: 'conversation-v2',
+            };
+            if (ceSnapshotChanged(before, after)) wouldChange++;
+            decided = true;
+            return { rows: [{ id: params[9] }], rowCount: 1 };
+          }
+          if (AGGREGATE_ONLY_WRITE.some(pattern => pattern.test(sql))) return { rows: [], rowCount: 0 };
+          // A READ ONLY transaction rejects locking reads too (SELECT ... FOR
+          // UPDATE, SQLSTATE 25006). The dry-run simulation does not need row
+          // locks: it never mutates, and the account serialize lock excludes
+          // live writers. Strip them so the decision path itself stays exact.
+          const forwarded = sql.replace(/\s+FOR\s+UPDATE(\s+OF\s+[A-Za-z_][\w.]*)?/gi, '');
+          try {
+            return await Reflect.apply(target.query as (...queryArgs: unknown[]) => Promise<unknown>, target, [forwarded, ...args.slice(1)]);
+          } catch (err) {
+            if (!isReadOnlyViolation(err) || !WRITE_STATEMENT.test(sql)) throw err;
+            // A CE-relevant write (new logical message/conversation, move,
+            // delete): the snapshot would change and the row cannot continue
+            // once the transaction has rejected the statement.
+            wouldChange++;
+            decided = true;
+            throw err;
+          }
+        };
+      },
     });
-    const after = await snapshotMessage(client, row);
-    if (ceSnapshotChanged(before, after)) wouldChange++;
+    try {
+      await _upsertConversationCopyWithClient(tracked, row, {
+        identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
+        provider: providerIdentityForCopy(row, row),
+        userId,
+        repairExisting: true,
+      });
+    } catch (err) {
+      if (!isReadOnlyViolation(err)) throw err;
+    } finally {
+      await client.query('ROLLBACK TO SAVEPOINT rebuild_dry_run');
+      await client.query('RELEASE SAVEPOINT rebuild_dry_run');
+    }
   }
   return wouldChange;
 }
 
-export async function rebuildConversationCopies({ userId, accountId = null, limit = 100, dryRun = true, force = false, cursor = null }: { userId?: string; accountId?: string | null; limit?: number; dryRun?: boolean; force?: boolean; cursor?: { date: string; id: string; isNull: boolean } | null } = {}) {
+/** Take a transaction-scoped advisory lock without waiting; false when another transaction owns it. */
+async function tryAdvisoryXactLock(client: PoolClient, key: string): Promise<boolean> {
+  const result = await client.query<{ locked: boolean }>(
+    'SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS locked',
+    [key, key + ':2'],
+  );
+  return result.rows[0]?.locked === true;
+}
+
+/** A busy lock is a retryable condition: withTransaction rolls back, releases the client and retries. */
+function lockBusy(key: string) {
+  return Object.assign(new Error(`Conversation rebuild lock is held elsewhere: ${key}`), { code: '55P03' });
+}
+
+export async function rebuildConversationCopies({ userId, accountId = null, limit = 100, dryRun = true, force = false, cursor = null }: { userId?: string; accountId?: string | null; limit?: number; dryRun?: boolean; force?: boolean; cursor?: RebuildCursor | null } = {}) {
   if (!userId) throw new Error('userId is required');
   // Account is the CE identity boundary. Keep the nullable public API as an
   // orchestration convenience, but never process a user-wide message stream.
@@ -150,126 +248,85 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
     aggregate.totalUpdated = aggregate.updated;
     return aggregate;
   }
-  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const safeLimit = Math.min(Math.max(Number(limit) || REBUILD_JOB_BATCH, 1), REBUILD_BATCH_MAX);
   const scope = scopeId(accountId);
-  // P2-04: Use two-int32 advisory lock key to avoid int32 hash collision.
-  // hashtext returns int32 (collision risk); using (hashtext, hashtextextended)
-  // as two separate int32s gives a 64-bit key with negligible collision risk.
-  // P1-01: Use a per-user GLOBAL rebuild lock so ALL-user and account-specific
-  // rebuilds cannot run in parallel on overlapping data. The lock key is
-  // `conversation-rebuild:${userId}` (no scope suffix) — any rebuild for the
-  // same user, regardless of scope, serializes on this lock.
+  // One rebuild lock per user (any scope serializes with every other rebuild of
+  // that user) and the same per-account lock live ingest uses. Both are taken
+  // *inside* the transaction with pg_try_advisory_xact_lock: a contended caller
+  // rolls back, releases its pooled client and retries with jitter instead of
+  // holding a connection while it waits.
   const lockKey = `conversation-rebuild:${userId}`;
   const liveLockKey = conversationSerializeKey(userId, accountId);
-  const client = await pool.connect();
-  // A client whose ROLLBACK failed is still inside a transaction; it must be
-  // destroyed rather than returned to the pool.
-  let discardClient = false;
-  try {
-    await client.query('SELECT pg_advisory_lock(hashtext($1), hashtext($2))', [lockKey, lockKey + ':2']);
-    // Share the same per-account lock as live ingest. This is intentionally outside
-    // BEGIN so a rebuild that waits does not start SERIALIZABLE with a stale snapshot.
-    await client.query('SELECT pg_advisory_lock(hashtext($1), hashtext($2))', [liveLockKey, liveLockKey + ':2']);
+
+  const outcome = await withTransaction(async client => {
+    if (!(await tryAdvisoryXactLock(client, lockKey))) throw lockBusy(lockKey);
     const result = await client.query(`SELECT * FROM conversation_rebuild_checkpoints WHERE user_id = $1 AND scope_account_id = $2`, [userId, scope]);
-    const checkpoint = result.rows[0] || null;
-    if (!dryRun && checkpoint?.status === 'complete' && !force && !cursor) return { scanned: 0, updated: 0, wouldChange: 0, complete: true, next: null, dryRun: false };
-    const effectiveCheckpoint = cursor || (force ? null : checkpoint);
-    const baseValues = accountId ? [userId, accountId] : [userId];
-    const accountFilter = accountId ? 'AND m.account_id = $2' : '';
+    const checkpoint = (result.rows[0] as RebuildCheckpoint | undefined) || null;
+    if (!dryRun && checkpoint?.status === 'complete' && !force && !cursor) {
+      return { skipped: true as const };
+    }
+    const effectiveCheckpoint: RebuildCheckpoint | null = cursor || (force ? null : checkpoint);
+    const lastSortIsNull = cursor ? cursor.isNull : (force ? null : checkpoint?.last_sort_is_null ?? null);
+    const baseValues = [userId, accountId];
     const scoped = cursorPredicate(baseValues, effectiveCheckpoint);
     const limitParam = scoped.values.length + 1;
-    const rows = await client.query(`
+    const rows = await client.query<RebuildMessageRow>(`
       SELECT m.*, a.user_id, a.email_address, a.imap_host, a.protocol
         FROM messages m
         JOIN email_accounts a ON a.id = m.account_id AND a.user_id = $1
-       WHERE m.is_deleted = false ${accountFilter} ${scoped.sql}
+       WHERE m.is_deleted = false AND m.account_id = $2 ${scoped.sql}
        ORDER BY (m.date IS NULL), m.date ASC, m.id ASC
        LIMIT $${limitParam}
     `, [...scoped.values, safeLimit]);
 
     let updated = 0;
     let wouldChange = 0;
-
     if (dryRun) {
-      // Faithful dry-run: run upsertConversationCopy in a savepoint that is
-      // ALWAYS rolled back. The wouldChange count reflects real CE state
-      // changes (conversation_id, logical_message_id, provider IDs,
-      // threading_reason, threading_confidence, threading_algorithm_version)
-      // computed by the EXACT same decision path as a write.
-      // P1-19: Dry-run must ALWAYS roll back, even if upsert throws.
-      // Use a wrapper that guarantees ROLLBACK in finally, so the client
-      // is never returned to the pool with an open transaction.
-      await client.query('BEGIN');
-      try {
-        wouldChange = await dryRunBatch(client, rows.rows, userId);
-      } finally {
-        // Always ROLLBACK — swallow any rollback error so it doesn't mask
-        // the original exception from dryRunBatch, but discard the client.
-        try { await client.query('ROLLBACK'); } catch { discardClient = true; }
-      }
-    }
-
-    if (!dryRun) {
-      // The whole write batch + checkpoint is one serializable transaction. Retry
-      // PostgreSQL serialization/deadlock failures because rebuild legitimately
-      // races with live ingest and manual actions; never retry a partial batch.
-      const maxWriteRetries = 3;
-      let attempt = 0;
-      while (true) {
-        updated = 0;
-        await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-        try {
-          for (const row of rows.rows) {
-            const before = await snapshotMessage(client, row);
-            await _upsertConversationCopyWithClient(client, row, {
-              identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
-              provider: providerIdentityForCopy(row, row),
-              userId,
-              repairExisting: true,
-            });
-            const after = await snapshotMessage(client, row);
-            if (ceSnapshotChanged(before, after)) updated++;
-          }
-
-          const last = rows.rows.at(-1);
-          const complete = rows.rows.length < safeLimit;
-          await client.query(`
-            INSERT INTO conversation_rebuild_checkpoints
-              (user_id, scope_account_id, last_sort_is_null, last_message_date, last_message_id, status, dry_run, scanned_count, updated_count, diagnostics)
-            VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,$9::jsonb)
-            ON CONFLICT (user_id, scope_account_id) DO UPDATE SET
-              last_sort_is_null = EXCLUDED.last_sort_is_null,
-              last_message_date = EXCLUDED.last_message_date,
-              last_message_id = EXCLUDED.last_message_id,
-              status = EXCLUDED.status,
-              scanned_count = conversation_rebuild_checkpoints.scanned_count + EXCLUDED.scanned_count,
-              updated_count = conversation_rebuild_checkpoints.updated_count + EXCLUDED.updated_count,
-              diagnostics = EXCLUDED.diagnostics,
-              updated_at = NOW()
-          `, [userId, scope, last ? last.date === null : effectiveCheckpoint?.last_sort_is_null ?? null, last?.date || null, last?.id || null, complete ? 'complete' : 'paused', rows.rows.length, updated, JSON.stringify({ limit: safeLimit, complete, force })]);
-          await client.query('COMMIT');
-          break;
-        } catch (err) {
-          await client.query('ROLLBACK').catch(() => { discardClient = true; });
-          if (isRetryableWriteError(err) && attempt < maxWriteRetries) {
-            attempt++;
-            await new Promise(resolve => setTimeout(resolve, 25 * 2 ** (attempt - 1)));
-            continue;
-          }
-          throw err;
-        }
-      }
+      // No checkpoint write, no CE write: the transaction is READ ONLY and the
+      // simulation is rolled back to a savepoint per row.
+      wouldChange = await dryRunBatch(client, rows.rows, userId);
     } else {
-      // dryRun path: no writes, no checkpoint
+      for (const row of rows.rows) {
+        const before = await snapshotMessage(client, row);
+        await _upsertConversationCopyWithClient(client, row, {
+          identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
+          provider: providerIdentityForCopy(row, row),
+          userId,
+          repairExisting: true,
+        });
+        const after = await snapshotMessage(client, row);
+        if (ceSnapshotChanged(before, after)) updated++;
+      }
+
+      const last = rows.rows.at(-1);
+      const complete = rows.rows.length < safeLimit;
+      await client.query(`
+        INSERT INTO conversation_rebuild_checkpoints
+          (user_id, scope_account_id, last_sort_is_null, last_message_date, last_message_id, status, dry_run, scanned_count, updated_count, diagnostics)
+        VALUES ($1,$2,$3,$4,$5,$6,false,$7,$8,$9::jsonb)
+        ON CONFLICT (user_id, scope_account_id) DO UPDATE SET
+          last_sort_is_null = EXCLUDED.last_sort_is_null,
+          last_message_date = EXCLUDED.last_message_date,
+          last_message_id = EXCLUDED.last_message_id,
+          status = EXCLUDED.status,
+          scanned_count = conversation_rebuild_checkpoints.scanned_count + EXCLUDED.scanned_count,
+          updated_count = conversation_rebuild_checkpoints.updated_count + EXCLUDED.updated_count,
+          diagnostics = EXCLUDED.diagnostics,
+          updated_at = NOW()
+      `, [userId, scope, last ? last.date === null : lastSortIsNull, last?.date || null, last?.id || null, complete ? 'complete' : 'paused', rows.rows.length, updated, JSON.stringify({ limit: safeLimit, complete, force })]);
     }
 
     const last = rows.rows.at(-1);
     const complete = rows.rows.length < safeLimit;
+    return { skipped: false as const, scanned: rows.rows.length, updated, wouldChange, complete, next: complete ? null : nextCursor(last) };
+  }, {
+    serializable: !dryRun,
+    readOnly: dryRun,
+    serializeKey: liveLockKey,
+    retries: 3,
+  });
 
-    return { scanned: rows.rows.length, updated, wouldChange: dryRun ? wouldChange : updated, changed: updated, complete, next: complete ? null : { date: last?.date || null, id: last?.id, isNull: last?.date === null }, dryRun, batches: 1, totalScanned: rows.rows.length, totalUpdated: updated };
-  } finally {
-    await client.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [liveLockKey, liveLockKey + ':2']).catch(() => {});
-    await client.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [lockKey, lockKey + ':2']).catch(() => {});
-    client.release(discardClient);
-  }
+  if (outcome.skipped) return { scanned: 0, updated: 0, wouldChange: 0, complete: true, next: null, dryRun: false };
+  const { scanned, updated, wouldChange, complete, next } = outcome;
+  return { scanned, updated, wouldChange: dryRun ? wouldChange : updated, changed: updated, complete, next, dryRun, batches: 1, totalScanned: scanned, totalUpdated: updated };
 }

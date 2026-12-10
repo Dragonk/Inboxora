@@ -665,6 +665,19 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DELETE\s+FROM\s+users/i);
   });
 });
+  it('serializes in-flight mail action claims per message after the current chain', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files.indexOf('0188_mail_action_claims.sql')).toBeGreaterThan(files.indexOf('0186_mail_folder_empty_jobs.sql'));
+    const sql = readFileSync(join(process.cwd(), 'migrations/0188_mail_action_claims.sql'), 'utf8');
+    // The guard is partial: one row per message while a mail action is live.
+    expect(sql).toContain('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS provider_operations_mail_action_inflight_idx');
+    expect(sql).toContain('ON provider_operations (user_id, resource_id)');
+    expect(sql).toContain("operation LIKE 'mail-action:%'");
+    expect(sql).toContain("status IN ('pending', 'in_flight')");
+    // Additive only: no row rewrite and no existing object dropped.
+    expect(sql).not.toMatch(/UPDATE\s+provider_operations|DELETE\s+FROM|DROP\s+/i);
+  });
+
   it('adds a durable, resumable native folder-empty job after the current chain', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0185_provider_sync_hint_mail_scopes.sql') + 1]).toBe('0186_mail_folder_empty_jobs.sql');
