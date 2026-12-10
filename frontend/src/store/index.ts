@@ -36,7 +36,7 @@ import {
   mergeFolderOrder,
   readFolderOrder,
 } from './folderOrder.ts';
-import { removeThreadCacheEntry } from '../utils/threadedArchive.ts';
+import { removeThreadCacheEntry, threadRowsTouchAccounts } from '../utils/threadedArchive.ts';
 import { DEFAULT_CALENDAR_PREFERENCES, normalizeCalendarWorkDays, normalizeCalendarWorkTime } from '../utils/calendarPreferences.ts';
 import { changeLanguage } from '../i18n.ts';
 import { setAuthEpoch } from '../utils/authEpoch.ts';
@@ -48,6 +48,9 @@ let _undoSendPreferenceOperation = 0;
 let _preferencesLoadOperation = 0;
 let _calendarAgendaOperation = 0;
 let _calendarSenderOperation = 0;
+// The custom notification sound can be a multi-megabyte data URL; keep it out of the
+// synchronous store bootstrap and read it once, lazily, when it is actually needed.
+let _customSoundLoaded = false;
 
 interface FavoriteFolderRow { accountId?: string; path: string; name?: string; label?: string; [key: string]: unknown }
 
@@ -186,6 +189,8 @@ export interface StoreState extends AttachmentState {
   notificationSound: string;
   setNotificationSound: (sound: string) => void;
   customSoundDataUrl: string | null;
+  /** Reads the (up to 2 MB) custom sound from localStorage once, on first playback/settings open. */
+  ensureCustomSoundLoaded: () => string | null;
   setCustomSoundDataUrl: (dataUrl: string) => void;
   composing: boolean;
   composeData: ComposeDraft | null;
@@ -291,6 +296,8 @@ export interface StoreState extends AttachmentState {
   threadMessages: Record<string, StoreMessageRow[]>;
   setThreadMessages: (threadId: string, msgs: StoreMessageRow[]) => void;
   clearThreadMessages: (threadId: string) => void;
+  /** Drops every cached thread except keepId (and deep-link stashes) in a single update. */
+  clearThreadMessagesExcept: (keepId: string | null, accountIds?: readonly string[] | null) => void;
   loadingThread: string | null;
   setLoadingThread: (id: string | null) => void;
   themeMode: string;
@@ -890,7 +897,11 @@ export const useStore = create<StoreState>()((set, get) => ({
     const list = projectMailFlagIntents(Array.isArray(msgs) ? msgs : [msgs]);
     if (!list.length) return {};
     invalidateMailListCacheForAccounts(messageAccountScope(state, new Set(list.map(row => row.id)), list));
-    const sort = (arr: StoreMessageRow[]) => [...arr].sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+    // Parse each date once instead of allocating two Date objects per comparison.
+    const sort = (arr: StoreMessageRow[]) => arr
+      .map(row => ({ row, at: new Date(row.date || 0).getTime() }))
+      .sort((a, b) => b.at - a.at)
+      .map(entry => entry.row);
     const missing = missingPhysicalMessages(state.messages, list.filter(row => messageMatchesMailbox(row, state)));
     if (missing.length === 0 && !state.searchQuery.trim()) return {};
     const searchScope = list.filter(row => (!state.selectedAccountId || row.account_id === state.selectedAccountId)
@@ -917,22 +928,25 @@ export const useStore = create<StoreState>()((set, get) => ({
 
   // Unread counts
   unreadCounts: { total: 0, byAccount: {} },
-  setUnreadCounts: (counts: { total: number; byAccount: Record<string, number> }) =>set({ unreadCounts: counts }),
+  setUnreadCounts: (counts: { total: number; byAccount: Record<string, number> }) =>set((state: StoreStateRead) =>
+    sameUnreadCounts(state.unreadCounts, counts) ? state : { unreadCounts: counts }),
   decrementUnread: (accountId: string, count = 1) =>set((state: StoreStateRead) => {
-    const byAccount = { ...state.unreadCounts.byAccount };
-    byAccount[accountId] = Math.max(0, (byAccount[accountId] || 0) - count);
+    const current = state.unreadCounts.byAccount[accountId];
+    const nextAccount = Math.max(0, (current || 0) - count);
     const total = accountAffectsUnifiedInbox(state.accounts, accountId)
       ? Math.max(0, state.unreadCounts.total - count)
       : state.unreadCounts.total;
-    return { unreadCounts: { total, byAccount } };
+    if (current === nextAccount && total === state.unreadCounts.total) return state;
+    return { unreadCounts: { total, byAccount: { ...state.unreadCounts.byAccount, [accountId]: nextAccount } } };
   }),
   incrementUnread: (accountId: string, count = 1) =>set((state: StoreStateRead) => {
-    const byAccount = { ...state.unreadCounts.byAccount };
-    byAccount[accountId] = (byAccount[accountId] || 0) + count;
+    const current = state.unreadCounts.byAccount[accountId];
+    const nextAccount = (current || 0) + count;
     const total = accountAffectsUnifiedInbox(state.accounts, accountId)
       ? state.unreadCounts.total + count
       : state.unreadCounts.total;
-    return { unreadCounts: { total, byAccount } };
+    if (current === nextAccount && total === state.unreadCounts.total) return state;
+    return { unreadCounts: { total, byAccount: { ...state.unreadCounts.byAccount, [accountId]: nextAccount } } };
   }),
 
   // Folders
@@ -1032,8 +1046,16 @@ export const useStore = create<StoreState>()((set, get) => ({
     set({ notificationSound: sound });
     schedulePrefSave({ notificationSound: sound });
   },
-  customSoundDataUrl: localStorage.getItem('mailflow_custom_sound') || null,
+  customSoundDataUrl: null,
+  ensureCustomSoundLoaded: () => {
+    if (_customSoundLoaded) return get().customSoundDataUrl;
+    _customSoundLoaded = true;
+    const dataUrl = localStorage.getItem('mailflow_custom_sound') || null;
+    if (dataUrl) set({ customSoundDataUrl: dataUrl });
+    return dataUrl;
+  },
   setCustomSoundDataUrl: (dataUrl: string) =>{
+    _customSoundLoaded = true;
     if (dataUrl) {
       localStorage.setItem('mailflow_custom_sound', dataUrl);
     } else {
@@ -1372,6 +1394,15 @@ export const useStore = create<StoreState>()((set, get) => ({
   clearThreadMessages: (threadId: string) =>set((state: StoreStateRead) => ({
     threadMessages: removeThreadCacheEntry(state.threadMessages, threadId),
   })),
+  clearThreadMessagesExcept: (keepId: string | null, accountIds?: readonly string[] | null) =>set((state: StoreStateRead) => {
+    const next: Record<string, StoreMessageRow[]> = {};
+    let changed = false;
+    for (const [key, rows] of Object.entries(state.threadMessages)) {
+      if (key === keepId || key.startsWith('__dl_') || !threadRowsTouchAccounts(rows, accountIds)) next[key] = rows;
+      else changed = true;
+    }
+    return changed ? { threadMessages: next } : state;
+  }),
   loadingThread: null,
   setLoadingThread: (id: string | null) =>set({ loadingThread: id }),
 
@@ -1817,16 +1848,24 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (get().authEpoch !== epoch || loadOperation !== _preferencesLoadOperation) return;
       // A key changed locally after this GET started is newer than the response.
       const prefs = withoutNewerLocalPreferences(response, preferenceRevision);
+      // Accumulate the independent preference fields into one store write at the end.
+      // Anything a later step reads back through get() stays on the local values below.
+      const patch: Partial<StoreState> = {};
       if (undoOperation === _undoSendPreferenceOperation && !get().undoSendSecondsSaving) {
         const seconds = prefs.undoSendSeconds ?? 0;
         const valid = typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 0 && seconds <= 60;
-        set(valid ? { undoSendSeconds: seconds, undoSendPreferencesStatus: 'ready' } : { undoSendPreferencesStatus: 'error' });
+        if (valid) {
+          patch.undoSendSeconds = seconds;
+          patch.undoSendPreferencesStatus = 'ready';
+        } else {
+          patch.undoSendPreferencesStatus = 'error';
+        }
       }
-      if (warningOperation === attachmentWarningOperation) set({ attachmentWarningMiB: normalizeAttachmentWarning(prefs.attachmentWarningMiB) });
+      if (warningOperation === attachmentWarningOperation) patch.attachmentWarningMiB = normalizeAttachmentWarning(prefs.attachmentWarningMiB);
       // Per-user plugin activation. Absent = nothing activated (new users start with GTD off);
       // existing GTD users were grandfathered into ['gtd'] by migration 0042.
       if (!hasNewerLocalPreference('enabledPlugins', preferenceRevision)) {
-        set({ enabledPlugins: Array.isArray(prefs.enabledPlugins) ? prefs.enabledPlugins : [] });
+        patch.enabledPlugins = Array.isArray(prefs.enabledPlugins) ? prefs.enabledPlugins : [];
       }
       // Theme: the server is authoritative. New-style preferences carry the separate
       // light/dark defaults plus the mode; a legacy single `theme` becomes an explicit
@@ -1837,7 +1876,7 @@ export const useStore = create<StoreState>()((set, get) => ({
         localStorage.setItem('mailflow_theme_light', next.light);
         localStorage.setItem('mailflow_theme_dark', next.dark);
         localStorage.setItem('mailflow_theme', theme); // legacy/effective mirror
-        set({ themeMode: next.mode, lightTheme: next.light, darkTheme: next.dark, theme });
+        patch.themeMode = next.mode; patch.lightTheme = next.light; patch.darkTheme = next.dark; patch.theme = theme;
         applyTheme(theme);
       };
       const serverMode = THEME_MODES.includes(prefs.themeMode) ? prefs.themeMode : null;
@@ -1854,22 +1893,22 @@ export const useStore = create<StoreState>()((set, get) => ({
       }
       if (prefs.font) {
         localStorage.setItem('mailflow_font', prefs.font);
-        set({ fontSet: prefs.font });
+        patch.fontSet = prefs.font;
       }
       // Apply the effective font once theme + font are both known, so a retro theme's
       // paired font overrides the saved font on load.
-      applyFontSet(effectiveFontSet(get().theme, get().fontSet));
+      applyFontSet(effectiveFontSet(patch.theme ?? get().theme, patch.fontSet ?? get().fontSet));
       if (prefs.fontSize) {
         const n = parseInt(prefs.fontSize) || 100;
         localStorage.setItem('mailflow_font_size', String(n));
-        set({ fontSize: n });
+        patch.fontSize = n;
         applyFontSize(n);
       }
       if (prefs.layout) {
         const clean = normalizeLayout(prefs.layout);
         const prevLayout = get().layout;
         localStorage.setItem('mailflow_layout', clean);
-        set({ layout: clean });
+        patch.layout = clean;
         if (clean !== prevLayout) localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
         const savedListWidth = clean !== prevLayout
           ? undefined
@@ -1878,16 +1917,16 @@ export const useStore = create<StoreState>()((set, get) => ({
       }
       if (prefs.notificationSound) {
         localStorage.setItem('mailflow_notification_sound', prefs.notificationSound);
-        set({ notificationSound: prefs.notificationSound });
+        patch.notificationSound = prefs.notificationSound;
       }
       if (prefs.pageSize) {
         const n = parseInt(prefs.pageSize) || 50;
         localStorage.setItem('mailflow_page_size', String(n));
-        set({ pageSize: n });
+        patch.pageSize = n;
       }
       if (prefs.scrollMode) {
         localStorage.setItem('mailflow_scroll_mode', prefs.scrollMode);
-        set({ scrollMode: prefs.scrollMode });
+        patch.scrollMode = prefs.scrollMode;
       }
       if (prefs.swipeActions) {
         const swipeActions = {
@@ -1895,93 +1934,94 @@ export const useStore = create<StoreState>()((set, get) => ({
           right: prefs.swipeActions.right || 'markRead',
         };
         localStorage.setItem('mailflow_swipe_actions', JSON.stringify(swipeActions));
-        set({ swipeActions });
+        patch.swipeActions = swipeActions;
       }
       if (prefs.syncInterval) {
         const n = parseInt(prefs.syncInterval) || 60;
         localStorage.setItem('mailflow_sync_interval', String(n));
-        set({ syncInterval: n });
+        patch.syncInterval = n;
       }
       if (prefs.folderSyncInterval != null) {
         const n = parseInt(prefs.folderSyncInterval);
         if ([0, 900, 1800, 3600].includes(n)) {
           localStorage.setItem('mailflow_folder_sync_interval', String(n));
-          set({ folderSyncInterval: n });
+          patch.folderSyncInterval = n;
         }
       }
       // blockRemoteImages: explicit false disables blocking; anything else keeps the default (true)
-      if (prefs.blockRemoteImages === false) set({ blockRemoteImages: false });
-      else if (prefs.blockRemoteImages === true) set({ blockRemoteImages: true });
+      if (prefs.blockRemoteImages === false) patch.blockRemoteImages = false;
+      else if (prefs.blockRemoteImages === true) patch.blockRemoteImages = true;
       if (prefs.autoLockMinutes != null) {
         const n = Number(prefs.autoLockMinutes);
-        set({ autoLockMinutes: [0, 1, 5, 15, 30].includes(n) ? n : 0 });
+        patch.autoLockMinutes = [0, 1, 5, 15, 30].includes(n) ? n : 0;
       }
-      if (prefs.imageWhitelist) set({ imageWhitelist: prefs.imageWhitelist });
+      if (prefs.imageWhitelist) patch.imageWhitelist = prefs.imageWhitelist;
       // Hydration is done, but if the user toggled while this GET was in flight
       // (epoch bumped), the toggle owns senderFavicons — only mark it loaded.
       if (get().senderFaviconsEpoch === faviconEpoch) {
-        set({ senderFaviconsLoaded: true, senderFavicons: prefs.senderFavicons === true });
+        patch.senderFaviconsLoaded = true;
+        patch.senderFavicons = prefs.senderFavicons === true;
       } else {
-        set({ senderFaviconsLoaded: true });
+        patch.senderFaviconsLoaded = true;
       }
-      if (prefs.shortcuts) set({ shortcuts: prefs.shortcuts });
+      if (prefs.shortcuts) patch.shortcuts = prefs.shortcuts;
       if (Array.isArray(prefs.aiActions)) {
-        set({ aiActions: prefs.aiActions });
+        patch.aiActions = prefs.aiActions;
       } else if (!hasNewerLocalPreference('aiActions', preferenceRevision)) {
         // First run — seed editable example actions and persist them once so the
         // seed doesn't reappear after the user deletes them.
-        set({ aiActions: DEFAULT_AI_ACTIONS });
+        patch.aiActions = DEFAULT_AI_ACTIONS;
         api.savePreferences({ aiActions: DEFAULT_AI_ACTIONS }).catch(() => {});
       }
-      if (prefs.hiddenFolders) set({ hiddenFolders: prefs.hiddenFolders });
+      if (prefs.hiddenFolders) patch.hiddenFolders = prefs.hiddenFolders;
       if (!hasNewerLocalPreference('folderOrder', preferenceRevision)) {
-        set({ folderOrder: cacheFolderOrderFromPreferences(prefs) });
+        patch.folderOrder = cacheFolderOrderFromPreferences(prefs);
       }
       if (prefs.expandedAccounts && typeof prefs.expandedAccounts === 'object' && !Array.isArray(prefs.expandedAccounts)) {
         localStorage.setItem('mailflow_expanded_accounts', JSON.stringify(prefs.expandedAccounts));
-        set({ expandedAccounts: prefs.expandedAccounts });
+        patch.expandedAccounts = prefs.expandedAccounts;
       }
       if (Array.isArray(prefs.collapsedFolders)) {
         localStorage.setItem('mailflow_collapsed_folders', JSON.stringify(prefs.collapsedFolders));
-        set({ collapsedFolders: prefs.collapsedFolders });
+        patch.collapsedFolders = prefs.collapsedFolders;
       }
       if (Array.isArray(prefs.favoriteFolders)) {
         localStorage.setItem('mailflow_favorite_folders', JSON.stringify(prefs.favoriteFolders));
-        set({ favoriteFolders: prefs.favoriteFolders });
+        patch.favoriteFolders = prefs.favoriteFolders;
       }
       if (Array.isArray(prefs.recentFolders)) {
         localStorage.setItem('mailflow_recent_folders', JSON.stringify(prefs.recentFolders));
-        set({ recentFolders: prefs.recentFolders });
+        patch.recentFolders = prefs.recentFolders;
       }
       if (prefs.language) {
         localStorage.setItem('mailflow_language', prefs.language);
-        set({ language: prefs.language });
+        patch.language = prefs.language;
         void changeLanguage(prefs.language);
       }
       if (prefs.calendarWeekStartsOn === 0 || prefs.calendarWeekStartsOn === 1) {
-        set({ calendarWeekStartsOn: prefs.calendarWeekStartsOn });
+        patch.calendarWeekStartsOn = prefs.calendarWeekStartsOn;
       }
       if (Array.isArray(prefs.visibleCalendarIds)) {
-        set({ visibleCalendarIds: prefs.visibleCalendarIds.filter((id: unknown) => typeof id === 'string') });
+        patch.visibleCalendarIds = prefs.visibleCalendarIds.filter((id: unknown) => typeof id === 'string');
       }
       if (prefs.mobileNavigationPosition === 'top' || prefs.mobileNavigationPosition === 'bottom') {
-        set({ mobileNavigationPosition: prefs.mobileNavigationPosition });
+        patch.mobileNavigationPosition = prefs.mobileNavigationPosition;
       }
       // Missing value keeps the default; only an explicit boolean opts the user out.
       if (typeof prefs.mobileSidebarSwipeEnabled === 'boolean') {
-        set({ mobileSidebarSwipeEnabled: prefs.mobileSidebarSwipeEnabled });
+        patch.mobileSidebarSwipeEnabled = prefs.mobileSidebarSwipeEnabled;
       }
       // A GET started before a local choice must not revert that choice. Treat
       // the sender account and alias as one identity, independently of the agenda.
       if (agendaOperation === _calendarAgendaOperation) {
-        set({ calendarShowAgenda: prefs.calendarShowAgenda !== false });
+        patch.calendarShowAgenda = prefs.calendarShowAgenda !== false;
       }
       if (senderOperation === _calendarSenderOperation) {
         const accountId = typeof prefs.calendarInviteAccountId === 'string' ? prefs.calendarInviteAccountId : '';
-        set({ calendarInviteAccountId: accountId,
-          calendarInviteAliasId: accountId && typeof prefs.calendarInviteAliasId === 'string' ? prefs.calendarInviteAliasId : '' });
+        patch.calendarInviteAccountId = accountId;
+        patch.calendarInviteAliasId = accountId && typeof prefs.calendarInviteAliasId === 'string' ? prefs.calendarInviteAliasId : '';
       }
-      if (Array.isArray(prefs.calendarWorkDays)) set({ calendarWorkDays: normalizeCalendarWorkDays(prefs.calendarWorkDays) });
+      if (Array.isArray(prefs.calendarWorkDays)) patch.calendarWorkDays = normalizeCalendarWorkDays(prefs.calendarWorkDays);
       if (prefs.calendarWorkHoursStart || prefs.calendarWorkHoursEnd) {
         const calendarWorkHoursStart = prefs.calendarWorkHoursStart
           ? normalizeCalendarWorkTime(prefs.calendarWorkHoursStart)
@@ -1989,86 +2029,86 @@ export const useStore = create<StoreState>()((set, get) => ({
         const calendarWorkHoursEnd = prefs.calendarWorkHoursEnd
           ? normalizeCalendarWorkTime(prefs.calendarWorkHoursEnd, DEFAULT_CALENDAR_PREFERENCES.calendarWorkHoursEnd)
           : get().calendarWorkHoursEnd;
-        set({
-          calendarWorkHoursStart,
-          calendarWorkHoursEnd,
-          calendarWorkHoursPersisted: { start: calendarWorkHoursStart, end: calendarWorkHoursEnd },
-          calendarWorkHoursError: '',
-        });
+        patch.calendarWorkHoursStart = calendarWorkHoursStart;
+        patch.calendarWorkHoursEnd = calendarWorkHoursEnd;
+        patch.calendarWorkHoursPersisted = { start: calendarWorkHoursStart, end: calendarWorkHoursEnd };
+        patch.calendarWorkHoursError = '';
       }
       if (typeof prefs.threadedView === 'boolean') {
         localStorage.setItem('mailflow_threaded_view', String(prefs.threadedView));
-        set({ threadedView: prefs.threadedView });
+        patch.threadedView = prefs.threadedView;
       } else if (!hasNewerLocalPreference('threadedView', preferenceRevision) && typeof prefs.conversation_list_view_enabled === 'boolean') {
         // Compatibility with the short-lived CE-only preference. Native threadedView
         // remains the canonical source of truth whenever it exists.
         localStorage.setItem('mailflow_threaded_view', String(prefs.conversation_list_view_enabled));
-        set({ threadedView: prefs.conversation_list_view_enabled });
+        patch.threadedView = prefs.conversation_list_view_enabled;
       }
       if (typeof prefs.plaintextEmail === 'boolean') {
         localStorage.setItem('mailflow_plaintext_email', String(prefs.plaintextEmail));
-        set({ plaintextEmail: prefs.plaintextEmail });
+        patch.plaintextEmail = prefs.plaintextEmail;
       }
       if (typeof prefs.hoverQuickActions === 'boolean') {
         localStorage.setItem('mailflow_hover_quick_actions', String(prefs.hoverQuickActions));
-        set({ hoverQuickActions: prefs.hoverQuickActions });
+        patch.hoverQuickActions = prefs.hoverQuickActions;
       }
       if (typeof prefs.showMobileAvatars === 'boolean') {
         localStorage.setItem('mailflow_show_mobile_avatars', String(prefs.showMobileAvatars));
-        set({ showMobileAvatars: prefs.showMobileAvatars });
+        patch.showMobileAvatars = prefs.showMobileAvatars;
       }
       if (typeof prefs.gravatarAvatars === 'boolean') {
         localStorage.setItem('mailflow_gravatar_avatars', String(prefs.gravatarAvatars));
-        set({ gravatarAvatars: prefs.gravatarAvatars });
+        patch.gravatarAvatars = prefs.gravatarAvatars;
       }
       if (typeof prefs.showMessagePreviews === 'boolean') {
         localStorage.setItem('mailflow_show_message_previews', String(prefs.showMessagePreviews));
-        set({ showMessagePreviews: prefs.showMessagePreviews });
+        patch.showMessagePreviews = prefs.showMessagePreviews;
       }
       if (prefs.replyDefault === 'reply' || prefs.replyDefault === 'replyAll') {
         localStorage.setItem('mailflow_reply_default', prefs.replyDefault);
-        set({ replyDefault: prefs.replyDefault });
+        patch.replyDefault = prefs.replyDefault;
       }
       if (prefs.markReadBehavior === 'immediate' || prefs.markReadBehavior === 'delay' || prefs.markReadBehavior === 'manual') {
         localStorage.setItem('mailflow_mark_read_behavior', prefs.markReadBehavior);
-        set({ markReadBehavior: prefs.markReadBehavior });
+        patch.markReadBehavior = prefs.markReadBehavior;
       }
       if (prefs.markReadDelay) {
         const n = Math.max(1, Math.min(10, parseInt(prefs.markReadDelay) || 1));
         localStorage.setItem('mailflow_mark_read_delay', String(n));
-        set({ markReadDelay: n });
+        patch.markReadDelay = n;
       }
       if (prefs.sidebarWidth) {
         const n = parseInt(prefs.sidebarWidth);
         if (n >= 160 && n <= 400) {
           localStorage.setItem('mailflow_sidebar_width', String(n));
-          set({ sidebarWidth: n });
+          patch.sidebarWidth = n;
         }
       }
       if (typeof prefs.showAppBadge === 'boolean') {
         localStorage.setItem('mailflow_app_badge', String(prefs.showAppBadge));
-        set({ showAppBadge: prefs.showAppBadge });
+        patch.showAppBadge = prefs.showAppBadge;
       }
       if (typeof prefs.categorizationEnabled === 'boolean') {
-        set({ categorizationEnabled: prefs.categorizationEnabled });
+        patch.categorizationEnabled = prefs.categorizationEnabled;
       }
       if (prefs.rightSidebarWidth != null) {
         const n = clampRightSidebarWidth(prefs.rightSidebarWidth);
         localStorage.setItem('mailflow_right_sidebar_width', String(n));
-        set({ rightSidebarWidth: n });
+        patch.rightSidebarWidth = n;
       }
       if (prefs.gtdCollapsedSections && typeof prefs.gtdCollapsedSections === 'object' && !Array.isArray(prefs.gtdCollapsedSections)) {
         localStorage.setItem('mailflow_gtd_collapsed_sections', JSON.stringify(prefs.gtdCollapsedSections));
-        set({ gtdCollapsedSections: prefs.gtdCollapsedSections });
+        patch.gtdCollapsedSections = prefs.gtdCollapsedSections;
       }
       if (typeof prefs.gtdPetSlug === 'string') {
-        set({ gtdPetSlug: prefs.gtdPetSlug || null });
+        patch.gtdPetSlug = prefs.gtdPetSlug || null;
       }
       if (typeof prefs.rightSidebarHidden === 'boolean') {
         localStorage.setItem('mailflow_right_sidebar_hidden', String(prefs.rightSidebarHidden));
-        set({ rightSidebarHidden: prefs.rightSidebarHidden });
+        patch.rightSidebarHidden = prefs.rightSidebarHidden;
       }
-      if (typeof prefs.conversation_reader_view_enabled === 'boolean') set({ conversationReaderViewEnabled: prefs.conversation_reader_view_enabled });
+      if (typeof prefs.conversation_reader_view_enabled === 'boolean') patch.conversationReaderViewEnabled = prefs.conversation_reader_view_enabled;
+      // One notification for the whole hydration instead of one per preference.
+      if (Object.keys(patch).length > 0) set(patch);
       if (prefs.customCss) {
         applyCustomCss(prefs.customCss);
       }
@@ -2084,9 +2124,27 @@ export const useStore = create<StoreState>()((set, get) => ({
 // reading pane uses: the active folder/search list, then any stashed thread — including the
 // __dl_ deep-link stash written by GTD sidebar selection. Returns null when nothing is selected
 // or the selected row has no message_id. Lets the GTD sidebar and message list highlight every
-// copy of the open message by identity (not just the exact DB row that was clicked). A plain selector, not
-// a state field, so it stays in sync with the list automatically; returns a primitive so a
-// useStore(selectSelectedMessageMid) subscription only re-renders when the value changes.
+// copy of the open message by identity (not just the exact DB row that was clicked).
+//
+// The thread cache is flattened once per threadMessages snapshot and then reused: every store
+// notification used to rebuild that flat list even when no thread changed. The cache key is the
+// immutable threadMessages object, so a changed cache always rebuilds and a stale value is
+// impossible.
+let _threadMessageIndexSource: Record<string, StoreMessageRow[]> | undefined;
+let _threadMessageIndex = new Map<string, StoreMessageRow>();
+function threadMessageIndex(threadMessages: Record<string, StoreMessageRow[]> | undefined): Map<string, StoreMessageRow> {
+  if (threadMessages === _threadMessageIndexSource) return _threadMessageIndex;
+  const index = new Map<string, StoreMessageRow>();
+  for (const rows of Object.values(threadMessages ?? {})) {
+    for (const row of rows ?? []) {
+      if (row && !index.has(row.id)) index.set(row.id, row);
+    }
+  }
+  _threadMessageIndexSource = threadMessages;
+  _threadMessageIndex = index;
+  return index;
+}
+
 export function selectSelectedMessageMid(s: {
   selectedMessageId?: string | null;
   searchQuery?: string;
@@ -2098,6 +2156,18 @@ export function selectSelectedMessageMid(s: {
   if (id == null) return null;
   const pool = s.searchQuery?.trim() ? s.searchResults : s.messages;
   const msg = pool?.find(m => m.id === id)
-    ?? Object.values(s.threadMessages ?? {}).flat().find(m => m.id === id);
+    ?? threadMessageIndex(s.threadMessages).get(id);
   return msg?.message_id ?? null;
+}
+
+/** Shallow equality for unread-count snapshots; lets no-op refreshes skip a store write. */
+export function sameUnreadCounts(
+  a: { total: number; byAccount: Record<string, number> },
+  b: { total: number; byAccount: Record<string, number> },
+): boolean {
+  if (a === b) return true;
+  if (a.total !== b.total) return false;
+  const aKeys = Object.keys(a.byAccount);
+  if (aKeys.length !== Object.keys(b.byAccount).length) return false;
+  return aKeys.every(key => a.byAccount[key] === b.byAccount[key]);
 }

@@ -194,3 +194,15 @@ export function removeThreadCacheEntry<T>(cache: Record<string, T[]> | null | un
   delete next[threadId];
   return next;
 }
+
+/**
+ * Whether a cached thread can have been affected by a refresh of the given accounts.
+ * Unknown account rows are treated as affected so a stale cache is never kept.
+ */
+export function threadRowsTouchAccounts(rows: ReadonlyArray<{ account_id?: string | null }> | null | undefined, accountIds?: readonly string[] | null): boolean {
+  if (!accountIds || accountIds.length === 0) return true;
+  const scope = new Set(accountIds.map(String));
+  const known = (rows || []).filter(row => row && row.account_id != null);
+  if (known.length === 0) return true;
+  return known.some(row => scope.has(String(row.account_id)));
+}

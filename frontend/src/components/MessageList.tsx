@@ -56,6 +56,7 @@ import {
   findVisibleArchiveMessage,
   invalidateThreadLoad,
   isCurrentThreadLoad,
+  threadRowsTouchAccounts,
   unreadCountsByAccount,
 } from '../utils/threadedArchive.ts';
 import { createUndoableCommit, UNDO_COMMIT_DELAY_MS, UNDO_WINDOW_MS } from '../utils/undoableAction.ts';
@@ -2843,13 +2844,18 @@ function MessageList() {
       const state = useStore.getState();
       const tid = state.expandedThreadId;
       const row = state.messages.find(message => (message.thread_id || message.id) === tid);
-      const keys = Object.keys(state.threadMessages);
-      for (const key of keys) {
-        if (key !== tid && !key.startsWith('__dl_')) {
-          invalidateThreadLoad(threadLoadVersionsRef.current, key);
-          state.clearThreadMessages(key);
-        }
+      // A refresh names the accounts that changed when the dispatcher knows them;
+      // threads from untouched accounts keep their still-valid cache.
+      const accountIds: string[] | null = Array.isArray(event.detail.accountIds)
+        ? event.detail.accountIds.map(String)
+        : null;
+      for (const key of Object.keys(state.threadMessages)) {
+        if (key === tid || key.startsWith('__dl_')) continue;
+        if (!threadRowsTouchAccounts(state.threadMessages[key], accountIds)) continue;
+        invalidateThreadLoad(threadLoadVersionsRef.current, key);
       }
+      // One store update instead of one set() per cached thread.
+      state.clearThreadMessagesExcept(tid, accountIds);
       if (row) void loadThreadChildren(row, { forceRefresh: true });
     };
     window.addEventListener('inboxora:refresh', refresh);

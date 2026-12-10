@@ -6235,13 +6235,20 @@ function CalendarRemindersSection() {
 
 function NotificationsTab() {
   const { t } = useTranslation();
-  const { notificationSound, setNotificationSound, customSoundDataUrl, setCustomSoundDataUrl,
-          showAppBadge, setShowAppBadge } = useStore();
+  const notificationSound = useStore(s => s.notificationSound);
+  const setNotificationSound = useStore(s => s.setNotificationSound);
+  const customSoundDataUrl = useStore(s => s.customSoundDataUrl);
+  const setCustomSoundDataUrl = useStore(s => s.setCustomSoundDataUrl);
+  const ensureCustomSoundLoaded = useStore(s => s.ensureCustomSoundLoaded);
+  const showAppBadge = useStore(s => s.showAppBadge);
+  const setShowAppBadge = useStore(s => s.setShowAppBadge);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [customFileName, setCustomFileName] = useState(
     () => localStorage.getItem('mailflow_custom_sound_name') || ''
   );
   const [uploadError, setUploadError] = useState('');
+  // Read the (potentially multi-megabyte) custom sound only when these settings are opened.
+  useEffect(() => { ensureCustomSoundLoaded(); }, [ensureCustomSoundLoaded]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;

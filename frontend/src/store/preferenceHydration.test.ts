@@ -102,4 +102,34 @@ describe('preference hydration ownership', () => {
 
     assert.deepEqual(useStore.getState().aiActions, customActions);
   });
+
+  it('hydrates a large preference response with one store notification', async () => {
+    api.getPreferences = async () => ({
+      notificationSound: 'marimba', pageSize: '100', scrollMode: 'paginated',
+      swipeActions: { left: 'archive', right: 'markRead' }, syncInterval: '30', folderSyncInterval: 900,
+      blockRemoteImages: false, autoLockMinutes: 5, imageWhitelist: { addresses: [], domains: [] },
+      shortcuts: { compose: 'c' }, aiActions: [], hiddenFolders: {}, expandedAccounts: {}, collapsedFolders: [],
+      favoriteFolders: [], recentFolders: [], calendarWeekStartsOn: 1, visibleCalendarIds: ['cal-1'],
+      mobileNavigationPosition: 'bottom', mobileSidebarSwipeEnabled: true, calendarShowAgenda: false,
+      calendarInviteAccountId: 'a', calendarInviteAliasId: '', calendarWorkDays: [1, 2, 3, 4, 5],
+      calendarWorkHoursStart: '08:00', calendarWorkHoursEnd: '16:00', threadedView: true,
+      plaintextEmail: true, hoverQuickActions: false, showMobileAvatars: true, gravatarAvatars: false,
+      showMessagePreviews: true, replyDefault: 'replyAll', markReadBehavior: 'delay', markReadDelay: '3',
+      sidebarWidth: '300', showAppBadge: true, categorizationEnabled: true, rightSidebarWidth: 420,
+      gtdCollapsedSections: { inbox: true }, gtdPetSlug: 'pet', rightSidebarHidden: true,
+      conversation_reader_view_enabled: true,
+    });
+    let notifications = 0;
+    const unsubscribe = useStore.subscribe(() => { notifications += 1; });
+    try {
+      await useStore.getState().loadPreferences();
+    } finally {
+      unsubscribe();
+    }
+    assert.equal(notifications, 1);
+    assert.equal(useStore.getState().notificationSound, 'marimba');
+    assert.equal(useStore.getState().threadedView, true);
+    assert.equal(useStore.getState().rightSidebarWidth, 420);
+    assert.equal(useStore.getState().conversationReaderViewEnabled, true);
+  });
 });

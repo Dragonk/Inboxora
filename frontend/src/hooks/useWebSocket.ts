@@ -226,8 +226,10 @@ export function useWebSocket() {
 
             if (document.visibilityState === 'visible') {
               addNotification(notification);
-              const { notificationSound, customSoundDataUrl } = useStore.getState();
-              playNotificationSound(notificationSound, customSoundDataUrl);
+              const state = useStore.getState();
+              // The custom sound is read from localStorage lazily, only when it is played.
+              const customSound = state.ensureCustomSoundLoaded();
+              playNotificationSound(state.notificationSound, customSound);
             }
 
             _forwardNativeNewMailNotification(notification);

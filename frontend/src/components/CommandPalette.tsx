@@ -81,7 +81,7 @@ function buildActions({ t, openCompose, setSelectedAccount, setShowAdmin, setAdm
   return actions;
 }
 
-function CommandPalette({ open, onClose }: CommandPaletteProps) {
+function CommandPaletteDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const isMobile = useMobile();
   const openCompose = useStore((s) => s.openCompose);
@@ -98,6 +98,7 @@ function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  // Built only while the dialog is mounted (i.e. open), not on every app render.
   const actions = buildActions({ t, openCompose, setSelectedAccount, setShowAdmin, setAdminTab, theme, setTheme, accounts, selectedAccountId });
 
   const filtered = query.trim()
@@ -105,15 +106,14 @@ function CommandPalette({ open, onClose }: CommandPaletteProps) {
     : actions;
 
   useEffect(() => {
-    if (open) {
-      setQuery('');
-      setActiveIdx(0);
-      setTimeout(() => {
-        const input = inputRef.current;
-        if (input) input.focus();
-      }, 30);
-    }
-  }, [open]);
+    setQuery('');
+    setActiveIdx(0);
+    const timer = setTimeout(() => {
+      const input = inputRef.current;
+      if (input) input.focus();
+    }, 30);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => { setActiveIdx(0); }, [query]);
 
@@ -147,8 +147,6 @@ function CommandPalette({ open, onClose }: CommandPaletteProps) {
       }
     }
   }, [activeIdx]);
-
-  if (!open) return null;
 
   return (
     <div
@@ -249,6 +247,12 @@ function CommandPalette({ open, onClose }: CommandPaletteProps) {
       </div>
     </div>
   );
+}
+
+function CommandPalette({ open, onClose }: CommandPaletteProps) {
+  // Mounting the dialog only while open keeps its hooks, action list and icons out of
+  // every closed-palette render.
+  return open ? <CommandPaletteDialog onClose={onClose} /> : null;
 }
 
 export default memo(CommandPalette);
