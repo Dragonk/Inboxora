@@ -1,6 +1,39 @@
 export interface SearchFilter { key: string; value: string; negate: boolean }
 export interface SearchTerm { value: string; negate: boolean }
 
+/**
+ * Most positive free-text terms one search compiles. Every positive term adds
+ * two more OR arms (and two parameters) to the local predicate, so an
+ * unbounded query costs linearly in both planning and index probes.
+ *
+ * Negated terms are deliberately never truncated: dropping an exclusion would
+ * silently widen the result set instead of narrowing it, which is a match
+ * semantics change no cap can justify. One-character positive terms are
+ * dropped (they match nearly every message and are what a user types while
+ * still typing); one-character negated terms are kept for the same reason.
+ */
+export const MAX_SEARCH_TERMS = 8;
+
+/** Dedupe (case-insensitive), drop 1-character positive terms and cap positives. */
+export function boundSearchTerms(terms: readonly SearchTerm[]): SearchTerm[] {
+  const seen = new Set<string>();
+  const bounded: SearchTerm[] = [];
+  let positives = 0;
+  for (const term of terms) {
+    if (!term.value) continue;
+    const key = `${term.negate ? '-' : '+'}${term.value.toLocaleLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!term.negate) {
+      if (term.value.length < 2) continue;
+      if (positives >= MAX_SEARCH_TERMS) continue;
+      positives++;
+    }
+    bounded.push(term);
+  }
+  return bounded;
+}
+
 /** Tokenize once: quotes delimit phrases, never become literal search characters. */
 export function parseSearchQuery(raw: string): { filters: SearchFilter[]; terms: SearchTerm[] } {
   const tokens: Array<{ text: string; literal: boolean }> = [];
@@ -28,7 +61,7 @@ export function parseSearchQuery(raw: string): { filters: SearchFilter[]; terms:
       if (operator[2].trim()) filters.push({ key: operator[1].toLowerCase(), value: operator[2].trim().toLowerCase(), negate });
     } else if (value) terms.push({ value, negate });
   }
-  return { filters, terms };
+  return { filters, terms: boundSearchTerms(terms) };
 }
 
 /** User text is literal, not a SQL LIKE pattern. */

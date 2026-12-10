@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { escapeSearchLike, parseSearchQuery } from './mailSearchQuery.js';
+import { MAX_SEARCH_TERMS, escapeSearchLike, parseSearchQuery } from './mailSearchQuery.js';
 
 describe('mail search tokenization', () => {
   it('keeps quoted free-text phrases intact and strips their delimiters', () => {
@@ -20,8 +20,10 @@ describe('mail search tokenization', () => {
       filters: [{ key: 'subject', value: 'from:alice newsletter', negate: false }, { key: 'from', value: 'jan kowalski', negate: false }], terms: [],
     });
   });
-  it('accepts Polish, one-character terms and unclosed quotes while typing', () => {
-    expect(parseSearchQuery('żółw x "numer faktury').terms.map(term => term.value)).toEqual(['żółw', 'x', 'numer faktury']);
+  it('accepts Polish terms and unclosed quotes while typing, dropping 1-character positives', () => {
+    expect(parseSearchQuery('żółw x "numer faktury').terms.map(term => term.value)).toEqual(['żółw', 'numer faktury']);
+    // A 1-character exclusion is kept: dropping it would widen the result set.
+    expect(parseSearchQuery('mail -x').terms).toEqual([{ value: 'mail', negate: false }, { value: 'x', negate: true }]);
   });
   it('escapes wildcard characters instead of widening the search', () => {
     expect(escapeSearchLike('100%_C:\\mail')).toBe('100\\%\\_C:\\\\mail');
@@ -49,5 +51,18 @@ describe('mail search tokenization', () => {
       { value: 'foo', negate: false },
       { value: 'bar', negate: false },
     ] });
+  });
+  it('dedupes repeated terms case-insensitively', () => {
+    expect(parseSearchQuery('Invoice invoice INVOICE other').terms).toEqual([
+      { value: 'Invoice', negate: false }, { value: 'other', negate: false },
+    ]);
+  });
+  it('caps positive terms at MAX_SEARCH_TERMS but never truncates negated ones', () => {
+    const positives = Array.from({ length: MAX_SEARCH_TERMS + 5 }, (_, index) => `term${index}`);
+    const negated = Array.from({ length: MAX_SEARCH_TERMS + 5 }, (_, index) => `-no${index}`);
+    const terms = parseSearchQuery([...positives, ...negated].join(' ')).terms;
+    expect(terms.filter(term => !term.negate)).toHaveLength(MAX_SEARCH_TERMS);
+    // Every exclusion survives: dropping one would silently widen the results.
+    expect(terms.filter(term => term.negate)).toHaveLength(negated.length);
   });
 });

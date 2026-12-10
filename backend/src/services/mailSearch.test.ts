@@ -82,9 +82,12 @@ describe('freeTextTermCondition index support', () => {
 describe('searchMail SQL scope', () => {
   const captureSql = async (input: Record<string, unknown>, access?: Parameters<typeof searchMail>[2]) => {
     dbQuery.mockClear();
-    dbQuery.mockImplementation(async (sql: string) => sql.includes('FROM email_accounts')
-      ? { rows: [{ id: ACCOUNT, user_id: USER, include_in_unified_inbox: true, mail_transport: 'imap_smtp' }] }
-      : { rows: [] });
+    dbQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM email_accounts')) return { rows: [{ id: ACCOUNT, user_id: USER, include_in_unified_inbox: true, mail_transport: 'imap_smtp' }] };
+      // One trash-path read for the whole request; the predicate itself unnests it.
+      if (sql.includes('FROM folders')) return { rows: [{ account_id: ACCOUNT, path: 'Trash' }] };
+      return { rows: [] };
+    });
     await searchMail(USER, { accountId: ACCOUNT, ...input }, access);
     const call = dbQuery.mock.calls.find(([sql]) => String(sql).includes('FROM messages m'));
     if (!call) throw new Error('searchMail did not run a local search');
@@ -104,14 +107,18 @@ describe('searchMail SQL scope', () => {
     expect(allFolders.sql).toContain('m.account_id = ANY($1)');
     expect(allFolders.sql).toContain('m.is_deleted = false');
     expect(allFolders.sql).toContain('NOT EXISTS (');
-    expect(allFolders.sql).toContain("f.special_use = '\\Trash'");
+    expect(allFolders.sql).toContain('unnest(');
+    // The trash folder list is resolved once, not scanned inside the predicate.
+    expect(allFolders.sql).not.toContain('FROM folders');
+    expect(dbQuery.mock.calls.filter(([sql]) => String(sql).includes('FROM folders'))).toHaveLength(1);
   });
 
   it('keeps the server-owned folder access restriction in the same branch', async () => {
     const { sql, params } = await captureSql({ q: 'invoice' }, { accounts: [ACCOUNT], folders: [{ accountId: ACCOUNT, path: 'INBOX' }] });
     expect(sql).toContain('m.account_id = ANY($1)');
-    expect(sql).toContain('jsonb_array_elements');
-    expect(params.some(value => typeof value === 'string' && value.includes('"path":"INBOX"'))).toBe(true);
+    expect(sql).toContain('unnest(');
+    expect(params).toContainEqual([ACCOUNT]);
+    expect(params).toContainEqual(['INBOX']);
   });
 
   it('keeps negation as an anti-join over the exact old predicate and the body-not-null rule', async () => {

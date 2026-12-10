@@ -3542,3 +3542,83 @@ describe('IMAP server-side search folder planning', () => {
     ]).map(row => row.path)).toEqual(['INBOX', 'Sent', 'Archive', 'Alpha', 'Zeta', 'Trash']);
   });
 });
+
+describe('IMAP server-side search pagination', () => {
+  let manager: ImapManager;
+  beforeEach(() => {
+    vi.resetAllMocks();
+    manager = new ImapManager({ clients: new Set() });
+    clearInterval(manager._healthCheckTimer);
+    clearInterval(manager._snippetSchedulerTimer);
+  });
+  afterEach(() => { clearInterval(manager._healthCheckTimer); clearInterval(manager._snippetSchedulerTimer); });
+
+  it('walks newest UID windows and stops once the page is filled', async () => {
+    const acct = { ...baseAccount, id: 'acct-search-window-1', enabled: true };
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    decrypt.mockReturnValue('test-password');
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+      if (sql.includes('FROM folders')) return { rows: [{ path: 'INBOX', special_use: null }] };
+      return { rows: [] };
+    });
+    const search = vi.fn(async (searchQuery: { uid?: string }) => {
+      if (searchQuery.uid === '51:100') return [100, 60];
+      if (searchQuery.uid === '1:50') return [42, 30, 10];
+      return [];
+    });
+    const client = mockImapClient(Object.assign(new EventEmitter(), {
+      connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      mailbox: { path: 'INBOX', exists: 100, uidValidity: 1, uidNext: 101 },
+      search, capabilities: new Set<string>(),
+      fetch: vi.fn(async function* () {}),
+    }));
+    ImapFlow.mockImplementation(function () { return client; });
+
+    const result = await manager.searchAccountMessages({ userId: 'user-1', accountId: acct.id, query: 'invoice', folders: null, maxResults: 5 });
+
+    expect(search.mock.calls.map(call => call[0].uid)).toEqual(['51:100', '1:50']);
+    expect(client.fetch).toHaveBeenCalledWith('100,60,42,30,10', expect.anything(), { uid: true });
+    expect(result.truncated).toBe(false);
+  });
+
+  it('does not search an older window once the newest one fills the page', async () => {
+    const acct = { ...baseAccount, id: 'acct-search-window-2', enabled: true };
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    decrypt.mockReturnValue('test-password');
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+      if (sql.includes('FROM folders')) return { rows: [{ path: 'INBOX', special_use: null }] };
+      return { rows: [] };
+    });
+    const search = vi.fn(async (_searchQuery: { uid?: string }) => [100, 99]);
+    const client = mockImapClient(Object.assign(new EventEmitter(), {
+      connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      mailbox: { path: 'INBOX', exists: 100, uidValidity: 1, uidNext: 101 },
+      search, capabilities: new Set<string>(),
+      fetch: vi.fn(async function* () {}),
+    }));
+    ImapFlow.mockImplementation(function () { return client; });
+
+    const result = await manager.searchAccountMessages({ userId: 'user-1', accountId: acct.id, query: 'invoice', folders: null, maxResults: 2 });
+
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0][0].uid).toBe('51:100');
+    // Older windows were not checked, so coverage is explicitly not claimed complete.
+    expect(result.truncated).toBe(true);
+  });
+
+  it('plans descending UID windows without materializing the mailbox', () => {
+    expect([...ImapManager.searchUidWindows(120, 50)]).toEqual([
+      { lower: 71, upper: 120 },
+      { lower: 1, upper: 70 },
+    ]);
+    // The window doubles, so a rare query over a huge mailbox costs O(log n) searches.
+    expect([...ImapManager.searchUidWindows(1000, 50, 500)].map(range => range.upper - range.lower + 1)).toEqual([50, 100, 200, 400, 250]);
+    expect([...ImapManager.searchUidWindows(0, 50)]).toEqual([]);
+  });
+});

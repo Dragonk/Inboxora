@@ -52,7 +52,7 @@ export const mailReadTools = [
   readTool('search_emails', 'Search email headers and bodies across permitted accounts. Supports quoted phrases, from:, to:, subject:, has:attachment, is:unread/read/starred, after:, before:, in: and - exclusions. Inspect partial/providerErrors before claiming no matches.', 'mail.read',
     { query: z.string().trim().min(1).max(500), accountId: id.optional(), folder: z.string().min(1).max(1024).optional(), ...page }, async (grant, args) => {
       if (args.accountId) await requireAccount(grant, args.accountId);
-      return searchMail(grant.user_id, { q: args.query, accountId: args.accountId, folder: args.folder, limit: String(args.limit), offset: String(args.offset) }, { ...grant.restrictions, allAccounts: true });
+      return searchMail(grant.user_id, { q: args.query, accountId: args.accountId, folder: args.folder, limit: String(args.limit), offset: String(args.offset), full: true }, { ...grant.restrictions, allAccounts: true });
     }),
   readTool('list_emails', 'List physical messages in a permitted folder, newest first. Does not mark messages as read.', 'mail.read',
     { accountId: id, folder: z.string().min(1).max(1024), unreadOnly: z.boolean().default(false), ...page }, async (grant, args) => {
@@ -67,17 +67,19 @@ export const mailReadTools = [
     (grant, args) => readMail(grant, args.messageId, args.textOffset, args.maxCharacters)),
   readTool('get_thread', 'Read headers of the permitted messages in the same account-scoped thread as an email. Use get_email for each body.', 'mail.read', { messageId: id, ...page }, async (grant, args) => {
     const source = await requireMessage(grant, args.messageId);
+    const folderAccounts = grant.restrictions.folders === null ? null : grant.restrictions.folders.map(folder => folder.accountId);
+    const folderPaths = grant.restrictions.folders === null ? null : grant.restrictions.folders.map(folder => folder.path);
     const rows = await query(`SELECT ${LIST_COLUMNS} FROM messages m JOIN email_accounts a ON a.id=m.account_id
       WHERE a.user_id=$1 AND m.account_id=$2 AND m.is_deleted=false
         AND (m.id=$3 OR m.thread_key=(SELECT thread_key FROM messages WHERE id=$3 AND account_id=$2))
-        AND ${searchFolderAccessCondition(4)} AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
-      ORDER BY m.date ASC NULLS LAST,m.id ASC LIMIT $5 OFFSET $6`, [grant.user_id, source.account_id, args.messageId,
-      grant.restrictions.folders === null ? null : JSON.stringify(grant.restrictions.folders), args.limit + 1, args.offset]);
+        AND ${searchFolderAccessCondition(4, 5)} AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
+      ORDER BY m.date ASC NULLS LAST,m.id ASC LIMIT $6 OFFSET $7`, [grant.user_id, source.account_id, args.messageId,
+      folderAccounts, folderPaths, args.limit + 1, args.offset]);
     return { messages: rows.rows.slice(0, args.limit), nextOffset: rows.rows.length > args.limit ? args.offset + args.limit : null };
   }),
   readTool('search', 'Search Inboxora email for research. Results contain stable IDs, titles and source URLs; fetch retrieves a result. Other tools search calendars and contacts.', 'mail.read',
     { query: z.string().trim().min(1).max(500), ...page }, async (grant, args) => {
-      const result = await searchMail(grant.user_id, { q: args.query, limit: String(args.limit), offset: String(args.offset) }, { ...grant.restrictions, allAccounts: true });
+      const result = await searchMail(grant.user_id, { q: args.query, limit: String(args.limit), offset: String(args.offset), full: true }, { ...grant.restrictions, allAccounts: true });
       return { ...result, results: records(result.messages).filter(message => allowedId(grant.restrictions.accounts, String(message.account_id))).map(message => ({
         id: String(message.id), title: String(message.subject || '(no subject)'), text: String(message.snippet || ''), url: `${publicOrigin()}/?m=${encodeURIComponent(String(message.id))}`,
       })) };

@@ -20,12 +20,15 @@ export function searchFolderCondition(index: number, fuzzy = false, nestedIndex?
     (${nativeGmail} AND EXISTS(SELECT 1 FROM message_labels sfl WHERE sfl.message_id=m.id
       AND sfl.account_id=m.account_id AND ${compare('sfl.folder_path')})))`;
 }
-/** Outer aliases m and a are fixed. The JSON parameter contains exact account/folder pairs. */
-export function searchFolderAccessCondition(index: number): string {
-  const value = parameter(index);
-  return `(${value}::jsonb IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(${value}::jsonb) af
-    WHERE af->>'accountId'=m.account_id::text AND
-      ((NOT COALESCE(${nativeGmail},false) AND m.folder=af->>'path') OR
+/** Outer aliases m and a are fixed. The parameters are the restriction's exact
+ * account ids and folder paths as parallel arrays, so PostgreSQL expands the
+ * relation once with unnest instead of parsing a JSON document for every row. */
+export function searchFolderAccessCondition(accountIndex: number, pathIndex: number): string {
+  const accounts = parameter(accountIndex);
+  const paths = parameter(pathIndex);
+  return `(${accounts}::uuid[] IS NULL OR EXISTS(SELECT 1 FROM unnest(${accounts}::uuid[], ${paths}::text[]) af(account_id, path)
+    WHERE af.account_id=m.account_id AND
+      ((NOT COALESCE(${nativeGmail},false) AND m.folder=af.path) OR
        (${nativeGmail} AND EXISTS(SELECT 1 FROM message_labels sfa WHERE sfa.message_id=m.id
-         AND sfa.account_id=m.account_id AND sfa.folder_path=af->>'path')))))`;
+         AND sfa.account_id=m.account_id AND sfa.folder_path=af.path)))))`;
 }

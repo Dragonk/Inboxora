@@ -24,9 +24,9 @@ function buildApp() {
 }
 
 function accountIdsFromSearchQuery(): unknown {
-  const searchQueryCall = query.mock.calls[1];
+  const searchQueryCall = query.mock.calls.find(([sql]) => String(sql).includes('FROM messages m'));
   if (searchQueryCall === undefined) {
-    throw new Error('Expected the search query to be called after account lookup');
+    throw new Error('Expected the message search query to run');
   }
 
   const searchQueryParams = searchQueryCall[1];
@@ -59,17 +59,16 @@ describe('GET /api/search unified account scope', () => {
 
   beforeEach(() => {
     query.mockReset();
+    query.mockResolvedValue({ rows: [] });
   });
 
   it('searches only opted-in accounts when no account is selected', async () => {
-    query
-      .mockResolvedValueOnce({
-        rows: [
+    query.mockImplementation(async (sql: string) => sql.includes('FROM email_accounts')
+      ? { rows: [
           { id: 'included', include_in_unified_inbox: true },
           { id: 'excluded', include_in_unified_inbox: false },
-        ],
-      })
-      .mockResolvedValueOnce({ rows: [] });
+        ] }
+      : { rows: [] });
 
     const response = await fetch(`${base}/api/search?q=invoice`);
 
@@ -78,11 +77,9 @@ describe('GET /api/search unified account scope', () => {
   });
 
   it('keeps an opted-out account searchable when explicitly selected', async () => {
-    query
-      .mockResolvedValueOnce({
-        rows: [{ id: 'excluded', include_in_unified_inbox: false }],
-      })
-      .mockResolvedValueOnce({ rows: [] });
+    query.mockImplementation(async (sql: string) => sql.includes('FROM email_accounts')
+      ? { rows: [{ id: 'excluded', include_in_unified_inbox: false }] }
+      : { rows: [] });
 
     const response = await fetch(`${base}/api/search?q=invoice&accountId=excluded`);
 

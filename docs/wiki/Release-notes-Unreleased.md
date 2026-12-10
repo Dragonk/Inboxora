@@ -1180,7 +1180,6 @@ path runs instead.
   messages and conversation copies of the batched page against the old per-row
   loop on a real PostgreSQL 16 database; the Graph integration suites (46
   tests) pass.
->>>>>>> 58d23d9b (perf(graph): batch page ingest and conversation projection)
 
 ## Frontend store subscriptions and mail-list render boundaries
 
@@ -1624,6 +1623,7 @@ already cached or loading.
   (`e2e/mail-navigation-performance.spec.ts`, 10 tests on chromium-desktop)
   pass.
 
+
 ## Mail actions and rule runs: batching, bounded dispatch and durable cleanup
 
 This is the remaining mail-action/rule group of the 2026-12 performance audit
@@ -1797,3 +1797,74 @@ does not block writes. Apply migrations before rolling out this backend.
   `contactIndexes.integration.test.ts` (the flag matches the old predicate and
   the partial index serves the read) pass, together with the existing calendar
   integration suites.
+## Mail search: provider work off the keystroke path
+
+Search used to wait for every provider before running the local query (up to
+eight seconds), and a provider search both ingested hits into the local model
+and restarted whenever a page asked for a larger window. Each keystroke could
+therefore pay for a full MIME hydration of up to a thousand messages, one
+transaction per message, and pagination repeated the provider search with a
+bigger `maxResults`.
+
+Provider searches now run through one shared coordinator keyed by account and
+query, not by `maxResults`: concurrent requests join the same run, and a later
+page reads more of the same ordered hit list. A live request waits at most
+300 ms for the provider and then answers from the local model; the coordinator
+keeps working in the background and the client's existing retry (it already
+retries a retryable partial response) picks up the completed result. An
+explicit search with `full=1`, and every MCP search, keeps the old 8-second
+budget. Live search hydrates at most 100 provider hits instead of up to 1000.
+
+Gmail search hydration lands one page in one transaction (a SAVEPOINT per hit
+keeps one bad message from discarding the page) with one batched conversation
+projection. IMAP search walks the mailbox from its newest UID downwards in
+windows and stops when the page is filled, instead of materializing and sorting
+every matching UID in the folder.
+
+The provider branch is skipped when a query has no free-text terms whose hits
+it could prove, so `from:`, `is:` and date-only searches stay local. The folder
+list is cached per account for 30 seconds, trash-like folder paths are resolved
+once per request and unnested by the predicate instead of re-scanning
+`folders` for every message row, and an integration's folder restriction is
+passed as already-parsed account/path arrays joined with `unnest` instead of a
+JSON document expanded per row.
+
+Free-text terms are deduplicated case-insensitively, one-character positive
+terms are dropped and positives are capped at eight. Negated terms are never
+truncated. Live queries shorter than two characters answer an explicit empty
+`local_only` result, and the HTTP route caps `offset` at 5000 like MCP.
+
+### Upgrade and migration
+
+No migration or configuration change. `full=1` is an optional query parameter;
+clients that do not send it get the bounded live behaviour.
+
+### Known safe limitations
+
+- Provider hits arrive on the client's retry (up to four attempts, 750 ms
+  apart) rather than in the first response. A provider slower than that shows
+  a partial result with the local matches and a retryable marker.
+- The coordinator and folder caches are in-process. A second backend instance
+  runs its own, and a folder rename is visible after at most 30 seconds.
+- Terms beyond the eighth positive term are not searched, and one-character
+  positive terms are ignored. Use a quoted phrase or an operator to narrow
+  instead; exclusions (`-term`) are always kept.
+- Live search asks the provider for at most 100 hits; a deeper page or an
+  explicit full search grows the shared job.
+- Deep pagination beyond offset 5000 is rejected; narrow the query instead.
+
+### Validation
+
+- `mailSearchQuery.test.ts` covers the term cap, dedupe and the rule that
+  negated terms survive.
+- `mailSearchRemote.test.ts` covers hit-list reuse across `maxResults`,
+  concurrent coalescing, a background job surviving a request deadline, a
+  wider run after a truncated answer, and one folder read per account.
+- `mailSearch.test.ts`, `mailSearchAccess.test.ts`, `search.test.ts`,
+  `search.provider.test.ts`, `search.unifiedInbox.test.ts`,
+  `gmailMailSearch.test.ts` and `imapManager.test.ts` cover the SQL predicates,
+  skipped provider work, the 1-character live response, the offset cap and
+  newest-UID paging.
+- The PostgreSQL-backed `mailSearch.integration.test.ts`,
+  `graphMailSearch.integration.test.ts` and `mcp.integration.test.ts` pass
+  against a throwaway PostgreSQL 16 database with the full migration chain.
