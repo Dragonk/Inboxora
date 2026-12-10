@@ -14,7 +14,9 @@ describe('native conversation 2x2 contract', () => {
     assert.match(list, /MessageDirection direction=\{childDirection\}/);
     assert.match(list, /accounts=\{accounts\}/);
     assert.doesNotMatch(list, /accounts\.flatMap/);
-    assert.match(list, /if \(threadedView\) params\.threaded = ['"]true['"]/);
+    assert.match(list, /mailViewQueryParams\(\{/);
+    assert.match(list, /threaded: threadedView/);
+    assert.match(readFileSync(new URL('../utils/mailViewParams.ts', import.meta.url), 'utf8'), /if \(view\.threaded\) params\.threaded = ['"]true['"]/);
     assert.match(list, /const threadKey = message\.thread_key \|\| message\.thread_id \|\| message\.id/);
     assert.match(list, /api\.getThread\(threadKey, effectiveFolder, false, message\.account_id \|\| selectedAccountId \|\| null\)/);
     assert.doesNotMatch(list, /conversationApi\.list/);
