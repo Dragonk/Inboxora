@@ -68,6 +68,7 @@ import type { StoreState } from '../store/index.ts';
 import type { StoreMessageRow } from '../store/index.ts';
 import type { QueryParams } from '../utils/api.ts';
 import { isElectronShell } from '../utils/desktopShell.ts';
+import { foldersResource, invalidateFoldersResource } from '../utils/foldersResource.ts';
 
 // The Electron shell renders the search field in DesktopTitleBar instead, so the
 // in-list field would be a duplicate. Fixed for the page load (the preload runs
@@ -1653,7 +1654,8 @@ function MessageList() {
       // moving messages between two folders that share a parent, or a
       // concurrent IMAP IDLE update, can desync the local counters.
       refreshUnreadCounts();
-      api.getFolders(accountId).then(f => useStore.getState().setFolders(accountId, f)).catch(() => {});
+      invalidateFoldersResource(accountId);
+      foldersResource(accountId, { fresh: true }).catch(() => {});
     }, 4500));
 
     addNotification({
@@ -2480,7 +2482,7 @@ function MessageList() {
     setShowFolderPicker(true);
     setPickerLoading(true);
     try {
-      const data = await api.getFolders(targetAccountId);
+      const data = await foldersResource(targetAccountId);
       setPickerFolders(Array.isArray(data) ? data : []);
     } catch (err) {
       console.error('Failed to load folders:', err);

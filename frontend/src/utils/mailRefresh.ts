@@ -1,5 +1,4 @@
 import { invalidateMailListCache } from './mailListCache.ts';
-import { api } from './api.ts';
 import { useStore } from '../store/index.ts';
 import { refreshUnreadCounts, invalidateUnreadCountRequests } from './unreadRefresh.ts';
 import { accountAffectsUnifiedInbox } from './unifiedInbox.ts';
@@ -77,18 +76,11 @@ export function requestMailRefresh(accountId?: string, { invalidateCache = true 
         }));
         window.dispatchEvent(new CustomEvent('inboxora:sync_done'));
       }
-      const folderAccounts = global ? Object.keys(state.folders) : [...affected].filter(id => state.folders[id]);
       lastCountsAttemptAt = Date.now();
-      await Promise.all([
-        refreshUnreadCounts(),
-        ...folderAccounts.map(async id => {
-          try {
-            const folders = await api.getFolders(id);
-            const current = useStore.getState();
-            if (lifetime === generation && current.authEpoch === epoch && current.user && !current.isLocked) current.setFolders(id, folders);
-          } catch { /* Keep the last snapshot. The next event or freshness check retries. */ }
-        }),
-      ]);
+      // Counters are cheap to reconcile and carry the badge deltas; the folder
+      // structure itself is refreshed only by `folders_synced` (and explicit
+      // folder mutations), so a mail event never re-lists every loaded account.
+      await refreshUnreadCounts();
     }, { onError: () => recordDiagEvent({ category: 'event', type: 'mail_refresh_failed' }) });
   }
   worker.request();

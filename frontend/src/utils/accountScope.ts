@@ -49,3 +49,17 @@ export function pruneFolders<Value, Folders extends Record<string, Value> | null
   if (kept.length === entries.length) return folders;     // unchanged: preserve identity
   return Object.fromEntries(kept);
 }
+
+/**
+ * Deep value equality for account rows (plain JSON objects).
+ * Used to invalidate only the mail-list snapshots of accounts that really changed.
+ */
+export function sameAccountRow(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every(key => Object.hasOwn(b, key)
+    && sameAccountRow((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+}

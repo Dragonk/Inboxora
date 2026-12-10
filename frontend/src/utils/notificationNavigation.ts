@@ -7,7 +7,7 @@ export async function openNotificationMessage(messageId: string, accountId: stri
   // The refresh token also records a repeated click on the same mailbox. Other
   // module/message/search choices must likewise win over a pending lookup.
   const navigationKeys = ['selectedAccountId', 'selectedFolder', 'selectedMessageId',
-    'messagesRefreshToken', 'showAdmin', 'adminTab', 'showContacts', 'showCalendar',
+    'messagesRefreshToken', 'navigationIntent', 'showAdmin', 'adminTab', 'showContacts', 'showCalendar',
     'showScheduled', 'searchQuery'] as const;
   let navigated = false;
   const unsubscribe = useStore.subscribe(state => {

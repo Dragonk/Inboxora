@@ -109,7 +109,7 @@ test('an unavailable target propagates the error for the localized toast and lea
 for (const [label, navigate] of [
   ['another account', () => useStore.getState().setSelectedAccount('account-c')],
   ['another folder', () => useStore.getState().setSelectedAccount('account-a', 'Archive')],
-  ['same mailbox reload', () => useStore.getState().setSelectedAccount('account-a', 'INBOX')],
+  ['same mailbox click', () => useStore.getState().setSelectedAccount('account-a', 'INBOX')],
   ['another message', () => useStore.getState().setSelectedMessage('manual-choice')],
   ['contacts', () => useStore.getState().setShowContacts(true)],
   ['calendar', () => useStore.getState().setShowCalendar(true)],
