@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pool, query } from './db.js';
-import { MAX_PREFETCH_CACHE_BYTES, prefetchVisibleBodies, type PrefetchMessage } from './mailBodyPrefetch.js';
+import { MAX_PREFETCH_CACHE_BYTES, MAIL_BODY_PREFETCH_CONCURRENCY, prefetchVisibleBodies, type PrefetchMessage } from './mailBodyPrefetch.js';
 const enabled = Boolean(process.env.DB_HOST && process.env.DB_NAME);
 if (process.env.REQUIRE_STORAGE_POSTGRES === '1' && !enabled) throw new Error('Prefetch regressions require PostgreSQL');
 describe.skipIf(!enabled)('visible mail body prefetch with real PostgreSQL', () => {
@@ -34,6 +34,25 @@ describe.skipIf(!enabled)('visible mail body prefetch with real PostgreSQL', () 
     await prefetchVisibleBodies({...account(),user_id:randomUUID()},[ids[25]],reader);
     expect(reader).toHaveBeenCalledTimes(25);
   });
+  it('bounds concurrent provider reads and pauses while the account sync runs',async()=>{
+    const ids=[];for(let n=0;n<6;n++)ids.push(await message());
+    let inFlight=0,max=0;
+    const reader=vi.fn(async()=>{
+      inFlight++;max=Math.max(max,inFlight);
+      await new Promise(resolve=>setTimeout(resolve,5));
+      inFlight--;
+      return{html:null,text:'Warm'};
+    });
+    await prefetchVisibleBodies(account(),ids,reader);
+    expect(reader).toHaveBeenCalledTimes(6);
+    expect(max).toBeGreaterThan(1);                              // overlapped
+    expect(max).toBeLessThanOrEqual(MAIL_BODY_PREFETCH_CONCURRENCY); // but bounded
+    // While the account's mail sync is running, the speculative pass does not even claim rows.
+    const later=await message();
+    await prefetchVisibleBodies(account(),[later],reader,{isSyncRunning:()=>true});
+    expect(reader).toHaveBeenCalledTimes(6);
+    expect((await query('SELECT body_text FROM messages WHERE id=$1',[later])).rows[0].body_text).toBeNull();
+  });
   it('cannot overwrite a foreground read or a row changed during the network request',async()=>{
     const first=await message(),second=await message();
     await prefetchVisibleBodies(account(),[first,second],async m=>{
@@ -56,8 +75,10 @@ describe.skipIf(!enabled)('visible mail body prefetch with real PostgreSQL', () 
     const error=Object.assign(new Error('rate limit'),{code:'RATE_LIMITED',retryAfterSeconds:7200});
     vi.spyOn(console,'warn').mockImplementation(()=>{});
     const reader=vi.fn(async()=>{throw error;});
-    await prefetchVisibleBodies(account(),ids,reader);expect(reader).toHaveBeenCalledTimes(1);
-    await prefetchVisibleBodies(account(),[await message()],reader);expect(reader).toHaveBeenCalledTimes(1);
+    // At most one concurrent wave starts before the failure pauses the rest.
+    await prefetchVisibleBodies(account(),ids,reader);expect(reader.mock.calls.length).toBeLessThanOrEqual(MAIL_BODY_PREFETCH_CONCURRENCY);expect(reader.mock.calls.length).toBeGreaterThanOrEqual(1);
+    const readsAfterFailure=reader.mock.calls.length;
+    await prefetchVisibleBodies(account(),[await message()],reader);expect(reader).toHaveBeenCalledTimes(readsAfterFailure);
     const delay=await query<{s:number}>('SELECT EXTRACT(EPOCH FROM body_prefetch_after-NOW())::int AS s FROM email_accounts WHERE id=$1',[accountId]);
     expect(delay.rows[0].s).toBeGreaterThan(7100);
   });

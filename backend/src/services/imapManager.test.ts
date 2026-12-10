@@ -32,7 +32,7 @@ vi.mock('./hostValidation.js', () => ({ resolveForConnection: vi.fn() }));
 vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy: vi.fn() }));
 
 import type { CollectedParts, EmailAccountRow } from './imapManager.js';
-import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline } from './imapManager.js';
+import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline, decideReconcileSearch, planRelocateRepairFolders, backfillCompleteKey, isBackfillMarkedComplete } from './imapManager.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { EventEmitter } from 'node:events';
@@ -2070,9 +2070,48 @@ describe('_shouldAutoBackfillOnConnect (#354)', () => {
   const gate = (acct: EmailAccountRow) => ImapManager.prototype._shouldAutoBackfillOnConnect.call({}, acct);
   beforeEach(() => vi.clearAllMocks());
 
-  it('always backfills a provider without autoBackfillExistingOnConnect:false, without a DB check', async () => {
+  it('backfills a provider without autoBackfillExistingOnConnect:false when no folder is marked complete', async () => {
+    query.mockResolvedValueOnce({ rows: [{ path: 'INBOX', uid_validity: 7 }] });
+    query.mockResolvedValueOnce({ rows: [] });
     await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(true);
-    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('skips the reconnect backfill once every folder is complete for its UIDVALIDITY', async () => {
+    query.mockResolvedValueOnce({ rows: [
+      { path: 'INBOX', uid_validity: 7 },
+      { path: 'Archive', uid_validity: 8 },
+    ] });
+    query.mockResolvedValueOnce({ rows: [
+      { key: backfillCompleteKey('INBOX', 7) },
+      { key: backfillCompleteKey('Archive', 8) },
+    ] });
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(false);
+  });
+
+  it('backfills when a folder is complete for a different UIDVALIDITY epoch', async () => {
+    query.mockResolvedValueOnce({ rows: [{ path: 'INBOX', uid_validity: 8 }] });
+    query.mockResolvedValueOnce({ rows: [{ key: backfillCompleteKey('INBOX', 7) }] });
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(true);
+  });
+
+  it('still backfills when there are no known folders yet (fresh account)', async () => {
+    query.mockResolvedValueOnce({ rows: [] });
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(true);
+  });
+
+  it('ignores duplicate-view folders the backfill never walks', async () => {
+    query.mockResolvedValueOnce({ rows: [
+      { path: 'INBOX', uid_validity: 7 },
+      { path: '[Gmail]/All Mail', uid_validity: 9 },
+    ] });
+    query.mockResolvedValueOnce({ rows: [{ key: backfillCompleteKey('INBOX', 7) }] });
+    // All Mail is skipped by the Gmail profile, so it must not keep re-enabling the walk.
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'imap.gmail.com' })).resolves.toBe(false);
+  });
+
+  it('backfills rather than suppressing when the marker check fails', async () => {
+    query.mockRejectedValueOnce(new Error('db down'));
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(true);
   });
 
   it('backfills a fresh PurelyMail account with no cached messages', async () => {
@@ -2634,6 +2673,197 @@ describe('evaluateFolderStatusChange', () => {
   });
 });
 
+// ── decideReconcileSearch — the reconcile gate (never UIDNEXT) ──────────────
+describe('decideReconcileSearch', () => {
+  const now = 1_000_000;
+  const baseline = { uidValidity: 7, messages: 10, highestModseq: '100', fullSweepAt: now - 60_000 };
+  const current = { uidValidity: 7, messages: 10, highestModseq: '100', now };
+
+  it('searches the first time a folder is seen', () => {
+    expect(decideReconcileSearch({ ...current, baseline: undefined })).toBe('search');
+  });
+
+  it('skips when CONDSTORE HIGHESTMODSEQ is unchanged', () => {
+    expect(decideReconcileSearch({ ...current, baseline })).toBe('skip');
+  });
+
+  it('searches when HIGHESTMODSEQ moved (arrival, flag change or expunge)', () => {
+    expect(decideReconcileSearch({ ...current, highestModseq: '101', baseline })).toBe('search');
+  });
+
+  it('searches when UIDVALIDITY changed even if the message count matches', () => {
+    expect(decideReconcileSearch({ ...current, uidValidity: 8, highestModseq: null, baseline: { ...baseline, highestModseq: null } })).toBe('search');
+  });
+
+  it('falls back to MESSAGES when the server has no CONDSTORE', () => {
+    const noModseq = { ...baseline, highestModseq: null };
+    expect(decideReconcileSearch({ ...current, highestModseq: null, baseline: noModseq })).toBe('skip');
+    expect(decideReconcileSearch({ ...current, messages: 9, highestModseq: null, baseline: noModseq })).toBe('search');
+  });
+
+  it('always runs the deliberate full sweep, even when nothing looks changed', () => {
+    expect(decideReconcileSearch({ ...current, baseline: { ...baseline, fullSweepAt: now - 1001 }, fullSweepMs: 1000 })).toBe('search');
+  });
+});
+
+// ── reconcileDeletes gating: one SEARCH ALL only when metadata moved ────────
+describe('_collectReconcileServerUids', () => {
+  const reconcileAccount = { id: 'acct-rec', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
+  const newMgr = () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    return mgr;
+  };
+
+  it('skips an unchanged folder and searches again when the mailbox metadata moves', async () => {
+    const mgr = newMgr();
+    const search = vi.fn(async () => [1, 2, 3]);
+    const client = mockImapClient({
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      search,
+      mailbox: { exists: 3, uidValidity: 11, highestModseq: 50n },
+    });
+
+    expect((await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 1000)).get('INBOX')).toEqual(new Set([1, 2, 3]));
+    expect(search).toHaveBeenCalledTimes(1);
+
+    // Same UIDVALIDITY/MESSAGES/HIGHESTMODSEQ → no SEARCH ALL, even though
+    // UIDNEXT could have moved for other reasons.
+    expect((await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 2000)).size).toBe(0);
+    expect(search).toHaveBeenCalledTimes(1);
+
+    // An expunge/arrival moves HIGHESTMODSEQ → search again.
+    client.mailbox!.highestModseq = 51n;
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 3000);
+    expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it('searches on the daily sweep even when metadata is unchanged', async () => {
+    const mgr = newMgr();
+    const search = vi.fn(async () => [1]);
+    const client = mockImapClient({
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      search,
+      mailbox: { exists: 1, uidValidity: 11, highestModseq: 50n },
+    });
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 1000);
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 2000);
+    expect(search).toHaveBeenCalledTimes(1);
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 2000 + 24 * 60 * 60 * 1000);
+    expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to MESSAGES when the mailbox reports NOMODSEQ', async () => {
+    const mgr = newMgr();
+    const search = vi.fn(async () => [1, 2]);
+    const client = mockImapClient({
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      search,
+      mailbox: { exists: 2, uidValidity: 11, highestModseq: 50n, noModseq: true },
+    });
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 1000);
+    client.mailbox!.exists = 2;
+    client.mailbox!.highestModseq = 99n; // ignored without CONDSTORE
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 2000);
+    expect(search).toHaveBeenCalledTimes(1);
+    client.mailbox!.exists = 3;
+    await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 3000);
+    expect(search).toHaveBeenCalledTimes(2);
+  });
+
+  it('records no baseline when SEARCH ALL fails, so the folder is retried', async () => {
+    const mgr = newMgr();
+    const search = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockResolvedValueOnce([1]);
+    const client = mockImapClient({
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      search,
+      mailbox: { exists: 1, uidValidity: 11, highestModseq: 50n },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 1000)).size).toBe(0);
+    expect((await mgr._collectReconcileServerUids(reconcileAccount, client, ['INBOX'], 2000)).get('INBOX')).toEqual(new Set([1]));
+    expect(search).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+});
+
+// ── _drainPendingFolderSyncs — capped drain per tick ────────────────────────
+describe('_drainPendingFolderSyncs', () => {
+  it('starts at most the per-tick cap and leaves the rest queued', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    const started: string[] = [];
+    mgr.syncFolderOnDemand = vi.fn(async (_account, folder) => { started.push(folder); return true; });
+    for (const folder of ['A', 'B', 'C', 'D', 'E']) mgr._pendingFolderSyncs.add(`acct-1:${folder}`);
+    mgr._pendingFolderSyncs.add('other-account:Z');
+
+    expect(mgr._drainPendingFolderSyncs({ id: 'acct-1', user_id: 'user-1' })).toBe(3);
+    // Two of this account's folders remain, plus the other account's key.
+    expect([...mgr._pendingFolderSyncs].sort()).toEqual(['acct-1:D', 'acct-1:E', 'other-account:Z']);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(started).toEqual(['A', 'B', 'C']);
+  });
+});
+
+// ── planRelocateRepairFolders — one corpus, Spam/Trash always separate ──────
+describe('planRelocateRepairFolders', () => {
+  it('repairs every selectable folder when there is no All Mail', () => {
+    expect(planRelocateRepairFolders([
+      { path: 'INBOX' }, { path: 'Archive' }, { path: 'NoSelect', no_select: true },
+    ], new Set())).toEqual(['INBOX', 'Archive']);
+  });
+
+  it('prefers one All Mail pass plus Spam/Trash when All Mail is stored', () => {
+    expect(planRelocateRepairFolders([
+      { path: '[Gmail]/All Mail', special_use: '\\All' },
+      { path: '[Gmail]/Spam', special_use: '\\Junk' },
+      { path: '[Gmail]/Trash', special_use: '\\Trash' },
+      { path: 'INBOX', special_use: '\\Inbox' },
+    ], new Set(['[Gmail]/All Mail', 'INBOX']))).toEqual(['[Gmail]/All Mail', '[Gmail]/Spam', '[Gmail]/Trash']);
+  });
+
+  it('never repairs an unpopulated All Mail; covers stored folders and Spam/Trash', () => {
+    expect(planRelocateRepairFolders([
+      { path: '[Gmail]/All Mail', special_use: '\\All' },
+      { path: '[Gmail]/Starred', special_use: '\\Flagged' },
+      { path: '[Gmail]/Important', special_use: '\\Important' },
+      { path: '[Gmail]/Spam', special_use: '\\Junk' },
+      { path: '[Gmail]/Trash', special_use: '\\Trash' },
+      { path: 'INBOX', special_use: '\\Inbox' },
+      { path: 'Projects' },
+    ], new Set(['INBOX', 'Projects']))).toEqual(['[Gmail]/Spam', '[Gmail]/Trash', 'INBOX', 'Projects']);
+  });
+});
+
+// ── backfill completion markers ─────────────────────────────────────────────
+describe('backfill completion markers', () => {
+  it('is per folder and per UIDVALIDITY epoch', () => {
+    const keys = new Set([backfillCompleteKey('INBOX', 7)]);
+    expect(isBackfillMarkedComplete(keys, 'INBOX', 7)).toBe(true);
+    expect(isBackfillMarkedComplete(keys, 'INBOX', 8)).toBe(false);
+    expect(isBackfillMarkedComplete(keys, 'Archive', 7)).toBe(false);
+    expect(isBackfillMarkedComplete(keys, 'INBOX', null)).toBe(false);
+  });
+
+  it('skips a folder already completed in the same epoch without opening a connection', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    query.mockReset();
+    query.mockImplementation(async sql => {
+      if (String(sql).includes('SELECT uid_validity, total_count FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
+      if (String(sql).includes('FROM account_maintenance_state')) return { rows: [{ exists: 1 }] };
+      return { rows: [] };
+    });
+    const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
+
+    await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('complete');
+    // A completed marker means no backfill connection was even attempted.
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT * FROM email_accounts WHERE id = $1'))).toBe(false);
+  });
+});
+
 // ── syncFolderOnDemand — coalescing + STATUS gate ────────────────────────────
 describe('syncFolderOnDemand', () => {
   const onDemandAccount = { id: 'acct-ondemand', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
@@ -2701,7 +2931,7 @@ describe('_refreshFolderStatuses', () => {
   it('does NOT write uid_next to DB when a change is detected (would self-cancel the sync)', async () => {
     query.mockReset();
     query.mockImplementation((sql) => {
-      if (sql.includes('SELECT path, uid_next FROM folders')) return Promise.resolve({ rows: [{ path: 'Archive', uid_next: 100 }] });
+      if (sql.includes('FROM folders WHERE account_id') && sql.includes('uid_next')) return Promise.resolve({ rows: [{ path: 'Archive', uid_next: 100 }] });
       return Promise.resolve({ rows: [] });
     });
     const client = mockImapClient({ status: vi.fn().mockResolvedValue({ uidNext: 101, messages: 11, unseen: 3 }) });
@@ -2735,7 +2965,7 @@ describe('_refreshFolderStatuses', () => {
     invalidateGtdConfigCache(e2eAccount.id);
     const folderUpserts: unknown[][] = [];
     query.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('SELECT path, uid_next FROM folders')) {
+      if (sql.includes('FROM folders WHERE account_id') && sql.includes('uid_next')) {
         return Promise.resolve({ rows: [{ path: 'INBOX', uid_next: 100 }] });
       }
       if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
@@ -2800,6 +3030,51 @@ describe('_refreshFolderStatuses', () => {
     expect(folderUpserts).toHaveLength(1);
     expect(Number(folderUpserts[0][5])).toBe(101);
   });
+
+  it('writes nothing and queues nothing when STATUS matches the cache', async () => {
+    query.mockReset();
+    query.mockImplementation((sql) => {
+      if (String(sql).includes('FROM folders WHERE account_id') && String(sql).includes('uid_next')) {
+        return Promise.resolve({ rows: [{ path: 'Archive', uid_next: 100, total_count: 11, unread_count: 3 }] });
+      }
+      return Promise.resolve({ rows: [] });
+    });
+    const client = mockImapClient({ status: vi.fn().mockResolvedValue({ uidNext: 100, messages: 11, unseen: 3 }) });
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+
+    await ImapManager.prototype._refreshFolderStatuses.call(mgr, statusAccount, client, new Set(['Archive']));
+
+    expect(mgr._pendingFolderSyncs.has('acct-status:Archive')).toBe(false);
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('total_count = COALESCE'))).toBe(false);
+  });
+
+  it('issues STATUS with bounded concurrency instead of one round trip at a time', async () => {
+    const rows = Array.from({ length: 8 }, (_, index) => ({ path: `F${index}`, uid_next: 10, total_count: 0, unread_count: 0 }));
+    query.mockReset();
+    query.mockImplementation((sql) => {
+      if (String(sql).includes('FROM folders WHERE account_id') && String(sql).includes('uid_next')) return Promise.resolve({ rows });
+      return Promise.resolve({ rows: [] });
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const status = vi.fn(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      inFlight--;
+      return { uidNext: 10, messages: 0, unseen: 0 };
+    });
+    const client = mockImapClient({ status });
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+
+    await ImapManager.prototype._refreshFolderStatuses.call(mgr, statusAccount, client, new Set(rows.map(row => row.path)));
+
+    expect(status).toHaveBeenCalledTimes(8);
+    expect(maxInFlight).toBeGreaterThan(1); // pipelined, not strictly sequential
+    expect(maxInFlight).toBeLessThanOrEqual(4); // but bounded
+  });
 });
 
 // ── runPostRelocateRepair — SEARCH-ALL UID diff + durable marker ────────────
@@ -2810,31 +3085,33 @@ describe('runPostRelocateRepair', () => {
     serverUids: number[],
     localUids: number[],
     recovered: string[],
-    opts: { failFolders?: string[]; remaining?: number[] } = {},
+    opts: { failFolders?: string[]; remaining?: number[] | ((folder: string) => number[]) } = {},
   ) {
     const mgr = new ImapManager({ clients: new Set() });
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
-    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<number> }).repairFolderMissingUids =
+    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<{ recovered: number; remaining: number[] }> }).repairFolderMissingUids =
       async (_account: unknown, folder: string) => {
         if (opts.failFolders?.includes(folder)) throw new Error('mailbox gone');
         const have = new Set(localUids);
         const missing = serverUids.filter(uid => !have.has(uid));
         for (const uid of missing) recovered.push(`${folder}:${uid}`);
-        return missing.length;
+        const remaining = typeof opts.remaining === 'function' ? opts.remaining(folder) : opts.remaining ?? [];
+        return { recovered: missing.length, remaining };
       };
-    (mgr as unknown as { remainingRepairUids: (account: unknown, folder: string) => Promise<number[]> }).remainingRepairUids =
-      async () => opts.remaining ?? [];
     mgr.broadcast = vi.fn();
     return mgr;
   }
 
-  function markerMock(folderRows: Array<{ path: string; no_select: boolean }>) {
+  function markerMock(folderRows: Array<{ path: string; no_select: boolean; special_use?: string | null }>, populatedFolders: string[] = []) {
     query.mockImplementation((sql) => {
       if (typeof sql === 'string' && sql.includes('FROM account_maintenance_state')) {
         return Promise.resolve({ rows: [] }); // marker absent → repair runs
       }
-      if (typeof sql === 'string' && sql.includes('SELECT path, no_select FROM folders')) {
+      if (typeof sql === 'string' && sql.includes('SELECT path, no_select, special_use FROM folders')) {
         return Promise.resolve({ rows: folderRows });
+      }
+      if (typeof sql === 'string' && sql.includes('SELECT DISTINCT folder FROM messages')) {
+        return Promise.resolve({ rows: populatedFolders.map(folder => ({ folder })) });
       }
       return Promise.resolve({ rows: [] });
     });
@@ -2879,7 +3156,7 @@ describe('runPostRelocateRepair', () => {
       if (typeof sql === 'string' && sql.includes('FROM account_maintenance_state')) {
         return Promise.resolve({ rows: [{ completed_at: null }] });
       }
-      if (typeof sql === 'string' && sql.includes('SELECT path, no_select FROM folders')) {
+      if (typeof sql === 'string' && sql.includes('SELECT path, no_select, special_use FROM folders')) {
         return Promise.resolve({ rows: [{ path: 'INBOX', no_select: false }] });
       }
       return Promise.resolve({ rows: [] });
@@ -2917,13 +3194,11 @@ describe('runPostRelocateRepair', () => {
     ]);
     const mgr = new ImapManager({ clients: new Set() });
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
-    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<number> }).repairFolderMissingUids =
+    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<{ recovered: number; remaining: number[] }> }).repairFolderMissingUids =
       async (_account: unknown, folder: string) => {
         if (folder === 'Broken') throw new Error('mailbox gone');
-        return 0;
+        return { recovered: 0, remaining: [] };
       };
-    (mgr as unknown as { remainingRepairUids: (account: unknown, folder: string) => Promise<number[]> }).remainingRepairUids =
-      async (_account: unknown, folder: string) => (folder === 'Broken' ? [1] : []);
     mgr.broadcast = vi.fn();
 
     const result = await ImapManager.prototype.runPostRelocateRepair.call(mgr, repairAccount);
@@ -2949,6 +3224,51 @@ describe('runPostRelocateRepair', () => {
     const markerWrites = query.mock.calls.filter(([sql]) =>
       String(sql).includes('INSERT INTO account_maintenance_state'));
     expect(markerWrites).toHaveLength(0);
+  });
+
+  it('covers Spam and Trash separately from All Mail, and never ingests an unpopulated All Mail', async () => {
+    query.mockReset();
+    markerMock([
+      { path: '[Gmail]/All Mail', no_select: false, special_use: '\\All' },
+      { path: '[Gmail]/Spam', no_select: false, special_use: '\\Junk' },
+      { path: '[Gmail]/Trash', no_select: false, special_use: '\\Trash' },
+      { path: 'INBOX', no_select: false, special_use: '\\Inbox' },
+      { path: 'Projects', no_select: false, special_use: null },
+    ], ['INBOX', 'Projects']);
+    const visited: string[] = [];
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<{ recovered: number; remaining: number[] }> }).repairFolderMissingUids =
+      async (_account: unknown, folder: string) => { visited.push(folder); return { recovered: 0, remaining: [] }; };
+    mgr.broadcast = vi.fn();
+
+    await ImapManager.prototype.runPostRelocateRepair.call(mgr, repairAccount);
+
+    // All Mail holds no local rows → not repaired (it would duplicate the mailbox);
+    // Spam/Trash are excluded from All Mail so they are always covered; common
+    // folders with local rows are repaired directly.
+    expect(visited).toEqual(expect.arrayContaining(['[Gmail]/Spam', '[Gmail]/Trash', 'INBOX', 'Projects']));
+    expect(visited).not.toContain('[Gmail]/All Mail');
+  });
+
+  it('prefers one All Mail pass over the common folders when All Mail is already stored', async () => {
+    query.mockReset();
+    markerMock([
+      { path: '[Gmail]/All Mail', no_select: false, special_use: '\\All' },
+      { path: '[Gmail]/Spam', no_select: false, special_use: '\\Junk' },
+      { path: '[Gmail]/Trash', no_select: false, special_use: '\\Trash' },
+      { path: 'INBOX', no_select: false, special_use: '\\Inbox' },
+    ], ['[Gmail]/All Mail', 'INBOX']);
+    const visited: string[] = [];
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    (mgr as unknown as { repairFolderMissingUids: (account: unknown, folder: string) => Promise<{ recovered: number; remaining: number[] }> }).repairFolderMissingUids =
+      async (_account: unknown, folder: string) => { visited.push(folder); return { recovered: 0, remaining: [] }; };
+    mgr.broadcast = vi.fn();
+
+    await ImapManager.prototype.runPostRelocateRepair.call(mgr, repairAccount);
+
+    expect(visited).toEqual(['[Gmail]/All Mail', '[Gmail]/Spam', '[Gmail]/Trash']);
   });
 });
 
@@ -3058,7 +3378,7 @@ describe('folder body prefetch and the account transport', () => {
     const imapRead = vi.spyOn(mgr, 'fetchMessageBody');
     await mgr.prefetchFolderBodies('acct-1', ['11111111-1111-1111-1111-111111111111']);
     expect(query).toHaveBeenCalledTimes(1);
-    expect(prefetchVisibleBodies).toHaveBeenCalledWith(selected, ['11111111-1111-1111-1111-111111111111'], expect.any(Function));
+    expect(prefetchVisibleBodies).toHaveBeenCalledWith(selected, ['11111111-1111-1111-1111-111111111111'], expect.any(Function), expect.objectContaining({ isSyncRunning: expect.any(Function) }));
     const reader = vi.mocked(prefetchVisibleBodies).mock.calls[0][2];
     const message = { id:'m', uid:1, folder:'INBOX', provider_message_id:'remote', row_version:1 };
     await reader(message);

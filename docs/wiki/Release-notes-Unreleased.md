@@ -2191,3 +2191,63 @@ with a forward migration that drops and rebuilds it (the `0175` precedent).
   settles, and socket tracking/untracking on connect/close.
 - `rateLimiter.test.ts` covers one Redis round trip per request, limit
   enforcement through the script, the in-memory fallback and its cap.
+
+## IMAP maintenance: gated reconciles, durable backfill markers, cached MIME parts
+
+Long-lived IMAP accounts used to repeat whole-mailbox work on every cycle. The
+remote-delete reconciliation issued `UID SEARCH ALL` for every cached folder
+every ~10 minutes, the reconnect path re-walked every folder for backfill, and
+the post-relocate repair searched each folder twice. On a mailbox with many
+folders that is a steady stream of full-folder scans for mailboxes that did not
+change.
+
+Reconciliation is now gated on each folder's mailbox metadata instead of
+running unconditionally. UIDNEXT is deliberately not used: it does not move
+when a message is expunged. With CONDSTORE the server's HIGHESTMODSEQ decides
+(arrivals, flag changes and expunges all move it); without it the message count
+and UIDVALIDITY are the fallback, and a deliberate full sweep still runs once a
+day so a delete plus an arrival that kept the count equal cannot hide forever.
+A backfill that completes now records a durable marker per account, folder and
+UIDVALIDITY, so a reconnect in the same mailbox epoch has nothing historical to
+walk; a server-side rebuild (new UIDVALIDITY) forces a fresh walk. The STATUS
+calls after LIST run a few at a time and write nothing when the answer matches
+the cache, and queued folder syncs drain at most three per tick.
+
+The one-time physical-copy repair now reuses the single `SEARCH ALL` result it
+already fetched to verify its own work instead of a second pass per folder.
+When All Mail is part of the stored corpus it repairs that one mailbox plus
+Spam and Trash (All Mail excludes them) rather than every label view.
+
+Visible-body prefetch runs at most three provider reads at a time, no longer
+downloads Gmail inline images speculatively, and pauses while the account's
+mail sync is running. The Gmail reader fetches inline images with the same
+bounded concurrency and resolves `gmail-part:` references from the MIME tree it
+already read, instead of re-reading the whole message for every part.
+
+### Upgrade and migration
+
+- No migration or configuration change. Markers are ordinary
+  `account_maintenance_state` rows and are written only as backfills complete.
+
+### Known safe limitations
+
+- Reconcile baselines are held in memory: after a restart each folder is
+  reconciled once, then gated again.
+- Without CONDSTORE a delete and an arrival between two checks keep the message
+  count equal; the daily full sweep reconciles it.
+- An unpopulated All Mail is never "repaired": Inboxora deliberately does not
+  store mail under All Mail, so repairing it would duplicate the mailbox. Its
+  contents are covered through the folders that are stored, plus Spam/Trash.
+
+### Validation
+
+- `imapManager.test.ts` covers the reconcile gate (skip on unchanged modseq,
+  search on modseq/UIDVALIDITY/count changes, daily sweep, NOMODSEQ fallback,
+  no baseline after a failed search), capped folder-sync drain, backfill marker
+  keying by folder and UIDVALIDITY, repair planning for All Mail/Spam/Trash,
+  and reuse of one UID set for repair verification.
+- `gmailMailBody.test.ts` covers part references resolved from an already
+  fetched MIME tree (one message fetch) and bounded inline-image concurrency.
+- `mailBodyPrefetch.test.ts` and `mailBodyPrefetch.integration.test.ts` cover
+  the bounded prefetch concurrency, the pause while the account sync runs, and
+  the Gmail prefetch that does not download inline images.
