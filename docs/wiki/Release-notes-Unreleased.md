@@ -7,6 +7,69 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Message body serving: one pass per open, revalidated
+
+Opening a message used to run the whole body pipeline again: several cid/http
+regex passes, head stripping, snippet regeneration, remote-image detection, the
+default remote-image blocking pass and an unconditional `body_last_opened_at`
+write. The body route now serves a versioned response with an `ETag` and
+`Cache-Control: private, no-cache`: a client that revalidates with
+`If-None-Match` gets `304` before any of those passes run. The blocked-image
+variant (the default when remote images are blocked) is memoized per body and
+image policy in a bounded in-process LRU of 128 entries / 32 MiB; the canonical
+cached HTML is still never modified, and the sanitization policy and the
+`remoteImages=1` opt-in are unchanged. Two concurrent opens of the same message
+now share one provider fetch, sanitize and cache write.
+
+Access tracking is debounced: `body_last_opened_at` is written at most once per
+hour per message, both from the body read and from the browser-memory touch
+endpoint, and the frontend touches a copy at most once a minute. This keeps the
+retention decision accurate without a row update per open.
+
+A cached body that still contains `cid:` references no longer forces a provider
+fetch on every open. After one failed or incomplete resolution the backend
+records `messages.body_cid_unresolved_at` and serves the cache; the marker
+suppresses retries for 24 hours, after which one attempt is made again. The
+plain-text alternative is no longer returned alongside HTML unless the client
+asks with `includeText=1`, and the attachment JSON is parsed once per request.
+
+### Upgrade and migration
+
+`0189_message_body_cid_marker.sql` (after `0186`) adds the nullable
+`messages.body_cid_unresolved_at` column and replaces the existing body-cache
+trigger function so a new body never inherits an old marker. It is additive and
+rewrites no rows. Apply migrations before rolling out this backend: the read path
+treats a missing marker as "not marked", but the marker write needs the column.
+
+### Known safe limitations
+
+- The blocked-variant memo and the single flight are per backend process; two
+  instances still compute a variant once each, and the LRU eviction just means a
+  later open recomputes it.
+- The unresolved-cid marker is a degradation signal, not a proof: for up to 24
+  hours a message with unresolved inline images is served with those references
+  intact instead of retrying the provider. A later body write clears it.
+- ETags are per response variant (image policy and text inclusion included), so
+  changing the policy or requesting `includeText=1` correctly misses the 304.
+- The access debounce means `body_last_opened_at` can be up to an hour behind a
+  real opening; retention windows are measured in days, so eviction decisions are
+  unaffected.
+
+### Validation
+
+- `backend/src/routes/mail.graphBody.test.ts` covers the 304 (no second blocking
+  pass), the memoized blocked variant across three opens, one shared provider
+  fetch and cache write for two concurrent opens, the cid marker serving the
+  cache, the marker persisted when a cid retry fails, and the text alternative
+  being omitted unless requested.
+- `backend/src/routes/mail.cacheAccess.integration.test.ts` on PostgreSQL 16
+  asserts that opens and browser-memory touches inside the window leave
+  `body_last_opened_at` unchanged and that a stale timestamp advances.
+- `backend/src/services/migrationIntegrity.test.ts` pins migration `0187` after
+  `0186`, and `mail.relocate.test.ts` guards the marker in the relocate column
+  list. The full backend suite passes (4,909 passed / 860 skipped), as do
+  `tsc --noEmit` and ESLint on the touched files; frontend typecheck and ESLint
+  pass for `ConversationReader.tsx`.
 ## Transactions no longer wrap provider I/O or lock waits
 
 A mail action (archive or move through IMAP) used to run its provider round trip

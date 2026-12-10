@@ -51,4 +51,26 @@ describe.skipIf(!enabled)('foreground message access and cache eviction',()=>{
     expect((await fetch(`${base}/api/mail/messages/${id}/body-access`,{method:'POST',headers:{'x-test-user':user}})).status).toBe(200);
     expect((await expire()).evicted).toBe(0);expect(mocks.read).not.toHaveBeenCalled();
   });
+  const openedAt=async()=>((await query('SELECT body_last_opened_at FROM messages WHERE id=$1',[id])).rows[0].body_last_opened_at as Date);
+  it('does not rewrite body_last_opened_at for opens inside the debounce window',async()=>{
+    expect((await get()).status).toBe(200);
+    const first=await openedAt();expect(first).not.toBeNull();
+    expect((await get()).status).toBe(200);
+    expect((await openedAt()).getTime()).toBe(first.getTime());
+    // Outside the window the next open records the access again.
+    await query("UPDATE messages SET body_last_opened_at=clock_timestamp()-INTERVAL '2 hours' WHERE id=$1",[id]);
+    const stale=await openedAt();
+    expect((await get()).status).toBe(200);
+    expect((await openedAt()).getTime()).toBeGreaterThan(stale.getTime());
+  });
+  it('debounces browser-memory touches per message',async()=>{
+    await query('UPDATE messages SET body_last_opened_at=clock_timestamp() WHERE id=$1',[id]);
+    const fresh=await openedAt();
+    expect((await fetch(`${base}/api/mail/messages/${id}/body-access`,{method:'POST',headers:{'x-test-user':user}})).status).toBe(200);
+    expect((await openedAt()).getTime()).toBe(fresh.getTime());
+    await query("UPDATE messages SET body_last_opened_at=clock_timestamp()-INTERVAL '2 hours' WHERE id=$1",[id]);
+    const stale=await openedAt();
+    expect((await fetch(`${base}/api/mail/messages/${id}/body-access`,{method:'POST',headers:{'x-test-user':user}})).status).toBe(200);
+    expect((await openedAt()).getTime()).toBeGreaterThan(stale.getTime());
+  });
 });
