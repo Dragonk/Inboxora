@@ -578,3 +578,52 @@ describe('native address book deletion routing',()=>{
    expect(collectionManagement.remove).not.toHaveBeenCalled();
  });
 });
+
+describe('contact list paging', () => {
+  const listRow = (id: string) => ({ id, uid: id, book_source: 'local', book_source_access: null, book_user_access: null });
+
+  it('returns hasMore from the extra row and the exact total for the first page', async () => {
+    query.mockImplementation(async sql => {
+      if (sql.includes('FROM users')) return { rows: [{ id: 'user-1' }] };
+      if (sql.includes('SELECT COUNT(*) FROM contacts c')) return { rows: [{ count: '7' }] };
+      if (sql.includes('FROM contacts c') && sql.includes('ORDER BY')) return { rows: [listRow('1'), listRow('2'), listRow('3')] };
+      throw new Error(`Unexpected query: ${sql}`);
+    });
+    const server = createApp().listen(0);
+    try {
+      const response = await fetch(`http://127.0.0.1:${listeningPort(server)}/api/contacts?limit=2`);
+      expect(response.status).toBe(200);
+      const body = await response.json() as { contacts: Array<{ id: string }>; total?: number; hasMore: boolean };
+      // The third row only proves there is another page; it is not returned.
+      expect(body.contacts.map(contact => contact.id)).toEqual(['1', '2']);
+      expect(body.total).toBe(7);
+      expect(body.hasMore).toBe(true);
+      const listCall = query.mock.calls.find(([sql]) => sql.includes('ORDER BY'));
+      const listParams = listCall?.[1] ?? [];
+      expect(listParams[listParams.length - 2]).toBe(3);
+      expect(listParams[listParams.length - 1]).toBe(0);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('does not repeat the count on later pages and reports the last page', async () => {
+    query.mockImplementation(async sql => {
+      if (sql.includes('FROM users')) return { rows: [{ id: 'user-1' }] };
+      if (sql.includes('FROM contacts c') && sql.includes('ORDER BY')) return { rows: [listRow('3')] };
+      throw new Error(`Later pages must not run this query: ${sql}`);
+    });
+    const server = createApp().listen(0);
+    try {
+      const response = await fetch(`http://127.0.0.1:${listeningPort(server)}/api/contacts?limit=2&offset=2`);
+      expect(response.status).toBe(200);
+      const body = await response.json() as { contacts: Array<{ id: string }>; total?: number; hasMore: boolean };
+      expect(body.contacts.map(contact => contact.id)).toEqual(['3']);
+      expect(body.total).toBeUndefined();
+      expect(body.hasMore).toBe(false);
+      expect(query.mock.calls.some(([sql]) => sql.includes('SELECT COUNT(*) FROM contacts c'))).toBe(false);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+});

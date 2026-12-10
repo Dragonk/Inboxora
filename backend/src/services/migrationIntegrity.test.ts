@@ -156,6 +156,32 @@ describe('migration integrity', () => {
     expect(statements).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('indexes the contacts list order, per-book counts and lower(primary_email) lookup in 0183 after 0182', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0182_worker_backlog_indexes.sql') + 1]).toBe('0183_contact_list_and_lookup_indexes.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0183_contact_list_and_lookup_indexes.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // Complete statements: the expressions and the DESC direction must match
+    // what the list query and the duplicate lookup actually ask for.
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS contacts_user_list_order_idx
+  ON contacts (
+    user_id,
+    is_auto,
+    send_count DESC,
+    lower(COALESCE(display_name, primary_email, '')),
+    id
+  );`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS contacts_book_user_count_idx
+  ON contacts (address_book_id, user_id);`);
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS contacts_book_lower_primary_email_idx
+  ON contacts (address_book_id, lower(primary_email))
+  WHERE primary_email IS NOT NULL;`);
+    const route = readFileSync(join(process.cwd(), 'src/routes/contacts.ts'), 'utf8');
+    expect(route).toContain("lower(coalesce(c.display_name, c.primary_email, '')) ASC");
+    expect(route).toContain('lower(primary_email) = $2');
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');

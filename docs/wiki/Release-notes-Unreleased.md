@@ -123,6 +123,62 @@ terminal, unleased rows. The storage-maintenance PostgreSQL integration test
 inserts terminal, `outcome_unknown`, leased and pending rows and asserts that
 only the old terminal ones are removed. The full chain was applied to a fresh
 PostgreSQL 16 database and every new index was verified valid.
+## Contact list paging, address-book counts and contact lookup indexes
+
+`GET /api/contacts` no longer runs an exact `COUNT(*)` over the filtered set on
+every page. The list query fetches one row beyond the page and returns
+`hasMore`; the exact `total` is computed only for the first page. The web client
+keeps the last known total and follows `hasMore` for infinite scroll, so later
+pages omit `total` from the response. A consumer must keep the previous value
+rather than treating the absence as zero.
+
+The address-book list (`GET /api/contacts/address-books`) counts each book with
+a covering index instead of aggregating every contact of every book through a
+`LEFT JOIN`. Counts remain exact after contact creation, deletion and moves
+between books because the count is still read from the contacts table.
+
+Migration `0183_contact_list_and_lookup_indexes.sql` adds three indexes
+(additive only, `-- no-transaction`, every index
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`): a composite index matching the
+contact list order (`user_id`, `is_auto`, `send_count DESC`, normalized name,
+`id`), a covering index for the per-book counts, and an expression index for
+the provider-write duplicate lookup that compares `lower(primary_email)` inside
+one address book.
+
+### Upgrade and rollout
+
+Migration order: `0183` must run after `0182_worker_backlog_indexes.sql`. The
+audit named `0182` for the contact list index, but that number was already used
+on `main`. Apply the migration before restarting the backend (the API works
+without the indexes, but the list keeps sorting without them). Each
+`CONCURRENTLY` build scans its table twice without blocking contact sync,
+imports or writes, so expect background I/O and temporary disk for the index
+files rather than downtime. An interrupted build can leave an `INVALID` index
+that `IF NOT EXISTS` will not replace; repair it with a follow-up migration that
+drops and rebuilds the index (the `0175` precedent). No row is rewritten and no
+existing index is dropped, so there is nothing to backfill or roll back beyond
+dropping the new indexes.
+
+### Known safe limitations
+
+- `total` is absent on contact pages after the first; the web client retains it.
+  A client that needs an exact count can request the first page again.
+- The per-book count still visits one index entry per contact in that book. It
+  avoids the heap and the cross-book aggregate, but it is not a constant-time
+  maintained counter.
+
+### Validation
+
+The migration-integrity suite pins the `-- no-transaction` marker and every
+index statement. Route tests cover the limit+1 boundary, `hasMore` and the
+absence of the `COUNT(*)` on later pages. The address-book presentation
+PostgreSQL test covers counts after insert, delete and move between books, and
+an index integration test applies the real migration DDL and asserts the
+planner chooses the list-order index (without a sort), the index-only per-book
+count and the expression index for the `lower(primary_email)` lookup. On a
+200,000-contact PostgreSQL 16 dataset the ordered first page dropped from
+~45 ms to ~0.1 ms, the duplicate lookup from ~19 ms to ~0.06 ms and the
+address-book count from ~52 ms to ~12 ms.
 ## Gmail baseline dedupe
 
 A Gmail baseline re-fetched the same thread once for every folder-bearing label
