@@ -1957,3 +1957,78 @@ clients that do not send it get the bounded live behaviour.
 - The PostgreSQL-backed `mailSearch.integration.test.ts`,
   `graphMailSearch.integration.test.ts` and `mcp.integration.test.ts` pass
   against a throwaway PostgreSQL 16 database with the full migration chain.
+
+## Conversation Engine indexes, bounded realtime fan-out and one-trip rate limiting
+
+The remaining database and realtime findings of the 2026-12 performance audit
+(I11, I13, I18) are addressed without changing mail semantics.
+
+`0190_ce_supporting_indexes.sql` (after `0188_mail_action_claims.sql`, additive,
+`-- no-transaction`, `CREATE INDEX CONCURRENTLY IF NOT EXISTS`) adds four
+supporting indexes, each pinned to the exact query it serves by the
+migration-integrity suite:
+
+- `logical_messages_series_lookup_idx` on
+  `(user_id, account_id, canonical_subject, message_date DESC)` serves the
+  bounded seven-day candidate lookup used by automated-series threading.
+- `unresolved_message_references_pending_idx` on
+  `(user_id, account_id, referenced_message_id) WHERE resolved_at IS NULL`
+  serves the reference-resolution update that only ever matches waiting rows.
+- `unresolved_message_references_resolved_idx` on
+  `(user_id, account_id, resolved_logical_message_id)` serves the merge remap
+  and force-exclude reset, and is the referencing side of the
+  `ON DELETE SET NULL` foreign key.
+- `conversation_evidence_logical_message_idx` on
+  `(user_id, account_id, logical_message_id)` serves the evidence merge and
+  deletes and the `ON DELETE CASCADE` foreign key; the existing unique index
+  leads with `conversation_id` and cannot serve them.
+
+The WebSocket fan-out keeps a per-user socket index (registered on
+authentication, removed on close or drop) instead of iterating every connected
+client for every event. Refresh-hint events for one account
+(`sync_complete`, `folders_synced`, `flags_synced`, `folder_unchanged`,
+`folder_updated`, `gtd_sections_updated`, `snooze_wakeup`) are coalesced for
+100 ms with the newest payload winning; events carrying data are never
+coalesced. The mail-flag batch already emits one `message_flags`,
+`sync_complete`, `folders_synced` and mail-state group per account (250 ms), so
+no further change was needed there. A socket whose `bufferedAmount` exceeds
+1 MiB is dropped (terminated and untracked) instead of accumulating an
+unbounded buffer. Concurrent tabs now share one in-flight
+`connectAllForUser` run per user.
+
+The Redis rate limiter performs one Lua round trip per request
+(INCR + PTTL + conditional PEXPIRE) instead of three commands, with identical
+fixed-window semantics. The in-memory fallback used during a Redis outage is
+swept every 256 writes (and once a minute) and capped at 4096 live windows, so a
+long outage with many distinct keys cannot grow it without bound; an evicted
+key restarts its window, which is the fallback's existing fail-open behaviour.
+
+### Upgrade and migration
+
+Apply `0190_ce_supporting_indexes.sql` before rolling out this backend. The
+indexes are additive and built concurrently; an interrupted concurrent build
+can leave an INVALID index that `IF NOT EXISTS` will not replace, so repair it
+with a forward migration that drops and rebuilds it (the `0175` precedent).
+
+### Known safe limitations
+
+- Coalescing delays a refresh hint by at most 100 ms; the client refetches
+  current state, so no data is lost. Error, connection and data-carrying events
+  are delivered immediately.
+- A dropped slow socket reconnects with its own backoff; the server does not
+  replay missed events, and the client's bounded read fallback covers them.
+- Evicting an in-memory rate-limit window during an outage resets that key's
+  counter; this only affects the fallback while Redis is unavailable.
+
+### Validation
+
+- `migrationIntegrity.test.ts` pins every complete index statement and asserts
+  each index's columns exist in the predicate of its query in
+  `conversationPersistence.ts`.
+- `imapManager.test.ts` covers owner-scoped fan-out (tracked and fallback), the
+  slow-socket drop (no send, terminated, untracked), per-account coalescing and
+  the rule that data-carrying events are never coalesced.
+- `websocket.test.ts` covers one reconnect for two tabs, a fresh run after it
+  settles, and socket tracking/untracking on connect/close.
+- `rateLimiter.test.ts` covers one Redis round trip per request, limit
+  enforcement through the script, the in-memory fallback and its cap.
