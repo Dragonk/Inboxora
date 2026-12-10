@@ -12,7 +12,8 @@
 // being maintained by hand, and a unit test fails when the committed file drifts
 // from `buildAppearanceBootScript()`.
 import { DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME, THEMES } from '../themes.ts';
-import { FONT_SETS, THEME_FONT } from '../fonts.ts';
+import { CHROME_FONT_FAMILIES, FONT_SETS, THEME_FONT, fontFamiliesForSet } from '../fonts.ts';
+import { FONT_FAMILY_LATIN_REGULAR, FONT_FAMILY_STYLESHEETS } from '../fonts.generated.ts';
 import { DEFAULT_LAYOUT, LAYOUTS } from '../layouts.ts';
 
 /** Repository path of the generated script. */
@@ -48,6 +49,20 @@ function fontData(): Record<string, Record<string, string>> {
   return fonts;
 }
 
+// Per set: the self-hosted families it renders with (plus always-on chrome),
+// their versioned stylesheet URLs and the latin regular face to preload.
+function fontLoadData(): {
+  families: Record<string, string[]>;
+  stylesheets: Record<string, string>;
+  latin: Record<string, string>;
+} {
+  const families: Record<string, string[]> = {};
+  for (const name of Object.keys(FONT_SETS)) {
+    families[name] = [...new Set([...fontFamiliesForSet(name), ...CHROME_FONT_FAMILIES])];
+  }
+  return { families, stylesheets: FONT_FAMILY_STYLESHEETS, latin: FONT_FAMILY_LATIN_REGULAR };
+}
+
 function layoutData(): Record<string, [number, number, number | null]> {
   const layouts: Record<string, [number, number, number | null]> = {};
   for (const [name, layout] of Object.entries(LAYOUTS)) layouts[name] = [layout.rowPy, layout.rowPx, layout.listWidth];
@@ -62,6 +77,10 @@ function layoutData(): Record<string, [number, number, number | null]> {
 export function buildAppearanceBootScript(): string {
   const themes = JSON.stringify(themeData());
   const fonts = JSON.stringify(fontData());
+  const fontLoad = fontLoadData();
+  const fontFamilies = JSON.stringify(fontLoad.families);
+  const fontStylesheets = JSON.stringify(fontLoad.stylesheets);
+  const fontLatin = JSON.stringify(fontLoad.latin);
   const layouts = JSON.stringify(layoutData());
   const themeFonts = JSON.stringify(THEME_FONT);
   const keys = JSON.stringify(APPEARANCE_BOOT_STORAGE_KEYS);
@@ -82,6 +101,9 @@ export function buildAppearanceBootScript(): string {
     var K = ${keys};
     var THEMES = ${themes};
     var FONTS = ${fonts};
+    var FONT_FAMILIES = ${fontFamilies};
+    var FONT_STYLESHEETS = ${fontStylesheets};
+    var FONT_LATIN = ${fontLatin};
     var LAYOUTS = ${layouts};
     var THEME_FONT = ${themeFonts};
     var DEFAULTS = ${defaults};
@@ -151,6 +173,33 @@ export function buildAppearanceBootScript(): string {
     var fontVars = FONTS[fontKey] || FONTS.default || {};
     for (var fontVar in fontVars) {
       if (Object.prototype.hasOwnProperty.call(fontVars, fontVar)) d.style.setProperty(fontVar, fontVars[fontVar]);
+    }
+
+    // Only the active set's font stylesheets are requested. Each family is
+    // preloaded with its latin regular face (the subset above the fold uses)
+    // and then declared with a stylesheet link; other sets load on demand when
+    // the picker or a set switch asks for them (loadFontSet in fonts.ts).
+    var families = FONT_FAMILIES[fontKey] || FONT_FAMILIES.default || [];
+    var head = document.head || d;
+    var fontLink = function (rel, href, family) {
+      var link = document.createElement('link');
+      link.rel = rel;
+      link.href = href;
+      link.setAttribute('data-font-family', family);
+      if (rel === 'preload') {
+        link.as = 'font';
+        link.type = 'font/woff2';
+        link.crossOrigin = 'anonymous';
+      }
+      head.appendChild(link);
+    };
+    for (var fi = 0; fi < families.length; fi++) {
+      var latin = FONT_LATIN[families[fi]];
+      if (latin) fontLink('preload', latin, families[fi]);
+    }
+    for (var fj = 0; fj < families.length; fj++) {
+      var sheet = FONT_STYLESHEETS[families[fj]];
+      if (sheet) fontLink('stylesheet', sheet, families[fj]);
     }
 
     // Layout mirrors applyLayout(key, savedPanelWidth()): the preset padding plus

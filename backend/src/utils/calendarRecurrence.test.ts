@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calendarResources, mergeCalendarResource, projectCalendarResource, rruleFromCalendarResource, setSeriesRecurrence, truncateSeriesBefore } from './calendarRecurrence.js';
+import { calendarResourceComponents, calendarResources, mergeCalendarResource, projectCalendarResource, rruleFromCalendarResource, setSeriesRecurrence, truncateSeriesBefore } from './calendarRecurrence.js';
 import { parseCalendarEvent } from './ical.js';
 import type { ParsedICalendarEvent } from './ical.js';
 import type { ProjectedEvent } from './calendarRecurrence.js';
@@ -46,6 +46,19 @@ describe('recurring calendar resources', () => {
    expect(events).toHaveLength(3);
    expect(startIso(findEvent(events, 'Moved'))).toBe('2026-04-06T09:00:00.000Z');
  });
+ it('shares one parsed VTIMEZONE across every event group', () => {
+   const timezone = ['BEGIN:VTIMEZONE', 'TZID:Europe/Warsaw', 'BEGIN:STANDARD', 'DTSTART:19701025T030000', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0100', 'END:STANDARD', 'BEGIN:DAYLIGHT', 'DTSTART:19700329T020000', 'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0200', 'END:DAYLIGHT', 'END:VTIMEZONE'].join('\r\n');
+   const event = (uid: string, day: string) => ['BEGIN:VEVENT', `UID:${uid}`, `DTSTART;TZID=Europe/Warsaw:202601${day}T090000`, `SUMMARY:${uid}`, 'END:VEVENT'].join('\r\n');
+   const raw = ['BEGIN:VCALENDAR', 'VERSION:2.0', timezone, event('series-a', '01'), event('series-b', '02'), 'END:VCALENDAR'].join('\r\n');
+   const groups = calendarResourceComponents(raw);
+   expect(groups).toHaveLength(2);
+   const zones = groups.map(group => group.getFirstSubcomponent('vtimezone'));
+   expect(zones[0]).not.toBeNull();
+   // The same parsed jCal array is reused: the zone is parsed once, not deep-cloned per group.
+   expect(zones[0]!.jCal).toBe(zones[1]!.jCal);
+   for (const group of groups) expect(group.toString()).toContain('BEGIN:VTIMEZONE');
+ });
+
  it('writes a cancellation at the occurrence it names, not at the series start', () => {
    const replacement = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:series', 'DTSTART;TZID=Europe/Warsaw:20260322T090000', 'DTEND;TZID=Europe/Warsaw:20260322T100000', 'SUMMARY:Weekly', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
    const merged = mergeCalendarResource(resource(), replacement, '2026-04-05T09:00:00', true);

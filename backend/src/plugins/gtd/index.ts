@@ -6,7 +6,7 @@
 // of its own. GTD's code still lives under routes/ and services/; later phases move its
 // storage and UI behind the plugin boundary. Behavior is unchanged.
 import gtdRoutes from './routes.js';
-import { relocateExemptFolders, sectionsChanged, inboxIngest, afterLabelCopy, afterLabelRemove, onMailMutation, onSentMessage, onUserDelete, enrichAccount, validateAccountSettings, persistAccountSettings, onAccountIdentityChanged, onPluginActivationChanged, gtdEnabledForAccount, gtdSyncTick } from './hooks.js';
+import { relocateExemptFolders, sectionsChanged, inboxIngest, afterLabelCopy, afterLabelRemove, onMailMutation, onSentMessage, onUserDelete, enrichAccount, enrichAccounts, validateAccountSettings, persistAccountSettings, onAccountIdentityChanged, onPluginActivationChanged, gtdEnabledForAccount, gtdSyncTick } from './hooks.js';
 
 export const gtdPlugin = {
   id: 'gtd',
@@ -41,6 +41,7 @@ export const gtdPlugin = {
     // plugin config store, and invalidate GTD's identity cache. This is the account-scoped settings
     // surface future plugins reuse.
     enrichAccount,
+    enrichAccounts,
     validateAccountSettings,
     persistAccountSettings,
     onAccountIdentityChanged,

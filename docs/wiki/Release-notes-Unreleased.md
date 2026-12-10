@@ -2119,3 +2119,83 @@ with a forward migration that drops and rebuilds it (the `0175` precedent).
   settles, and socket tracking/untracking on connect/close.
 - `rateLimiter.test.ts` covers one Redis round trip per request, limit
   enforcement through the script, the in-memory fallback and its cap.
+
+## Long-tail render and query costs
+
+The remaining findings of the 2026-12 performance audit (J13, J17, J19, G17, G18, L13, L14)
+are fixed without changing behaviour.
+
+**Fonts (J13, J19).** `public/fonts/fonts.css` was one 344 KB (13.3 KB gzip) render-blocking
+stylesheet declaring all 864 faces of the 64 bundled families, while one font set renders
+with three or four of them. It is now one stylesheet per family under
+`public/fonts/families/`, and `scripts/selfhost-fonts.py` also generates
+`src/fonts.generated.ts` with the family manifest. The pre-paint boot script loads only the
+active set's stylesheets (plus JetBrains Mono, which chrome renders directly), preloads their
+latin regular faces, and leaves the other sets to `loadFontSet()` when the picker opens or the
+set is selected. `font-display: swap` and every `unicode-range` are unchanged. Each stylesheet
+URL carries a `?v=` content hash, so the immutable `/fonts/` cache rule stays correct: a
+catalog update changes the URL instead of staying invisible for a year. The default set is
+19.5 KB raw / 2.2 KB gzip of CSS instead of 344 KB / 13.3 KB.
+
+**React Router (J17).** react-router 7's exports map resolves every condition to
+`dist/development/*`, so the production bundle kept its development warnings. The Vite build
+now aliases `react-router` and `react-router/dom` to the production entries; `vite dev` still
+uses the development build. Measured entry chunk: 143,813 -> 142,516 bytes, with the
+dev-gated warning strings absent from the build.
+
+**Calendar (G17, G18).** Grouping a calendar document into one resource per UID deep-cloned
+every VTIMEZONE for every group. The document's zones are now parsed once and each group gets
+a thin component over the shared jCal data (read-only; a consumer that mutates still clones).
+Measured on 20 zones x 200 event groups: 64.9 ms -> 3.1 ms per grouping. ICS folding
+re-measured the accumulated chunk for every character; it is now one pass with a running
+UTF-8 octet count, byte-identical for ASCII and multi-byte text (the invitation writer reuses
+it with its 75/74-octet limits). On a 1.6 MB mixed UTF-8 line: 136.6 ms -> 60.9 ms.
+
+**Accounts (L13, L14).** `GET /api/accounts` ran one plugin-config query per account through
+GTD's `enrichAccount`; a batched `enrichAccounts` hook now reads them all with one
+`account_id = ANY(...)` query. `GET /api/accounts/:id/folders` ran an ownership query and then
+a folder query; it is now one ownership-joined `LEFT JOIN` query that still distinguishes an
+owned account with no folders from a missing one. No ETag was added: `folders.updated_at`
+exists, but unread/total counter updates and other mutations do not bump it, so it cannot
+validate the body.
+
+### Known safe limitations
+
+- Font stylesheets are inserted by the boot script instead of a parser-blocking link, so the
+  first paint may use fallback faces until the small active set arrives; `font-display: swap`
+  already allowed that swap.
+- The boot script carries the family/stylesheet/preload manifest and grows to about 9.7 KB
+  gzip (from about 5.6 KB); it replaces the 13.3 KB gzip render-blocking catalog.
+- A set's stylesheets stay loaded after switching away from it (they are not unloaded), which
+  is deliberate: removing a stylesheet would reflow text.
+- The react-router production alias applies to builds only; development keeps the warnings.
+- The shared VTIMEZONE jCal is read-only by contract: `parseCalendarEvent` clones before
+  mutating a multi-event root. A future consumer that mutates a group's zone in place would
+  affect the other groups of that document.
+- The folders list has no ETag/304 until the table tracks a version for every mutation.
+
+### Validation
+
+- `frontend/src/fonts.test.ts`: every family stylesheet's `?v=` matches its content, every
+  bundled family is referenced by a set, the default set resolves to three families and a
+  system-font set to none, every family has a latin preload face, and `index.html` no longer
+  links the monolith.
+- `frontend/src/boot/appearanceBoot.test.ts`: the boot script loads only the active set's
+  stylesheets (another set's families are not requested), preloads them as fonts, and loads
+  only the chrome family for a system-font set.
+- `frontend/vite.config.test.ts`: build aliases both react-router entries to production and
+  the dev server does not.
+- `backend/src/utils/icalText.test.ts`: folding is byte-identical to the previous
+  implementation across ASCII, 2-byte, 4-byte and mixed UTF-8, round-trips through unfolding,
+  every physical line is at most 75 octets, and a ~1.1M-character line folds in one pass.
+- `backend/src/utils/calendarRecurrence.test.ts`: two event groups share the same parsed
+  VTIMEZONE jCal array and both still serialize it.
+- `backend/src/services/calendarInvitation.test.ts`: a long UTF-8 summary unfolds intact.
+- `backend/src/plugins/gtd/hooks.test.ts`: `enrichAccounts` makes one config read for several
+  accounts and keeps the per-account defaults.
+- `backend/src/routes/accounts.list.test.ts`: the list route calls one batched hook (two SQL
+  reads total) and the folders route answers from one query, with 404 for a missing account
+  and [] for an owned account without folders.
+- Full suites: frontend 4,171 tests pass, `npm run build` and the bundle budget pass
+  (197.5 KB gzip against 210 KB); backend 397 files / 4,962 tests pass (77 files / 863 tests
+  skipped), `tsc --noEmit` and ESLint with zero warnings pass on the touched files.

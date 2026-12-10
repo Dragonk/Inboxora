@@ -41,10 +41,14 @@ export function calendarResourceComponents(raw: string): ICAL.Component[] {
     if (existing) existing.push(event);
     else groups.set(key, [event]);
   }
+  // The document's VTIMEZONE payload is identical for every group. Parse it
+  // once and give each group a thin component over the shared jCal data
+  // instead of deep-cloning every zone per event group.
+  const timeZones = root.getAllSubcomponents('vtimezone').map(zone => zone.jCal);
   return [...groups.values()].map(events => {
     const calendar = new ICAL.Component('vcalendar');
     calendar.addPropertyWithValue('version', '2.0');
-    for (const zone of root.getAllSubcomponents('vtimezone')) calendar.addSubcomponent(new ICAL.Component(structuredClone(zone.toJSON())));
+    for (const zone of timeZones) calendar.addSubcomponent(new ICAL.Component(zone));
     for (const event of events) calendar.addSubcomponent(new ICAL.Component(structuredClone(event.toJSON())));
     return calendar;
   });

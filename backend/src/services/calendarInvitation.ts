@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ComposedMail } from './composedMail.js';
 import { withInvitationAlias } from './calendarInvitationSender.js';
 import { descriptionContentLines } from '../utils/richText.js';
+import { foldICalendarLineWithLimits } from '../utils/icalText.js';
 
 function escapeICalendarText(value: unknown): string {
   return String(value || '')
@@ -36,18 +37,8 @@ function formatRecurrenceId(value: string | number | Date, allDay: boolean): str
 }
 
 function foldICalendarLine(line: string) {
-  const chunks: string[] = [];
-  let chunk = '';
-  let limit = 75;
-  for (const character of line) {
-    if (Buffer.byteLength(chunk + character, 'utf8') > limit && chunk) {
-      chunks.push(chunk);
-      chunk = character;
-      limit = 74;
-    } else chunk += character;
-  }
-  chunks.push(chunk);
-  return chunks.join('\r\n ');
+  // Invitations allow 75 octets on the first line and 74 after the leading space.
+  return foldICalendarLineWithLimits(line, 75, 74);
 }
 
 /** One invitation to render and send. */

@@ -1,3 +1,5 @@
+import { FONT_FAMILY_LATIN_REGULAR, FONT_FAMILY_STYLESHEETS } from './fonts.generated.ts';
+
 // Each font set defines:
 //   sans  — UI chrome, body text, message list
 //   mono  — code, headers display, email metadata
@@ -421,19 +423,78 @@ export const FONT_SETS = {
 // runtime already falls back to FONT_SETS.default for unknown keys.
 const FONT_SETS_BY_KEY: Record<string, (typeof FONT_SETS)[keyof typeof FONT_SETS]> = FONT_SETS;
 
-// Fonts are self-hosted and declared up front in public/fonts/fonts.css (loaded from
-// index.html), so there is nothing to fetch at runtime. Kept as an exported no-op
-// because AdminPanel still imports it. A declared @font-face never downloads until the
-// active font-family references it, so switching sets costs no network request.
-export function loadFontSet(_fontKey?: string): void {
-  // Intentionally empty: the @font-face rules are always present and the browser
-  // lazy-loads only the active set, so there is nothing to do at runtime.
+// Chrome (admin panel, message headers) always renders JetBrains Mono, whichever
+// font set is active, so its stylesheet is loaded with every set.
+export const CHROME_FONT_FAMILIES = ['JetBrains Mono'];
+
+/** Family names a font set renders with that have a self-hosted stylesheet. */
+export function fontFamiliesForSet(fontKey: string): string[] {
+  const set = FONT_SETS_BY_KEY[fontKey] || FONT_SETS.default;
+  const families = new Set<string>();
+  for (const value of Object.values(set.vars)) {
+    for (const match of String(value).matchAll(/'([^']+)'/g)) {
+      if (FONT_FAMILY_STYLESHEETS[match[1]]) families.add(match[1]);
+    }
+  }
+  return [...families];
 }
 
-// Apply a font set: update the CSS custom properties. The self-hosted @font-face rules
-// are already present, so the browser lazy-loads only the active set's files.
+// Hrefs already in the document: the pre-paint boot script loads the active set
+// before this module runs, so a plain module-level Set would duplicate its links.
+let loadedFontHrefs: Set<string> | null = null;
+function fontHrefs(): Set<string> {
+  if (!loadedFontHrefs) {
+    loadedFontHrefs = new Set();
+    if (typeof document !== 'undefined') {
+      for (const link of document.querySelectorAll('link[data-font-family]')) {
+        const href = link.getAttribute('href');
+        if (href) loadedFontHrefs.add(href);
+      }
+    }
+  }
+  return loadedFontHrefs;
+}
+
+function appendFontLink(rel: 'stylesheet' | 'preload', href: string, family: string): void {
+  if (typeof document === 'undefined') return;
+  if (fontHrefs().has(href)) return;
+  loadedFontHrefs!.add(href);
+  const head = document.head ?? document.documentElement;
+  const link = document.createElement('link');
+  link.rel = rel;
+  link.href = href;
+  link.setAttribute('data-font-family', family);
+  if (rel === 'preload') {
+    link.as = 'font';
+    link.type = 'font/woff2';
+    link.crossOrigin = 'anonymous';
+  }
+  head.appendChild(link);
+}
+
+/** Load the @font-face stylesheets for one font set (and the always-on chrome font). */
+export function loadFontSet(fontKey?: string): void {
+  if (typeof document === 'undefined') return;
+  for (const family of [...fontFamiliesForSet(fontKey ?? 'default'), ...CHROME_FONT_FAMILIES]) {
+    const href = FONT_FAMILY_STYLESHEETS[family];
+    if (href) appendFontLink('stylesheet', href, family);
+  }
+}
+
+/** Preload each family's latin regular face, the subset above the fold uses. */
+export function preloadFontSet(fontKey?: string): void {
+  if (typeof document === 'undefined') return;
+  for (const family of fontFamiliesForSet(fontKey ?? 'default')) {
+    const href = FONT_FAMILY_LATIN_REGULAR[family];
+    if (href) appendFontLink('preload', href, family);
+  }
+}
+
+// Apply a font set: preload/load its stylesheets, then update the CSS custom properties.
 export function applyFontSet(fontKey: string) {
   if (typeof document === 'undefined') return; // no-op without a DOM (SSR / tests)
+  preloadFontSet(fontKey);
+  loadFontSet(fontKey);
   const set = FONT_SETS_BY_KEY[fontKey] || FONT_SETS.default;
   const root = document.documentElement;
   for (const [key, value] of Object.entries(set.vars)) {

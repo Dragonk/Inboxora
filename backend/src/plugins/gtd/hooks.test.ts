@@ -15,14 +15,14 @@ vi.mock('./gtdPet.js', () => ({ deleteUserPet: vi.fn() }));
 // Per-account plugin config store (backs enrichAccount / persistAccountSettings and the effective
 // gate inside getGtdConfig). Mocked at the source module so the api.js barrel re-export resolves to
 // these fns too.
-vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn(), setAccountConfig: vi.fn() }));
+vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn(), getAccountConfigs: vi.fn(), setAccountConfig: vi.fn() }));
 import { query as __mock_query } from '../../services/db.js';
 import { getGtdFolderSet as __mock_getGtdFolderSet, getGtdConfig as __mock_getGtdConfig, sanitizeGtdFoldersDetailed as __mock_sanitizeGtdFoldersDetailed, findGtdFolderCollisions as __mock_findGtdFolderCollisions, invalidateGtdConfigCache as __mock_invalidateGtdConfigCache } from './gtdConfig.js';
-import { getAccountConfig as __mock_getAccountConfig, setAccountConfig as __mock_setAccountConfig } from '../accountConfig.js';
+import { getAccountConfig as __mock_getAccountConfig, getAccountConfigs as __mock_getAccountConfigs, setAccountConfig as __mock_setAccountConfig } from '../accountConfig.js';
 import { runGtdTransitions as __mock_runGtdTransitions, threadKeysForMessageIds as __mock_threadKeysForMessageIds, runTransitionsForSentMessage as __mock_runTransitionsForSentMessage, invalidateOwnerAddressesCache as __mock_invalidateOwnerAddressesCache } from './gtdTransitions.js';
 import { emitGtdIfRelevant as __mock_emitGtdIfRelevant } from './gtdSections.js';
 import { deleteUserPet as __mock_deleteUserPet } from './gtdPet.js';
-import { relocateExemptFolders, sectionsChanged, inboxIngest, selectGtdReevalIds, gtdEnabledForAccount, emitAfterDeferredCopySync, afterLabelCopy, afterLabelRemove, onMailMutation, onSentMessage, onUserDelete, enrichAccount, validateAccountSettings, persistAccountSettings, onAccountIdentityChanged, onPluginActivationChanged } from './hooks.js';
+import { relocateExemptFolders, sectionsChanged, inboxIngest, selectGtdReevalIds, gtdEnabledForAccount, emitAfterDeferredCopySync, afterLabelCopy, afterLabelRemove, onMailMutation, onSentMessage, onUserDelete, enrichAccount, enrichAccounts, validateAccountSettings, persistAccountSettings, onAccountIdentityChanged, onPluginActivationChanged } from './hooks.js';
 
 function mustResult<T>(result: T | undefined): T {
   if (result === undefined) throw new Error('expected the hook to return a result');
@@ -43,6 +43,7 @@ const sanitizeGtdFoldersDetailed = vi.mocked(__mock_sanitizeGtdFoldersDetailed);
 const findGtdFolderCollisions = vi.mocked(__mock_findGtdFolderCollisions);
 const invalidateGtdConfigCache = vi.mocked(__mock_invalidateGtdConfigCache);
 const getAccountConfig = vi.mocked(__mock_getAccountConfig);
+const getAccountConfigs = vi.mocked(__mock_getAccountConfigs);
 const setAccountConfig = vi.mocked(__mock_setAccountConfig);
 const runGtdTransitions = vi.mocked(__mock_runGtdTransitions);
 const threadKeysForMessageIds = vi.mocked(__mock_threadKeysForMessageIds);
@@ -267,6 +268,7 @@ describe('gtd hooks — account settings (enrichAccount / validateAccountSetting
     sanitizeGtdFoldersDetailed.mockReset(); findGtdFolderCollisions.mockReset();
     invalidateGtdConfigCache.mockReset(); invalidateOwnerAddressesCache.mockReset();
     getAccountConfig.mockReset(); getAccountConfig.mockResolvedValue({ enabled: false, folders: {} });
+    getAccountConfigs.mockReset(); getAccountConfigs.mockResolvedValue({});
     setAccountConfig.mockReset();
   });
 
@@ -280,6 +282,22 @@ describe('gtd hooks — account settings (enrichAccount / validateAccountSetting
   it('enrichAccount defaults to disabled + empty folders when no config is stored', async () => {
     getAccountConfig.mockResolvedValueOnce({});
     expect(await enrichAccount({ account: { id: 'a1' } })).toEqual({ gtd_enabled: false, gtd_folders: {} });
+  });
+
+  it('enrichAccounts reads every account config in one batch and keeps per-account defaults', async () => {
+    getAccountConfigs.mockResolvedValueOnce({ a1: { enabled: true, folders: { todo: 'Tasks' } } });
+    const out = await enrichAccounts({ accounts: [{ id: 'a1' }, { id: 'a2' }, { id: 'a1' }] });
+    expect(getAccountConfigs).toHaveBeenCalledTimes(1);
+    expect(getAccountConfigs).toHaveBeenCalledWith('gtd', ['a1', 'a2']);
+    expect(out).toEqual({
+      a1: { gtd_enabled: true, gtd_folders: { todo: 'Tasks' } },
+      a2: { gtd_enabled: false, gtd_folders: {} },
+    });
+  });
+
+  it('enrichAccounts short-circuits without accounts', async () => {
+    expect(await enrichAccounts({ accounts: [] })).toEqual({});
+    expect(getAccountConfigs).not.toHaveBeenCalled();
   });
 
   it('validateAccountSettings contributes nothing when neither gtd field is being updated', async () => {
