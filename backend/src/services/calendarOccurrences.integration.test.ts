@@ -161,6 +161,48 @@ describeOrSkip('materialised calendar occurrences', () => {
     expect(stored).toEqual(liveOccurrences(eventId, raw, 'plain'));
   });
 
+  // The rebuild is a diff, not a delete-then-reinsert: a row whose values did not
+  // change keeps its identity and its row version, so a busy worker does not churn
+  // the table (and the read indexes) on every tick.
+  it('diffs a rebuild instead of rewriting every occurrence', async () => {
+    const eventId = await insertEvent('occ-diff', vcalendar(CASES.plain), 'plain');
+    await materializeEvent(eventId, BUILT);
+    const read = async () => (await query<{ id: string; recurrence_id: string; xmin: string }>(
+      'SELECT id, recurrence_id, xmin::text AS xmin FROM calendar_occurrences WHERE event_id = $1 ORDER BY recurrence_id',
+      [eventId],
+    )).rows;
+    const first = await read();
+    expect(first).toHaveLength(20);
+
+    // Same projection, new event version: nothing about an occurrence changed.
+    await query("UPDATE calendar_events SET etag = 'etag-rebuilt' WHERE id = $1", [eventId]);
+    await materializeEvent(eventId, BUILT);
+    const unchanged = await read();
+    expect(unchanged.map(row => [row.id, row.xmin])).toEqual(first.map(row => [row.id, row.xmin]));
+
+    // A shorter series keeps the surviving rows and removes only the rest.
+    await query("UPDATE calendar_events SET raw_ical = replace(raw_ical, 'COUNT=20', 'COUNT=5'), etag = 'etag-short' WHERE id = $1", [eventId]);
+    await materializeEvent(eventId, BUILT);
+    const shorter = await read();
+    expect(shorter).toHaveLength(5);
+    const firstById = new Map(first.map(row => [row.recurrence_id, row]));
+    for (const row of shorter) {
+      expect(row.id).toBe(firstById.get(row.recurrence_id)?.id);
+      expect(row.xmin).toBe(firstById.get(row.recurrence_id)?.xmin);
+    }
+  });
+
+  it('clears stored occurrences when a series has none in the built window', async () => {
+    const eventId = await insertEvent('occ-empty', vcalendar(CASES.plain), 'plain');
+    await materializeEvent(eventId, BUILT);
+    expect((await query<{ n: number }>('SELECT count(*)::int AS n FROM calendar_occurrences WHERE event_id = $1', [eventId])).rows[0].n).toBe(20);
+
+    // A window entirely before the series: the same one-statement write must also
+    // delete the stale set, not leave yesterday's instances behind.
+    await materializeEvent(eventId, { from: new Date('2020-01-01T00:00:00Z'), to: new Date('2021-01-01T00:00:00Z') });
+    expect((await query<{ n: number }>('SELECT count(*)::int AS n FROM calendar_occurrences WHERE event_id = $1', [eventId])).rows[0].n).toBe(0);
+  });
+
   // Only genuine overrides are stored; a master description must not be copied onto every
   // occurrence, or a five-year daily series would multiply it hundreds of times.
   it('leaves inherited fields NULL rather than duplicating them per occurrence', async () => {

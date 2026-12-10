@@ -4,9 +4,10 @@ import { readDavSyncSnapshot } from '../services/davSyncSnapshot.js';
 
 import { Router } from 'express';
 import { parseCalendarEvent, parseUtc } from '../utils/ical.js';
-import { projectCalendarResource } from '../utils/calendarRecurrence.js';
+import { projectCalendarResourceWithStatus } from '../utils/calendarRecurrence.js';
 export { parseCalendarEvent } from '../utils/ical.js';
 import { query } from '../services/db.js';
+import { projectCalendarResources } from '../services/calendarProjectionPool.js';
 import { authLimiterConfig } from '../services/authLimiter.js';
 import { createDavAuthMiddleware } from '../services/davServerAuth.js';
 import { collectionDavWritable, davWriteRefusalMessage, resolveCollectionAccess } from '../services/providerAccess.js';
@@ -65,6 +66,62 @@ const CALENDAR_ACCESS_JOIN = `LEFT JOIN LATERAL (
      WHERE local_calendar_id = c.id ORDER BY created_at ASC LIMIT 1
   ) ic ON true`;
 
+// Candidates projected per pool round. The pool has a bounded queue, and a large
+// collection must not overflow it just because its REPORT listed thousands of
+// resources; chunking keeps the queue depth proportional to this number.
+const REPORT_PROJECTION_CHUNK = 200;
+// Budget for the rare resource the pool could not finish (timeout, iteration
+// budget, worker failure). It is decided by the inline path exactly as before,
+// but bounded so one pathological rule cannot hold the request forever.
+const REPORT_FALLBACK_DEADLINE_MS = 1000;
+
+/**
+ * The calendar-query time-range decision, per resource.
+ *
+ * The projection walks every series from its origin, so doing it inline froze the
+ * API event loop for the duration of a REPORT. The bounded pool keeps that work on
+ * worker threads and its etag-keyed cache makes a repeated window free. Resources
+ * are projected in bounded chunks so the pool queue cannot overflow on a huge
+ * collection; a resource the pool could not finish is decided by the old inline
+ * path under a deadline rather than silently dropped from the answer.
+ */
+async function resourcesMatchingWindow(
+  rows: CalendarEventRow[], start: Date, end: Date, userId: string, shouldAbort: () => boolean,
+): Promise<CalendarEventRow[]> {
+  // The pool keys and groups results by `id`. DAV rows always have one in
+  // production, but derive a stable identity so a row without it can never share
+  // another row's cache entry.
+  const resources = rows.map((row, index) => ({ ...row, id: String(row.id ?? row.uid ?? row.dav_filename ?? `resource-${index}`) }));
+  const matching = new Set<string>();
+  const undecided = new Set<string>();
+  for (let offset = 0; offset < resources.length; offset += REPORT_PROJECTION_CHUNK) {
+    const chunk = resources.slice(offset, offset + REPORT_PROJECTION_CHUNK);
+    const projected = await projectCalendarResources(chunk, start, end, { userId, shouldAbort });
+    for (const event of projected.events) {
+      const resourceId = event.series_id ?? event.id;
+      if (resourceId !== undefined) matching.add(String(resourceId));
+    }
+    for (const failure of projected.failures) {
+      if (failure.id !== null) undecided.add(String(failure.id));
+    }
+    if (projected.overloaded) for (const row of chunk) undecided.add(row.id);
+  }
+  const deadline = Date.now() + REPORT_FALLBACK_DEADLINE_MS;
+  for (const row of resources) {
+    if (matching.has(row.id) || !undecided.has(row.id)) continue;
+    // Past the deadline the answer cannot be decided honestly. Include the
+    // resource: an extra candidate is recoverable by the client, a missing one
+    // is not.
+    if (Date.now() > deadline) { matching.add(row.id); continue; }
+    const status = projectCalendarResourceWithStatus(
+      { id: row.id, uid: row.uid, etag: row.etag ?? null, raw_ical: row.raw_ical ?? null, dav_filename: row.dav_filename ?? null },
+      start, end, { deadline, shouldAbort },
+    );
+    if (status.events.length > 0) matching.add(row.id);
+  }
+  return rows.filter((_row, index) => matching.has(resources[index].id));
+}
+
 const router = Router();
 const caldavBuckets = new Map();
 const CALDAV_MAX_REQUESTS = 500;
@@ -73,6 +130,7 @@ const CALDAV_NS = 'urn:ietf:params:xml:ns:caldav';
 
 /** Row shape shared by the event SELECTs below (calendar_events / calendar_sync_changes). */
 interface CalendarEventRow {
+  id?: string;
   uid: string;
   etag?: string | null;
   deleted?: boolean;
@@ -330,6 +388,11 @@ router.proppatch('/:userId/:calendarId/', async (req: Request, res: Response) =>
 
 router.report('/:userId/:calendarId/', async (req: Request, res: Response) => {
   if (req.params.userId !== req.caldavUserId) return res.status(403).end();
+  // A client that disconnects must not keep the projection pool busy on resources
+  // nobody will receive. The response's 'close' also fires after a completed
+  // response, so only a close before it finished means the client actually went away.
+  let clientDisconnected = false;
+  res.on('close', () => { if (!res.writableEnded) clientDisconnected = true; });
   const calendarResult = await query<{ id: string; sync_version: number; dav_mode?: string | null; [key: string]: unknown }>(
     'SELECT id, sync_token, sync_version, dav_mode FROM calendars WHERE id = $1 AND user_id = $2',
     [req.params.calendarId, req.caldavUserId],
@@ -381,23 +444,19 @@ router.report('/:userId/:calendarId/', async (req: Request, res: Response) => {
       ? await query<CalendarEventRow>(
         // `recurring` is the stored, indexed form of the old raw_ical regex, which could
         // not use an index and forced a scan of the calendar (see migration 0082).
-        "SELECT uid, recurrence_id, etag, raw_ical, dav_filename FROM calendar_events WHERE calendar_id = $1 AND recurrence_id = $2 AND ((starts_at < $4 AND ends_at > $3) OR recurring) ORDER BY uid ASC",
+        "SELECT id, uid, recurrence_id, etag, raw_ical, dav_filename FROM calendar_events WHERE calendar_id = $1 AND recurrence_id = $2 AND ((starts_at < $4 AND ends_at > $3) OR recurring) ORDER BY uid ASC",
         [calendar.id, '', start, end],
       )
       : await query<CalendarEventRow>(
-        "SELECT uid, recurrence_id, etag, raw_ical, dav_filename FROM calendar_events WHERE calendar_id = $1 AND recurrence_id = $2 ORDER BY uid ASC",
+        "SELECT id, uid, recurrence_id, etag, raw_ical, dav_filename FROM calendar_events WHERE calendar_id = $1 AND recurrence_id = $2 ORDER BY uid ASC",
         [calendar.id, ''],
       );
     // `OR recurring` selects candidates; it is not the final word. A series whose rule never lands inside the
     // requested window is a candidate that matches nothing, and returning it hands the client resources it did
     // not ask for — so the projection decides, which is also what makes the filter correct across DST and
-    // overrides rather than approximately right.
+    // overrides rather than approximately right. The decision runs through the projection pool, never inline.
     events = start && end
-      // The row is a calendar_events record; the projection reads its raw iCalendar, which is the only
-      // part of it the helper needs.
-      ? current.rows.filter(row => projectCalendarResource(
-        row as unknown as Parameters<typeof projectCalendarResource>[0], start, end,
-      ).length > 0)
+      ? await resourcesMatchingWindow(current.rows, start, end, req.caldavUserId!, () => clientDisconnected)
       : current.rows;
   }
 

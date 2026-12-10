@@ -45,7 +45,7 @@ beforeEach(() => {
   // presentation model. Keep one owned calendar in the fixture so these tests
   // exercise the event SQL rather than the valid empty-default fast path.
   query.mockImplementation(async (sql: string) => {
-    if (sql.includes('FROM calendars c') && sql.includes('provider_identity')) {
+    if (sql.includes('FROM calendars c')) {
       return { rows: [{ id: calendarId, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
     }
     return { rows: [] };
@@ -113,7 +113,7 @@ describe('GET /api/calendar/events calendar selection', () => {
     let collapsed = false;
     let hidden = true;
     query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM calendars c') && sql.includes('provider_identity')) return { rows: [{ id: calendarId, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
+      if (sql.includes('FROM calendars c')) return { rows: [{ id: calendarId, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
       if (sql.includes('FROM user_calendar_source_preferences')) return { rows: collapsed ? [{ source_id: 'local', collapsed: true }] : [] };
       if (sql.includes('FROM user_calendar_presentation_preferences')) return { rows: hidden ? [{ calendar_id: calendarId, sidebar_hidden: true }] : [] };
       return { rows: [] };
@@ -205,7 +205,7 @@ describe('GET /api/calendar/events calendar selection', () => {
 
   it('exposes the source message folder and account so the reader can be opened', async () => {
     query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM calendars c') && sql.includes('provider_identity')) return { rows: [{ id: calendarId, name: 'Prywatny', color: '#4b75ff', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
+      if (sql.includes('FROM calendars c')) return { rows: [{ id: calendarId, name: 'Prywatny', color: '#4b75ff', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
       if (sql.includes('FROM calendar_events')) {
         return { rows: [{
           id: 'row-mail', calendar_id: calendarId, uid: 'mail-1', etag: 'etag-1',
@@ -236,7 +236,7 @@ describe('GET /api/calendar/events projection outcome', () => {
 
   it('reports an incomplete series without leaking internal error text', async () => {
     query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM calendars c') && sql.includes('provider_identity')) return { rows: [{ id: calendarId, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
+      if (sql.includes('FROM calendars c')) return { rows: [{ id: calendarId, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
       if (sql.includes('FROM calendar_events')) {
         return { rows: [{
           id: 'row-dense', calendar_id: calendarId, uid: 'dense', etag: 'etag-1',

@@ -161,6 +161,18 @@ function occurrenceSearchCondition(parameter: string): string {
 
 function contactDateEvents(contacts: ContactDateRow[], from: Date, to: Date) {
   const events: Array<{ id: string; calendar_id: string; uid: string; summary: string; contact_date_label?: string | null; contact_name?: string | null; starts_at: Date; ends_at: Date; all_day: boolean; contact?: ContactDateRow; date?: { value?: unknown }; [key: string]: unknown }> = [];
+  // The label hash is part of the occurrence id and depends on neither the date
+  // nor the year, but it used to be recomputed for every year instance of every
+  // date. Hash each distinct label once per read instead.
+  const labelKeys = new Map<string, string>();
+  const labelKey = (label: string) => {
+    let key = labelKeys.get(label);
+    if (key === undefined) {
+      key = crypto.createHash('sha256').update(label).digest('hex').slice(0, 16);
+      labelKeys.set(label, key);
+    }
+    return key;
+  };
   for (const contact of contacts) {
     const dates = [
       ...(Array.isArray(contact.contact_dates) ? contact.contact_dates : []),
@@ -178,13 +190,13 @@ function contactDateEvents(contacts: ContactDateRow[], from: Date, to: Date) {
       if (seen.has(key)) continue;
       seen.add(key);
       const [, , month, day] = value.match(/^(\d{4}|-)-(\d{2})-(\d{2})$/);
+      const hashedLabel = labelKey(label);
       for (let year = from.getUTCFullYear(); year <= to.getUTCFullYear(); year++) {
         const startsAt = new Date(Date.UTC(year, Number(month) - 1, Number(day)));
         if (startsAt.getUTCMonth() !== Number(month) - 1 || startsAt.getUTCDate() !== Number(day) || startsAt < from || startsAt >= to) continue;
         const endsAt = new Date(startsAt); endsAt.setUTCDate(endsAt.getUTCDate() + 1);
-        const labelKey = crypto.createHash('sha256').update(label).digest('hex').slice(0, 16);
         const dateSlug = value.replaceAll('-', '');
-        const id = `contacts-${contact.id}-${labelKey}-${dateSlug}-${year}`;
+        const id = `contacts-${contact.id}-${hashedLabel}-${dateSlug}-${year}`;
         events.push({ id, calendar_id: 'contacts-birthdays', uid: id, summary: `${label}: ${contact.display_name || contact.primary_email || 'Contact'}`, contact_date_label: label, contact_name: contact.display_name || contact.primary_email || null, starts_at: startsAt, ends_at: endsAt, all_day: true, calendar_name: 'Contact dates', calendar_color: '#e879f9', source: 'contacts', read_only: true });
       }
     }
@@ -664,17 +676,10 @@ function calendarSourceId(row: CalendarPresentationRow) {
   return { id: `collection:${row.collection_id ?? row.id}`, kind: row.source === 'caldav' ? 'caldav' : 'ical_url', label: row.source === 'caldav' ? 'CalDAV' : 'Subscription', labelKey: row.source === 'caldav' ? undefined : 'accountUi.subscriptions', accountId: null, identityLabel: null, featureEnabled: true, canSync: Boolean(row.collection_id) };
 }
 
-/**
- * The sole presentation read model. Source preferences are applied only after the
- * source and calendar identities have been derived from rows owned by this user,
- * which prevents stale or foreign preference keys from becoming visible state.
- */
-export async function loadCalendarPresentation(userId: string): Promise<CalendarPresentation> {
-  const result = await query<CalendarPresentationRow>(
-    `SELECT c.id, c.name, c.color, c.source, c.read_only, c.display_visible, ic.id AS collection_id,
-            pc.provider, pc.provider_user_id AS provider_identity, pc.status AS connection_status, a.id AS account_id, a.email_address AS account_email,
-            cis.id AS import_source_id, cis.kind AS import_kind, cis.display_name AS import_label, cis.enabled AS import_enabled, aps.enabled AS feature_enabled
-       FROM calendars c
+// The calendars a user owns, with the provider-account visibility rule shared by the
+// presentation model and the event read's default selection: a provider calendar whose
+// connection has no matching Inboxora account is not shown (its rows are not trusted).
+const CALENDAR_PRESENTATION_FROM = `FROM calendars c
        LEFT JOIN integration_collections ic ON ic.local_calendar_id = c.id AND ic.kind = 'calendar' AND ic.user_id = c.user_id
        LEFT JOIN provider_connections pc ON pc.id = ic.connection_id
        LEFT JOIN LATERAL (
@@ -699,16 +704,29 @@ export async function loadCalendarPresentation(userId: string): Promise<Calendar
              candidate.created_at ASC,
              candidate.id ASC
            LIMIT 1
-        ) a ON true
-       LEFT JOIN account_provider_feature_settings aps ON aps.account_id = a.id AND aps.feature = 'calendars'
-       LEFT JOIN calendar_import_sources cis ON cis.user_id = c.user_id AND c.external_url = ('source:' || cis.id::text)
-      WHERE c.user_id = $1
+        ) a ON true`;
+const CALENDAR_PRESENTATION_WHERE = `WHERE c.user_id = $1
          AND c.owner_user_id = $1
          AND (
            pc.id IS NULL
            OR pc.provider NOT IN ('google', 'microsoft')
            OR a.id IS NOT NULL
-         )
+         )`;
+
+/**
+ * The sole presentation read model. Source preferences are applied only after the
+ * source and calendar identities have been derived from rows owned by this user,
+ * which prevents stale or foreign preference keys from becoming visible state.
+ */
+export async function loadCalendarPresentation(userId: string): Promise<CalendarPresentation> {
+  const result = await query<CalendarPresentationRow>(
+    `SELECT c.id, c.name, c.color, c.source, c.read_only, c.display_visible, ic.id AS collection_id,
+            pc.provider, pc.provider_user_id AS provider_identity, pc.status AS connection_status, a.id AS account_id, a.email_address AS account_email,
+            cis.id AS import_source_id, cis.kind AS import_kind, cis.display_name AS import_label, cis.enabled AS import_enabled, aps.enabled AS feature_enabled
+       ${CALENDAR_PRESENTATION_FROM}
+       LEFT JOIN account_provider_feature_settings aps ON aps.account_id = a.id AND aps.feature = 'calendars'
+       LEFT JOIN calendar_import_sources cis ON cis.user_id = c.user_id AND c.external_url = ('source:' || cis.id::text)
+       ${CALENDAR_PRESENTATION_WHERE}
        ORDER BY c.created_at ASC`, [userId]);
   const [sourcePrefs, calendarPrefs, appearance, accountSources, importSources] = await Promise.all([
     query<{ source_id: string; collapsed: boolean }>('SELECT source_id, collapsed FROM user_calendar_source_preferences WHERE user_id = $1', [userId]),
@@ -745,6 +763,38 @@ export async function loadCalendarPresentation(userId: string): Promise<Calendar
   // The revision is an opaque snapshot validator, not another mutable preference.
   const revision = crypto.createHash('sha256').update(JSON.stringify({ sources, calendars })).digest('hex');
   return { revision, sources, calendars, groups };
+}
+
+/**
+ * The half of the presentation model the event read needs: which calendars are
+ * selected and not hidden in the sidebar. The rail already fetches /presentation
+ * and /calendars, so building sources, groups and the revision a third time per
+ * navigation was pure duplication. The row and visibility SQL is shared with
+ * loadCalendarPresentation, so the two decisions cannot drift apart.
+ */
+export async function loadCalendarSelection(userId: string): Promise<{ ids: string[] | null; appearance: { name?: string | null; color?: string | null; [key: string]: unknown } }> {
+  const [rows, preferences, appearance] = await Promise.all([
+    query<{ id: string; display_visible: boolean | null }>(
+      `SELECT c.id, c.display_visible
+       ${CALENDAR_PRESENTATION_FROM}
+       ${CALENDAR_PRESENTATION_WHERE}`,
+      [userId],
+    ),
+    query<{ calendar_id: string; sidebar_hidden: boolean }>(
+      'SELECT calendar_id, sidebar_hidden FROM user_calendar_presentation_preferences WHERE user_id = $1',
+      [userId],
+    ),
+    contactCalendarAppearance(userId),
+  ]);
+  // The historic degenerate case: a database with no calendar rows at all keeps
+  // the unqualified read instead of "nothing selected".
+  if (!rows.rows.length) return { ids: null, appearance };
+  const hidden = new Set(preferences.rows.filter(row => row.sidebar_hidden).map(row => row.calendar_id));
+  const ids = rows.rows
+    .filter(row => row.display_visible !== false && !hidden.has(row.id))
+    .map(row => row.id);
+  if (appearance.displayVisible !== false && !hidden.has(CONTACT_CALENDAR_ID)) ids.push(CONTACT_CALENDAR_ID);
+  return { ids, appearance };
 }
 
 /** Non-secret source identity and user presentation preferences for the calendar rail. */
@@ -1068,25 +1118,26 @@ router.get('/events', async (req, res) => {
   req.on('close', () => { if (!res.writableEnded) clientDisconnected = true; });
   const selection = parseCalendarSelection(req.query.calendarIds);
   if (selection.error) return res.status(400).json({ error: selection.error });
-  // With no explicit selection, the same durable presentation model that feeds
+  // With no explicit selection, the same durable presentation state that feeds
   // the rail decides the default event set. Hiding removes a selected calendar
-  // from that default; collapsing is deliberately presentation-only.
-  const presentation = selection.ids === null ? await loadCalendarPresentation(sessionUserId(req)) : null;
+  // from that default; collapsing is deliberately presentation-only. Only the
+  // selection half of the model is read here: the rail already fetches
+  // /presentation and /calendars, so building sources, groups and the revision a
+  // third time per navigation was duplicate work.
+  const userId = sessionUserId(req);
+  const defaultSelection = selection.ids === null ? await loadCalendarSelection(userId) : null;
   // A database predating calendar rows has no durable default to constrain. Keep
   // the historic unqualified read in that degenerate case; once any calendar is
   // present, this always uses its selected/hidden presentation state.
-  const effectiveIds = presentation && presentation.calendars.some(calendar => calendar.id !== CONTACT_CALENDAR_ID)
-    ? presentation.calendars.filter(calendar => calendar.selected && !calendar.sidebarHidden).map(calendar => calendar.id)
-    : selection.ids;
+  const effectiveIds = defaultSelection ? defaultSelection.ids : selection.ids;
   const selectedIds = effectiveIds === null ? null : effectiveIds.filter(id => id !== CONTACT_CALENDAR_ID);
   const includeContacts = effectiveIds === null || effectiveIds.includes(CONTACT_CALENDAR_ID);
   // A selection naming only the contact calendar still needs no event query, and
   // an explicitly empty selection means "no calendars at all". Ownership stays
   // enforced by the SQL predicate, so a foreign id can only match zero rows.
-  let materializedRows: CalendarEventRow[] = [];
-  let eventRows: CalendarEventRow[] = [];
-  if (selectedIds === null || selectedIds.length > 0) {
-    const rangeParams: unknown[] = [sessionUserId(req), from, to];
+  const readEvents = async () => {
+    if (!(selectedIds === null || selectedIds.length > 0)) return { materializedRows: [] as CalendarEventRow[], eventRows: [] as CalendarEventRow[] };
+    const rangeParams: unknown[] = [userId, from, to];
     let calendarFilter = '';
     if (selectedIds !== null) { rangeParams.push(selectedIds); calendarFilter = ' AND c.id = ANY($4::uuid[])'; }
     const params = [...rangeParams];
@@ -1112,84 +1163,96 @@ router.get('/events', async (req, res) => {
     // all. Any event whose stored rows are missing, stale, or do not cover this window is
     // excluded here and picked up by the fallback query below, so this read can never be the
     // reason an event is missing — only the reason it appears fast.
-    const result = await query<CalendarEventRow>(
-      `SELECT CASE WHEN o.recurrence_id = '' THEN e.id::text ELSE e.id::text || '@' || o.recurrence_id END AS id,
-              CASE WHEN e.recurring THEN e.id END AS series_id,
-              e.recurring,
-              o.recurrence_id, o.starts_at, o.ends_at, o.all_day, o.timezone,
-              COALESCE(o.summary, e.summary) AS summary,
-              COALESCE(o.description, e.description) AS description,
-              COALESCE(o.location, e.location) AS location,
-              COALESCE(o.url, e.url) AS url,
-              COALESCE(o.organizer, e.organizer) AS organizer,
-              COALESCE(o.attendees, e.attendees) AS attendees,
-              e.calendar_id, e.uid, e.etag, e.invite_account_id, e.invite_alias_id, e.invitation_sequence, e.cancellation_outbox_id,
-              CASE WHEN sa.id IS NOT NULL THEN e.source_message_id END AS source_message_id,
-              sm.folder AS source_folder,
-              sa.id AS source_account_id,
-              c.name AS calendar_name, c.color AS calendar_color, c.source, c.read_only
-       FROM calendar_occurrences o
-       JOIN calendar_events e ON e.id = o.event_id
-       JOIN calendars c ON c.id = o.calendar_id
-       LEFT JOIN messages sm ON sm.id = e.source_message_id
-       LEFT JOIN email_accounts sa ON sa.id = sm.account_id AND sa.user_id = e.user_id
-       LEFT JOIN calendar_occurrence_state s ON s.event_id = e.id
-       WHERE o.user_id = $1 AND c.user_id = $1 AND c.owner_user_id = $1
-         AND o.starts_at < $3 AND o.ends_at > $2
-         AND NOT ${coveragePredicate('s')}${calendarFilter}${searchFilter}
-       ORDER BY o.starts_at ASC, o.id ASC${pageClause}`,
-      params,
-    );
-    materializedRows = result.rows;
-
-    // The live fallback. Everything not covered above is expanded exactly as it was before
-    // materialisation existed, which is what makes a lagging or broken worker a performance
-    // problem rather than a correctness one.
-    // `e.recurring` is a stored, indexed column rather than a regex over raw_ical: the regex
-    // could not use an index, so the planner scanned every event the user owned and detoasted
-    // each raw_ical. See migration 0082.
-    const fallback = await query<CalendarEventRow>(
-      `SELECT ${EVENT_COLUMNS},
-              CASE WHEN sa.id IS NOT NULL THEN e.source_message_id END AS source_message_id,
-              sm.folder AS source_folder,
-              sa.id AS source_account_id,
-              c.name AS calendar_name, c.color AS calendar_color, c.source, c.read_only
-       FROM calendar_events e
-       JOIN calendars c ON c.id = e.calendar_id
-       LEFT JOIN messages sm ON sm.id = e.source_message_id
-       LEFT JOIN email_accounts sa ON sa.id = sm.account_id AND sa.user_id = e.user_id
-       LEFT JOIN calendar_occurrence_state s ON s.event_id = e.id
-       WHERE e.user_id = $1 AND c.user_id = $1 AND c.owner_user_id = $1
-         AND ((e.starts_at < $3 AND e.ends_at > $2) OR e.recurring)
-         AND ${coveragePredicate('s')}${calendarFilter}
-       ORDER BY e.starts_at ASC`,
-      rangeParams,
-    );
-    eventRows = fallback.rows;
-  }
-  let contactEvents: Array<{ starts_at: Date; ends_at: Date; [key: string]: unknown }> = [];
-  if (includeContacts) {
-    // Both reads only need the same user id, so they run together rather than one after
-    // the other — the contact calendar is on by default, so this is on the common path.
-    const [contactResult, appearance] = await Promise.all([
-      query(
-        'SELECT id, display_name, primary_email, birthday, anniversary, contact_dates FROM contacts WHERE user_id = $1 AND (birthday IS NOT NULL OR anniversary IS NOT NULL OR (jsonb_typeof(contact_dates) = \'array\' AND jsonb_array_length(contact_dates) > 0))',
-        [sessionUserId(req)],
+    //
+    // The live fallback expands everything the read above could not serve exactly as it was
+    // before materialisation existed, which is what makes a lagging or broken worker a
+    // performance problem rather than a correctness one. `e.recurring` is a stored, indexed
+    // column rather than a regex over raw_ical: the regex could not use an index, so the
+    // planner scanned every event the user owned and detoasted each raw_ical (migration 0082).
+    //
+    // The two reads are independent — the fallback never consumes the materialised rows — so
+    // issuing them together removes a full round trip from every navigation of the default view.
+    const [materialized, fallback] = await Promise.all([
+      query<CalendarEventRow>(
+        `SELECT CASE WHEN o.recurrence_id = '' THEN e.id::text ELSE e.id::text || '@' || o.recurrence_id END AS id,
+                CASE WHEN e.recurring THEN e.id END AS series_id,
+                e.recurring,
+                o.recurrence_id, o.starts_at, o.ends_at, o.all_day, o.timezone,
+                COALESCE(o.summary, e.summary) AS summary,
+                COALESCE(o.description, e.description) AS description,
+                COALESCE(o.location, e.location) AS location,
+                COALESCE(o.url, e.url) AS url,
+                COALESCE(o.organizer, e.organizer) AS organizer,
+                COALESCE(o.attendees, e.attendees) AS attendees,
+                e.calendar_id, e.uid, e.etag, e.invite_account_id, e.invite_alias_id, e.invitation_sequence, e.cancellation_outbox_id,
+                CASE WHEN sa.id IS NOT NULL THEN e.source_message_id END AS source_message_id,
+                sm.folder AS source_folder,
+                sa.id AS source_account_id,
+                c.name AS calendar_name, c.color AS calendar_color, c.source, c.read_only
+         FROM calendar_occurrences o
+         JOIN calendar_events e ON e.id = o.event_id
+         JOIN calendars c ON c.id = o.calendar_id
+         LEFT JOIN messages sm ON sm.id = e.source_message_id
+         LEFT JOIN email_accounts sa ON sa.id = sm.account_id AND sa.user_id = e.user_id
+         LEFT JOIN calendar_occurrence_state s ON s.event_id = e.id
+         WHERE o.user_id = $1 AND c.user_id = $1 AND c.owner_user_id = $1
+           AND o.starts_at < $3 AND o.ends_at > $2
+           AND NOT ${coveragePredicate('s')}${calendarFilter}${searchFilter}
+         ORDER BY o.starts_at ASC, o.id ASC${pageClause}`,
+        params,
       ),
-      contactCalendarAppearance(sessionUserId(req)),
+      query<CalendarEventRow>(
+        `SELECT ${EVENT_COLUMNS},
+                CASE WHEN sa.id IS NOT NULL THEN e.source_message_id END AS source_message_id,
+                sm.folder AS source_folder,
+                sa.id AS source_account_id,
+                c.name AS calendar_name, c.color AS calendar_color, c.source, c.read_only
+         FROM calendar_events e
+         JOIN calendars c ON c.id = e.calendar_id
+         LEFT JOIN messages sm ON sm.id = e.source_message_id
+         LEFT JOIN email_accounts sa ON sa.id = sm.account_id AND sa.user_id = e.user_id
+         LEFT JOIN calendar_occurrence_state s ON s.event_id = e.id
+         WHERE e.user_id = $1 AND c.user_id = $1 AND c.owner_user_id = $1
+           AND ((e.starts_at < $3 AND e.ends_at > $2) OR e.recurring)
+           AND ${coveragePredicate('s')}${calendarFilter}
+         ORDER BY e.starts_at ASC`,
+        rangeParams,
+      ),
     ]);
-    contactEvents = contactDateEvents(contactResult?.rows || [], from, to).map(event => ({
+    return { materializedRows: materialized.rows, eventRows: fallback.rows };
+  };
+  const readContacts = async () => {
+    if (!includeContacts) return [] as Array<{ starts_at: Date; ends_at: Date; [key: string]: unknown }>;
+    // The contact calendar is on by default, so this is on the common path. The
+    // appearance preference was already read with the selection when that ran.
+    const [contactResult, appearance] = await Promise.all([
+      // `has_dates` is the stored generated column (migration 0187): the old
+      // jsonb_typeof/jsonb_array_length predicate could not use the GIN index and
+      // made every default view scan and detoast all of a user's contacts.
+      query(
+        'SELECT id, display_name, primary_email, birthday, anniversary, contact_dates FROM contacts WHERE user_id = $1 AND has_dates',
+        [userId],
+      ),
+      defaultSelection ? Promise.resolve(defaultSelection.appearance) : contactCalendarAppearance(userId),
+    ]);
+    return contactDateEvents(contactResult?.rows || [], from, to).map(event => ({
       ...event, calendar_name: appearance.name || event.calendar_name, calendar_custom_name: Boolean(appearance.name), calendar_color: appearance.color || event.calendar_color,
     }));
-  }
+  };
+  // The event reads, the contact read and the colour preferences are independent;
+  // only the live projection consumes an event read's result, so it alone waits.
+  const [{ materializedRows, eventRows }, contactEvents, colorPreferences] = await Promise.all([
+    readEvents(),
+    readContacts(),
+    loadCalendarColorPreferences(userId),
+  ]);
   // Only the events the fast read could not serve are expanded here — normally none. The
   // worker pool still bounds the CPU when it does happen, so a single request cannot stall
   // the process on a series the worker has not reached yet.
   const projection = await projectCalendarResources(eventRows, from, to, {
-    userId: sessionUserId(req),
+    userId,
     shouldAbort: () => clientDisconnected,
   });
-  const colorPreferences = await loadCalendarColorPreferences(sessionUserId(req));
   const events = [...materializedRows, ...projection.events, ...contactEvents]
     .map(event => withCalendarPresentationColor(event, colorPreferences))
     .filter(event => searchTerm === null || eventMatchesSearch(event, searchTerm))
