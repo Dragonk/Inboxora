@@ -700,6 +700,8 @@ describe('migration integrity', () => {
     expect(sql).toContain('NEW.body_cache_refreshed_at := clock_timestamp()');
     expect(sql).toContain('NEW.body_cid_unresolved_at := NULL');
     expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM|DROP\s+/i);
+  });
+
   it('maintains a contact dates flag and its partial index in 0187 after 0186', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0186_mail_folder_empty_jobs.sql') + 1]).toBe('0187_contact_dates_flag.sql');
