@@ -1720,6 +1720,83 @@ resume automatically after a restart.
 - Frontend: `MessageList.folderSync.test.ts` proves a second open of the same
   empty folder makes no second sync request; `tsc --noEmit` and ESLint pass.
 
+## Calendar backend: projection off the event loop, batched materialisation
+
+A CalDAV `calendar-query` REPORT used to expand every candidate series inline on
+the API event loop: each row was parsed and walked synchronously, with no cache
+and no deadline, so one large calendar could freeze mail, contacts and auth for
+the duration of the request. The time-range decision now goes through the
+bounded projection worker pool and its etag-keyed cache, in bounded chunks so a
+huge collection cannot overflow the pool queue. A resource the pool cannot
+finish (its timeout, iteration budget or a worker failure) is decided by the old
+inline path under a deadline instead of being silently dropped; past that
+deadline the resource is included, because an extra candidate is recoverable by
+the client while a missing one is not.
+
+Materialising a series wrote one `INSERT` per occurrence inside a transaction
+after deleting all of them: a daily series over the ~22-month horizon is about
+670 round trips, each waiting for the previous one. The whole projection is now
+one statement: the new instances are upserted, only instances whose values
+changed are rewritten, and only instances that no longer exist are deleted. The
+dirty flag, the etag guard and the lease/claim protocol are unchanged.
+
+The occurrence scheduler no longer stacks ticks: a slow drain (several
+pathological series can take minutes) is not joined by the next timer tick, and
+a drain rebuilds events with bounded concurrency instead of strictly one at a
+time.
+
+`GET /api/calendar/events` ran five or six query waves in sequence even where
+nothing depended on the previous one. The materialised occurrence read, the live
+fallback, the contact read and the colour preference read now run together, and
+the default calendar selection is derived from a focused query instead of
+rebuilding the whole presentation model that the rail already fetches through
+`/presentation` and `/calendars`.
+
+Finally, the contact-date read selected every contact with
+`jsonb_typeof`/`jsonb_array_length`, which the `contact_dates` GIN index cannot
+serve, so the default view scanned and detoasted all of a user's contacts. A
+stored generated `has_dates` column with a partial index answers it, and the
+label hash used in occurrence ids is computed once per label instead of once per
+date/year instance.
+
+### Upgrade and migration
+
+`0187_contact_dates_flag.sql` (after `0186`) adds the generated `contacts.has_dates`
+column and builds `contacts_user_has_dates_idx` concurrently. It is additive: no
+column, index or row is dropped and no value changes semantically. The `ALTER
+TABLE` rewrites `contacts` once under an `ACCESS EXCLUSIVE` lock, so apply it in a
+maintenance window on a very large contacts table; the index build afterwards
+does not block writes. Apply migrations before rolling out this backend.
+
+### Known safe limitations
+
+- The CalDAV inline fallback has a one-second shared deadline for resources the
+  pool could not finish. A resource included because the deadline was reached
+  may match nothing, but no matching resource is ever omitted.
+- The projection cache and the scheduler's re-entrancy guard are per process.
+  Another replica may re-expand a window once, and each replica drains its own
+  tick; the existing occurrence claim (`FOR UPDATE SKIP LOCKED`) still prevents
+  duplicate rebuilds.
+- The `has_dates` column stays if the backend is rolled back; it is a generated
+  column, so it cannot drift from the rows, and the previous predicate keeps
+  working.
+
+### Validation
+
+- Backend: `calendarOccurrences.test.ts` (one batched occurrence write, no
+  overlapping scheduler ticks, bounded-concurrency drain), `caldav.test.ts`
+  (REPORT candidates go through the projection pool; the time-range filter is
+  unchanged), `calendar.test.ts` / `calendar.events.test.ts` (independent reads
+  issued concurrently, selection without the full presentation model,
+  `has_dates` contact read), `migrationIntegrity.test.ts` and the full backend
+  vitest suite pass; `tsc --noEmit` and ESLint (`--max-warnings 0`) pass on the
+  touched files.
+- PostgreSQL 16: `calendarOccurrences.integration.test.ts` (stored occurrences
+  equal a live expansion; a rebuild keeps row identity and row versions and
+  removes only stale instances; an empty window clears the set) and
+  `contactIndexes.integration.test.ts` (the flag matches the old predicate and
+  the partial index serves the read) pass, together with the existing calendar
+  integration suites.
 ## Mail search: provider work off the keystroke path
 
 Search used to wait for every provider before running the local query (up to

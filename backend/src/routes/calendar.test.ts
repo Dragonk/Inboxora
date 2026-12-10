@@ -413,7 +413,7 @@ function mockEventRead({ events = [], contacts = [], occurrences = [] }: {
   occurrences?: Array<Record<string, unknown>>;
 } = {}) {
   query.mockImplementation(async (sql: string) => {
-    if (typeof sql === 'string' && sql.includes('FROM calendars c') && sql.includes('provider_identity')) {
+    if (typeof sql === 'string' && sql.includes('FROM calendars c')) {
       const id = String(events[0]?.calendar_id ?? occurrences[0]?.calendar_id ?? '11111111-1111-4111-8111-111111111111');
       return { rows: [{ id, name: 'Work', color: '#123456', source: 'local', read_only: false, display_visible: true, collection_id: null, provider: null, provider_identity: null, account_id: null, account_email: null, import_source_id: null, import_kind: null, import_label: null, feature_enabled: true }] };
     }
@@ -937,6 +937,54 @@ describe('local calendar API', () => {
     expect(events).toHaveLength(2);
     expect(events[0].summary).toBe('Built');
     expect(events[1].id).toBe('fallback-1');
+  });
+
+  // The materialised read and the live fallback are disjoint queries; nothing from
+  // one feeds the other. A sequential pair paid a full round trip for no dependency.
+  it('issues the independent event reads concurrently', async () => {
+    const pending = new Map<string, (value: { rows: Array<Record<string, unknown>> }) => void>();
+    query.mockImplementation((sql: string) => {
+      if (sql.includes('FROM calendar_occurrences o')) return new Promise(resolve => { pending.set('materialized', resolve); });
+      if (sql.includes('FROM calendar_events e')) return new Promise(resolve => { pending.set('fallback', resolve); });
+      return Promise.resolve({ rows: [] });
+    });
+
+    const responsePromise = fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z`);
+    // Both must be in flight before either answer arrives; a sequential read would
+    // still be awaiting the first one here and this wait would time out.
+    await vi.waitFor(() => {
+      expect(pending.has('materialized')).toBe(true);
+      expect(pending.has('fallback')).toBe(true);
+    });
+    pending.get('materialized')?.({ rows: [] });
+    pending.get('fallback')?.({ rows: [] });
+
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+  });
+
+  // The rail already fetches /presentation and /calendars, so the event read must not
+  // build sources, groups and the revision a third time just to know what is selected.
+  it('derives the default selection without building the full presentation model', async () => {
+    mockEventRead();
+    await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z`);
+    const sqls = query.mock.calls.map(([sql]) => String(sql));
+    expect(sqls.some(sql => sql.includes('FROM user_calendar_source_preferences'))).toBe(false);
+    expect(sqls.some(sql => sql.includes('calendar_import_sources'))).toBe(false);
+    expect(sqls.some(sql => sql.includes('provider_identity'))).toBe(false);
+    // The selected/hidden state itself is still read.
+    expect(sqls.some(sql => sql.includes('FROM user_calendar_presentation_preferences'))).toBe(true);
+  });
+
+  // jsonb_typeof/jsonb_array_length cannot use the contact_dates GIN index, so the old
+  // predicate scanned and detoasted every contact on the default view.
+  it('reads contacts with dates through the maintained flag', async () => {
+    mockEventRead();
+    await fetch(`${base}/api/calendar/events?from=2026-09-01T00:00:00.000Z&to=2026-10-01T00:00:00.000Z`);
+    const contactSql = query.mock.calls.map(([sql]) => String(sql)).find(sql => sql.includes('FROM contacts'));
+    expect(contactSql).toBeDefined();
+    expect(contactSql).toContain('has_dates');
+    expect(contactSql).not.toContain('jsonb_array_length');
   });
 
   it('pages the materialised occurrence read in SQL and slices the merged page', async () => {
