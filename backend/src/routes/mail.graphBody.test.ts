@@ -23,11 +23,12 @@ const mocks = vi.hoisted(() => ({
   fetchGraphMessageHeaders: vi.fn(),
   fetchGraphAttachments: vi.fn(),
   collectGraphInlineImages: vi.fn(),
-  fetchGraphAttachmentBytes: vi.fn(),
+  streamGraphAttachmentBytes: vi.fn(),
   noteUserActivity: vi.fn(),
   fetchMessageBody: vi.fn(),
   fetchAttachment: vi.fn(),
   immutableIdsEnabled: vi.fn(),
+  scan: vi.fn(),
   ghost: vi.fn(),
 }));
 
@@ -54,6 +55,10 @@ vi.mock('../services/providers/microsoft/graphPendingMessageRemovals.js', async 
 vi.mock('../services/providers/microsoft/graphMessageIdType.js', () => ({
   immutableIdsEnabled: mocks.immutableIdsEnabled,
 }));
+vi.mock('../services/attachments/scan.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../services/attachments/scan.js')>();
+  return { ...original, approveAttachmentFilePreview: mocks.scan };
+});
 
 vi.mock('../services/providerAuthService.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/providerAuthService.js')>()),
@@ -68,7 +73,7 @@ vi.mock('../services/providers/microsoft/graphMailBody.js', async (importOrigina
     fetchGraphMessageHeaders: mocks.fetchGraphMessageHeaders,
     fetchGraphAttachments: mocks.fetchGraphAttachments,
     collectGraphInlineImages: mocks.collectGraphInlineImages,
-    fetchGraphAttachmentBytes: mocks.fetchGraphAttachmentBytes,
+    streamGraphAttachmentBytes: mocks.streamGraphAttachmentBytes,
   };
 });
 
@@ -79,6 +84,21 @@ import { listeningPort } from '../test/net.js';
 
 const MESSAGE_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const ACCOUNT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+/** Compression method of each entry, read from the ZIP central directory. */
+function zipCentralMethods(zip: Buffer): number[] {
+  const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) throw new Error('Not a zip');
+  const count = zip.readUInt16LE(end + 10);
+  let offset = zip.readUInt32LE(end + 16);
+  const methods: number[] = [];
+  for (let index = 0; index < count; index++) {
+    if (zip.readUInt32LE(offset) !== 0x02014b50) throw new Error('Bad central directory');
+    methods.push(zip.readUInt16LE(offset + 10));
+    offset += 46 + zip.readUInt16LE(offset + 28) + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
+  }
+  return methods;
+}
 
 function messageRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -265,7 +285,7 @@ describe('a Graph attachment downloads by its provider id', () => {
     mocks.query
       .mockResolvedValueOnce({ rows: [messageRow()], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
-    mocks.fetchGraphAttachmentBytes.mockResolvedValue(Buffer.from('hello world', 'utf8'));
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* () { yield Buffer.from('hello world', 'utf8'); });
 
     const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments/att-1`);
     expect(response.status).toBe(200);
@@ -273,15 +293,62 @@ describe('a Graph attachment downloads by its provider id', () => {
     expect(response.headers.get('content-disposition')).toContain('plan.pdf');
     expect(await response.text()).toBe('hello world');
     expect(mocks.fetchAttachment).not.toHaveBeenCalled();
-    // The size ceiling the IMAP path enforces is applied to the Graph fetch too.
-    expect(mocks.fetchGraphAttachmentBytes).toHaveBeenCalledWith(expect.objectContaining({ immutableIds: true }), 'AAMkAD-1', 'att-1', 50 * 1024 * 1024);
+    // The size ceiling the IMAP path enforces is applied to the Graph stream too.
+    expect(mocks.streamGraphAttachmentBytes).toHaveBeenCalledWith(expect.objectContaining({ immutableIds: true }), 'AAMkAD-1', 'att-1', 50 * 1024 * 1024);
+  });
+
+  it('does not emit a preview byte before the scan verdict', async () => {
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow()], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* () { yield Buffer.from('preview bytes', 'utf8'); });
+    let verdict!: (clean: boolean) => void;
+    const scanned = new Promise<boolean>(resolve => { verdict = resolve; });
+    mocks.scan.mockImplementationOnce(async () => scanned);
+
+    const responsePromise = fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments/att-1?preview=1`, {
+      headers: { 'X-Requested-With': 'MailFlow' },
+    });
+    let settled = false; responsePromise.then(() => { settled = true; }, () => { settled = true; });
+    await vi.waitFor(() => expect(mocks.scan).toHaveBeenCalledTimes(1));
+    // A response (headers or bytes) before the verdict would mean the route
+    // wrote ahead of the scan.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(settled).toBe(false);
+    verdict(true);
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('preview bytes');
+  });
+
+  it('serves a Range only for the scanned preview file', async () => {
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow()], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* () { yield Buffer.from('preview bytes', 'utf8'); });
+    let verdict!: (clean: boolean) => void;
+    const scanned = new Promise<boolean>(resolve => { verdict = resolve; });
+    mocks.scan.mockImplementationOnce(async () => scanned);
+
+    const responsePromise = fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments/att-1?preview=1`, {
+      headers: { 'X-Requested-With': 'MailFlow', Range: 'bytes=0-6' },
+    });
+    let settled = false; responsePromise.then(() => { settled = true; }, () => { settled = true; });
+    await vi.waitFor(() => expect(mocks.scan).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(settled).toBe(false);
+    verdict(true);
+    const response = await responsePromise;
+    expect(response.status).toBe(206);
+    expect(response.headers.get('content-range')).toBe('bytes 0-6/13');
+    expect(await response.text()).toBe('preview');
   });
 
   it('answers not found for a part the message does not have', async () => {
     mocks.query.mockResolvedValueOnce({ rows: [messageRow()], rowCount: 1 });
     const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments/att-9`);
     expect(response.status).toBe(404);
-    expect(mocks.fetchGraphAttachmentBytes).not.toHaveBeenCalled();
+    expect(mocks.streamGraphAttachmentBytes).not.toHaveBeenCalled();
   });
 });
 
@@ -290,7 +357,7 @@ describe('the attachment zip asks the provider for each file', () => {
     mocks.query
       .mockResolvedValueOnce({ rows: [messageRow()], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
-    mocks.fetchGraphAttachmentBytes.mockResolvedValue(Buffer.from('hello world', 'utf8'));
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* () { yield Buffer.from('hello world', 'utf8'); });
 
     const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`);
     expect(response.status).toBe(200);
@@ -299,8 +366,83 @@ describe('the attachment zip asks the provider for each file', () => {
     // A zip starts with the local file header signature; that it is non-empty and
     // well-formed is enough here — the naming and archive code is shared with IMAP.
     expect(body.subarray(0, 2).toString('utf8')).toBe('PK');
-    expect(mocks.fetchGraphAttachmentBytes).toHaveBeenCalledWith(expect.anything(), 'AAMkAD-1', 'att-1', 50 * 1024 * 1024);
+    expect(mocks.streamGraphAttachmentBytes).toHaveBeenCalledWith(expect.anything(), 'AAMkAD-1', 'att-1', 50 * 1024 * 1024);
     expect(mocks.fetchAttachment).not.toHaveBeenCalled();
+  });
+
+  it('streams one part at a time instead of retaining the whole archive', async () => {
+    const attachments = [
+      { part: 'att-1', filename: 'one.bin', type: 'application/octet-stream', size: 4096 },
+      { part: 'att-2', filename: 'two.bin', type: 'application/octet-stream', size: 4096 },
+      { part: 'att-3', filename: 'three.bin', type: 'application/octet-stream', size: 4096 },
+    ];
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow({ attachments: JSON.stringify(attachments) })], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
+    // Track provider bytes that are alive at once. The old buffered route held
+    // every part (three × 4096 here; up to 150 MB in production) before writing.
+    const state = { live: 0, peak: 0, events: [] as string[] };
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* (_api, _messageId, part: string) {
+      state.live += 4096; state.peak = Math.max(state.peak, state.live); state.events.push(`open:${part}`);
+      try { yield Buffer.alloc(4096, 1); } finally { state.live -= 4096; state.events.push(`close:${part}`); }
+    });
+
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`);
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    expect(state.peak).toBe(4096);
+    expect(state.live).toBe(0);
+    expect(state.events).toEqual([
+      'open:att-1', 'close:att-1', 'open:att-2', 'close:att-2', 'open:att-3', 'close:att-3',
+    ]);
+  });
+
+  it('destroys the archive and stops fetching when the client aborts', async () => {
+    const attachments = [
+      { part: 'att-1', filename: 'one.bin', type: 'application/zip', size: 0 },
+      { part: 'att-2', filename: 'two.bin', type: 'application/zip', size: 0 },
+    ];
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow({ attachments: JSON.stringify(attachments) })], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
+    let closed = false; let secondOpened = false;
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* (_api, _messageId, part: string) {
+      if (part === 'att-2') secondOpened = true;
+      try {
+        for (let index = 0; index < 10_000; index++) {
+          yield Buffer.alloc(64 * 1024, 1);
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      } finally { closed = true; }
+    });
+
+    const controller = new AbortController();
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`, { signal: controller.signal });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    await reader.read();
+    controller.abort();
+    await reader.cancel().catch(() => {});
+    await vi.waitFor(() => expect(closed).toBe(true));
+    expect(secondOpened).toBe(false);
+  });
+
+  it('stores already-compressed payloads instead of deflating them twice', async () => {
+    const attachments = [
+      { part: 'att-1', filename: 'photo.jpg', type: 'image/jpeg', size: 4096 },
+      { part: 'att-2', filename: 'notes.txt', type: 'text/plain', size: 4096 },
+    ];
+    mocks.query
+      .mockResolvedValueOnce({ rows: [messageRow({ attachments: JSON.stringify(attachments) })], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: ACCOUNT_ID, user_id: 'user-1', mail_transport: 'microsoft_graph', provider_connection_id: 'connection-1' }], rowCount: 1 });
+    mocks.streamGraphAttachmentBytes.mockImplementation(async function* (_api, _messageId, part: string) {
+      yield Buffer.alloc(4096, part === 'att-1' ? 0 : 65);
+    });
+    const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`);
+    expect(response.status).toBe(200);
+    const body = Buffer.from(await response.arrayBuffer());
+    // Compression method from each central-directory entry: 0 = store, 8 = deflate.
+    expect(zipCentralMethods(body)).toEqual([0, 8]);
   });
 
   it('refuses a Graph message that carries no provider identity', async () => {
@@ -310,7 +452,7 @@ describe('the attachment zip asks the provider for each file', () => {
 
     const response = await fetch(`${base}/api/mail/messages/${MESSAGE_ID}/attachments.zip`);
     expect(response.status).toBe(409);
-    expect(mocks.fetchGraphAttachmentBytes).not.toHaveBeenCalled();
+    expect(mocks.streamGraphAttachmentBytes).not.toHaveBeenCalled();
   });
 });
 

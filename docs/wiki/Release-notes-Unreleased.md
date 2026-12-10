@@ -7,6 +7,78 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Attachment transfers stream with bounded memory
+
+The attachment ZIP and single-attachment downloads used to retain everything they
+might send before writing anything: the ZIP kept every fetched part (up to 150 MB)
+in a map and fetched all of them before the first archive byte, and a single
+attachment was buffered whole (up to 50 MB, with Graph/Gmail base64 decoding
+adding another full copy).
+
+The ZIP is now written part by part. Each part is appended to archiver as a
+stream, and the next part is not fetched until archiver has consumed the previous
+one, so the provider bytes alive at once are one part plus the stream's
+backpressure window, not the whole archive. The cumulative 150 MB budget is still
+enforced on the bytes that actually flow, together with the 50 MB per-file and
+100-file limits and the existing filename deduplication and provider identity
+checks. Already-compressed MIME types (images, archives, audio, video, PDF) are
+stored rather than deflated again. At most two archives run globally and one per
+user; a client that disconnects destroys the archive and returns the source
+stream (releasing its IMAP mailbox lock).
+
+A single attachment is no longer buffered whole. IMAP parts are read in 8 MB
+partial FETCH windows (previously 1 MB, i.e. up to fifty round trips for a 50 MB
+file) under the same aggregate limit and the same identity checks. Graph and
+Gmail base64 payloads are decoded in bounded slices. A plain download (an inert
+`Content-Disposition: attachment` response) streams the decoded chunks with
+backpressure; a `preview=1` request is spooled to a private temporary file, the
+file is scanned, and only after a verdict is it served - `Range` requests are
+answered only for that verified file, and the temporary file is removed when the
+response finishes or the request aborts. The same per-user/global transfer
+admission applies.
+
+Attachment processing also copies less: the multipart upload is written into one
+buffer pre-sized from `Content-Length` instead of a chunk array plus
+`Buffer.concat`, and that buffer is moved to the worker through `transferList`
+(a pooled or shared view is still cloned). The native preview processor parses
+the declared header first and fills one exact output buffer instead of keeping
+chunks and concatenating them at the end. The two-active-request admission
+control is unchanged.
+
+### Known safe limitations
+
+- Streaming means a part whose real size exceeds the limits after the response
+  has started cannot be answered with a `413`: the connection is destroyed. The
+  metadata size checks still reject known-oversized attachments before any byte.
+- The transfer admission is per backend process: two instances allow two of each.
+  A second concurrent transfer of the same user gets `429` with `Retry-After`.
+- Preview temporary files live under the system temporary directory until the
+  response ends; an operator with a `tmpfs` `/tmp` bounds them by that mount.
+- The already-compressed list is a MIME-type heuristic. A mislabelled file is
+  still stored correctly, just without further compression.
+
+### Validation
+
+- `backend/src/routes/mail.graphBody.test.ts` covers a ZIP that opens parts one
+  at a time (peak live provider bytes = one part, ordered open/close events), an
+  archive destroyed when the client aborts (no later part opened), stored vs
+  deflated central-directory methods, a preview that emits no response before
+  the scan verdict, and a `Range` answered only after the scan.
+- `backend/src/services/attachments/zipStream.test.ts` pins the metered chunk
+  budget (in-flight bytes return to the budget after each chunk; the cumulative
+  budget does not), entry completion ordering and abort-driven source return;
+  `transferGate.test.ts` covers the global/per-user limits and idempotent
+  release; `byteStream.test.ts` covers standard and base64url slice decoding.
+- `backend/src/services/attachments/pool.test.ts` asserts the input
+  `ArrayBuffer` is in `transferList` and that a possibly-shared view is not
+  transferred; `attachments.test.ts` asserts the upload is one buffer sized from
+  `Content-Length`; `nativeProcessor.test.ts` covers split headers, a payload in
+  many chunks, error/truncated/overlong output and cancellation.
+- `backend/src/services/attachmentRead.test.ts` pins the 8 MB default FETCH
+  window and the existing partial-FETCH safety cases; `scan.test.ts` covers
+  scanning a spooled file and its digest cache.
+- Backend `tsc --noEmit` and ESLint on the touched files pass. The full backend
+  suite passes (399 files, 4,972 passed / 863 skipped).
 ## Frontend navigation and network hygiene
 
 Folder lists were fetched independently by every surface that needed them. Expanding an account in the sidebar fired two identical requests, a failed fetch was retried by every unrelated store update, and a response from an earlier login could still be applied. A mail event also re-listed the folders of every loaded account even though the folder structure had not changed.

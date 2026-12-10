@@ -1,14 +1,14 @@
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ImapFlow } from 'imapflow';
-import { AttachmentByteBudget, AttachmentReadLimitError, AttachmentTransferDecoder, readImapAttachment } from './attachmentRead.js';
+import { AttachmentByteBudget, AttachmentReadLimitError, AttachmentTransferDecoder, ATTACHMENT_CHUNK_BYTES, readImapAttachment } from './attachmentRead.js';
 
 function fake(wire: Buffer, uid = 42) {
   const fetchOne = vi.fn<ImapFlow['fetchOne']>(async (_uid, query, options) => {
     expect(options).toEqual({ uid: true, binary: false });
     const part = query.bodyParts?.[0];
     if (!part || typeof part === 'string') throw new Error('Expected a bounded partial FETCH');
-    expect(part.maxLength).toBeLessThanOrEqual(1024 * 1024);
+    expect(part.maxLength).toBeLessThanOrEqual(ATTACHMENT_CHUNK_BYTES);
     return { seq: 1, uid, size: 0, bodyParts: new Map([[part.key, wire.subarray(part.start, part.start! + part.maxLength!)]]) };
   });
   return { fetchOne, close: vi.fn() };
@@ -25,6 +25,17 @@ describe('bounded IMAP reads preserve original attachment bytes', () => {
       expect(decoded, `${encoding}/${chunkSize}`).toEqual(original);
       expect(client.fetchOne.mock.calls.every(call => call[1].bodyParts?.[0] && typeof call[1].bodyParts[0] !== 'string')).toBe(true);
     }
+  });
+  it('uses an 8 MB partial FETCH window by default', async () => {
+    const wire = Buffer.alloc(9 * 1024 * 1024, 7);
+    const client = fake(wire);
+    const decoded = await readImapAttachment(client, 42, '2', () => 'binary');
+    // Byte-for-byte equality; comparing two 9 MB Buffers through toEqual is
+    // needlessly expensive in the assertion library.
+    expect(decoded?.equals(wire)).toBe(true);
+    expect(client.fetchOne).toHaveBeenCalledTimes(2);
+    expect(client.fetchOne.mock.calls[0][1].bodyParts?.[0]).toMatchObject({ start: 0, maxLength: ATTACHMENT_CHUNK_BYTES });
+    expect(client.fetchOne.mock.calls[1][1].bodyParts?.[0]).toMatchObject({ start: ATTACHMENT_CHUNK_BYTES });
   });
   it('stops when actual decoded bytes exceed the limit even with unknown metadata', async () => {
     const client = fake(Buffer.from('1234567890'));

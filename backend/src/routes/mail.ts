@@ -1,5 +1,8 @@
 import { AttachmentReadLimitError, AttachmentByteBudget } from '../services/attachmentRead.js';
-import { approveAttachmentPreview } from '../services/attachments/scan.js';
+import { approveAttachmentFilePreview } from '../services/attachments/scan.js';
+import { TransferGate } from '../services/attachments/transferGate.js';
+import { appendArchiveEntry, meteredChunks, ZIP_MAX_FILES, ZIP_MAX_TOTAL_BYTES, ZIP_MAX_FILE_BYTES, ZIP_MAX_RETAINED_BYTES } from '../services/attachments/zipStream.js';
+import { isAlreadyCompressedType } from '../services/attachments/byteStream.js';
 import { messageFolderMembershipSetSql } from '../services/messageFolderMembership.js';
 import { listThreadMessages, ThreadAccountNotFoundError } from '../services/mailThreadService.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
@@ -7,6 +10,12 @@ import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
 import { cachedMailCount, invalidateMailCounts } from '../services/mailCountCache.js';
 import { startEmptyFolderJob } from '../services/folderEmptyJobs.js';
 import { createHash } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import { Router } from 'express';
 import type { UnifiedInboxAccount } from '../services/unifiedInbox.js';
 import type { Archiver, ArchiverOptions } from 'archiver';
@@ -26,7 +35,7 @@ import { gmailFolderPathByLabelId, gmailLabelIdForPath, gmailLabelIdsByPath, syn
 import {
   collectGmailInlineImages,
   embedGmailInlineImages,
-  fetchGmailAttachmentBytes,
+  streamGmailAttachmentBytes,
   fetchGmailMessageContent,
   fetchGmailMessageHeaders,
   localAttachmentsForGmail,
@@ -49,8 +58,8 @@ import {
   fetchGraphMessageHeaders,
   collectGraphInlineImages,
   embedGraphInlineImages,
-  fetchGraphAttachmentBytes,
   fetchGraphAttachments,
+  streamGraphAttachmentBytes,
   fetchGraphMessageBody,
   localAttachmentsForGraph,
 } from '../services/providers/microsoft/graphMailBody.js';
@@ -966,9 +975,104 @@ router.get('/messages/:id/headers', async (req, res) => {
   }
 });
 
-const ZIP_MAX_FILES = 100;
-const ZIP_MAX_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB
-const ZIP_MAX_FILE_BYTES  =  50 * 1024 * 1024; //  50 MB per file
+const ATTACHMENT_SIZE_LIMIT = 50 * 1024 * 1024; // 50 MB
+
+/** Bound attachment transfers: two globally, one per user. */
+const attachmentTransfers = new TransferGate(2, 1);
+
+/** A provider identity refusal the route answers with its existing status/code. */
+class AttachmentSourceError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+/** The client went away; there is nothing left to answer. */
+class TransferCancelled extends Error {
+  constructor() { super('Transfer cancelled'); }
+}
+
+type PartConsumer = (chunks: AsyncIterable<Buffer>) => Promise<void>;
+
+/** Open one attachment part from its transport and hand bounded chunks to
+ * `consume`. Provider identity is resolved once per opener, so a ZIP with many
+ * parts does not repeat the lookup, and nothing retains a whole part. */
+async function attachmentPartOpener(message: ReadMessageRow, account: EmailAccountRow) {
+  if (account.mail_transport === 'microsoft_graph') {
+    const identity = await resolveGraphMessageIdentity({ query }, {
+      messageId: message.id, accountId: account.id,
+      connectionId: account.provider_connection_id, directProviderMessageId: message.provider_message_id,
+    });
+    if (identity.kind !== 'resolved') {
+      const code = identity.kind === 'account_connection_missing' ? 'ACCOUNT_PROVIDER_CONNECTION_MISSING'
+        : identity.kind === 'binding_ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
+      throw new AttachmentSourceError(409, code, 'This message has no resolvable Microsoft Graph identity');
+    }
+    const api = { userId: account.user_id, connectionId: account.provider_connection_id!, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(account.provider_connection_id!) };
+    return (part: string, maxBytes: number, consume: PartConsumer) =>
+      consume(streamGraphAttachmentBytes(api, identity.providerMessageId, part, maxBytes));
+  }
+  if (account.mail_transport === 'gmail_api') {
+    if (!account.provider_connection_id) throw new AttachmentSourceError(409, 'ACCOUNT_PROVIDER_CONNECTION_MISSING', 'This Gmail account has no provider connection');
+    const api = { userId: account.user_id, connectionId: account.provider_connection_id, config: googleConfigFromEnv() };
+    const identity = await resolveGmailMessageIdentity({ query }, api, {
+      messageId: message.id, accountId: message.account_id, directProviderMessageId: message.provider_message_id,
+      rfcMessageId: message.message_id, fromEmail: message.from_email, subject: message.subject, date: message.date,
+    });
+    if (identity.kind !== 'resolved') {
+      const code = identity.kind === 'ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
+      throw new AttachmentSourceError(409, code, 'This legacy Gmail message could not be matched safely to a Gmail API message');
+    }
+    return (part: string, maxBytes: number, consume: PartConsumer) =>
+      consume(streamGmailAttachmentBytes(api, identity.providerMessageId, part, maxBytes));
+  }
+  return (part: string, maxBytes: number, consume: PartConsumer) =>
+    imapManager.consumeAttachment(account, message.uid, message.folder, part, maxBytes, consume);
+}
+
+/** Wait until the response accepts more bytes; reject if the client left. */
+function waitForDrain(res: ExpressResponse): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const drained = () => { res.off('close', closed); resolve(); };
+    const closed = () => { res.off('drain', drained); reject(new TransferCancelled()); };
+    res.once('drain', drained); res.once('close', closed);
+  });
+}
+
+/** Forward chunks with backpressure and stop at the first sign of a closed response. */
+async function writeChunksToResponse(res: ExpressResponse, chunks: AsyncIterable<Buffer>, signal: AbortSignal): Promise<void> {
+  for await (const chunk of chunks) {
+    if (signal.aborted || res.destroyed || res.writableEnded) throw new TransferCancelled();
+    if (!res.write(chunk)) await waitForDrain(res);
+  }
+}
+
+/** Send a verified file; `send` handles a single Range and sets the length. */
+function sendFile(res: ExpressResponse, path: string): Promise<void> {
+  return new Promise((resolve, reject) => res.sendFile(path, error => error ? reject(error) : resolve()));
+}
+
+async function spoolToFile(path: string, chunks: AsyncIterable<Buffer>, signal: AbortSignal): Promise<void> {
+  await pipeline(Readable.from(chunks), createWriteStream(path, { flags: 'wx', mode: 0o600 }), { signal });
+}
+
+/** Deduplicate filenames in encounter order: invoice.pdf → invoice (2).pdf */
+function uniqueName(used: Map<string, number>, filename: string | undefined): string {
+  let name = safeFilename(filename);
+  if (used.has(name)) {
+    const n = used.get(name)! + 1;
+    used.set(name, n);
+    const dot = name.lastIndexOf('.');
+    name = dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+  } else used.set(name, 1);
+  return name;
+}
+
+/** The first chunk already read, followed by the rest of the source. Returning
+ * early propagates to the source so its lock/buffer is released. */
+async function* withFirst<T>(first: T, rest: AsyncIterator<T>): AsyncGenerator<T> {
+  try {
+    yield first;
+    for (;;) { const next = await rest.next(); if (next.done) return; yield next.value; }
+  } finally { await rest.return?.(); }
+}
 
 // Download all attachments as a ZIP archive
 router.get('/messages/:id/attachments.zip', async (req, res) => {
@@ -1001,113 +1105,89 @@ router.get('/messages/:id/attachments.zip', async (req, res) => {
   const eligible = attachments.filter(a => !a.size || a.size <= ZIP_MAX_FILE_BYTES);
   if (eligible.length === 0) return res.status(413).json({ error: 'All attachments exceed the 50 MB per-file limit.' });
 
+  const userId = sessionUserId(req);
+  const release = attachmentTransfers.tryAcquire(userId);
+  if (!release) { res.set('Retry-After', '60'); return res.status(429).json({ code: 'RATE_LIMIT' }); }
+
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  req.once('aborted', abort);
+  // Free the slot as soon as the response is flushed, not only when the handler
+  // unwinds: a client that already has the body must not race the next request.
+  res.once('finish', release);
+  res.once('close', release);
+  let archive: Archiver | undefined;
+  const close = () => {
+    controller.abort();
+    // A client that left must stop the archive and its source, not just the response.
+    if (!res.writableFinished) archive?.abort();
+  };
+  res.once('close', close);
+  // Cumulative bytes are never given back (the real 150 MB cap); the small
+  // retained budget is released chunk by chunk and only provides backpressure.
+  const totalBudget = new AttachmentByteBudget(ZIP_MAX_TOTAL_BYTES);
+  const retainedBudget = new AttachmentByteBudget(ZIP_MAX_RETAINED_BYTES);
+  const usedNames = new Map<string, number>();
+
   try {
     const accountResult = await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [message.account_id]);
-    if (!accountResult.rows.length) return res.status(404).json({ error: 'Account not found' });
+    if (!accountResult.rows.length) return void res.status(404).json({ error: 'Account not found' });
     const account = accountResult.rows[0];
+    const openPart = await attachmentPartOpener(message, account);
 
-    // The provider is asked for each attachment; everything after this — the name
-    // deduplication, the archive and the response — is shared with the IMAP path.
-    let bufferMap: Map<string, Buffer>; const budget = new AttachmentByteBudget(ZIP_MAX_TOTAL_BYTES);
-    const retain = (part: string, bytes: Buffer) => {
-      budget.consume(bytes.length); if (bytes.length) bufferMap.set(part, bytes);
-    };
-    if (account.mail_transport === 'microsoft_graph') {
-      const identity = await resolveGraphMessageIdentity({ query }, {
-        messageId: message.id, accountId: account.id,
-        connectionId: account.provider_connection_id, directProviderMessageId: message.provider_message_id,
-      });
-      if (identity.kind !== 'resolved') {
-        const code = identity.kind === 'account_connection_missing' ? 'ACCOUNT_PROVIDER_CONNECTION_MISSING'
-          : identity.kind === 'binding_ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
-        return res.status(409).json({ error: 'This message has no resolvable Microsoft Graph identity', code });
-      }
-      const api = { userId: account.user_id, connectionId: account.provider_connection_id!, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(account.provider_connection_id!) };
-      bufferMap = new Map();
-      for (const att of eligible) {
-        try {
-          const bytes = await fetchGraphAttachmentBytes(api, identity.providerMessageId, String(att.part), ZIP_MAX_FILE_BYTES);
-          retain(att.part, bytes);
-        } catch (caught) {
-          if (caught instanceof AttachmentReadLimitError) throw caught;
-          // One unreadable or oversized attachment must not fail the whole archive.
-          console.warn(`Attachment zip: skipped ${att.part}:`, caught instanceof Error ? caught.message : caught);
-        }
-      }
-    } else if (account.mail_transport === 'gmail_api') {
-      if (!account.provider_connection_id) {
-        return res.status(409).json({ error: 'This Gmail account has no provider connection', code: 'ACCOUNT_PROVIDER_CONNECTION_MISSING' });
-      }
-      const api = { userId: account.user_id, connectionId: account.provider_connection_id, config: googleConfigFromEnv() };
-      const identity = await resolveGmailMessageIdentity({ query }, api, {
-        messageId: message.id, accountId: message.account_id, directProviderMessageId: message.provider_message_id,
-        rfcMessageId: message.message_id, fromEmail: message.from_email, subject: message.subject, date: message.date,
-      });
-      if (identity.kind !== 'resolved') {
-        const code = identity.kind === 'ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
-        return res.status(409).json({ error: 'This legacy Gmail message could not be matched safely to a Gmail API message', code });
-      }
-      bufferMap = new Map();
-      for (const att of eligible) {
-        try {
-          const bytes = await fetchGmailAttachmentBytes(api, identity.providerMessageId, String(att.part), ZIP_MAX_FILE_BYTES);
-          retain(att.part, bytes);
-        } catch (caught) {
-          if (caught instanceof AttachmentReadLimitError) throw caught;
-          // One unreadable or oversized attachment must not fail the whole archive.
-          console.warn(`Attachment zip: skipped ${att.part}:`, caught instanceof Error ? caught.message : caught);
-        }
-      }
-    } else {
-      bufferMap = await imapManager.fetchMultipleAttachments(account, message.uid, message.folder, eligible);
-    }
-    if (bufferMap.size === 0) return res.status(404).json({ error: 'Could not fetch attachments' });
-
-    // Deduplicate filenames: invoice.pdf → invoice (2).pdf
-    const usedNames = new Map();
-    const entries = [];
     for (const att of eligible) {
-      const buf = bufferMap.get(att.part);
-      if (!buf) continue;
-      let name = safeFilename(att.filename);
-      if (usedNames.has(name)) {
-        const n = usedNames.get(name) + 1;
-        usedNames.set(name, n);
-        const dot = name.lastIndexOf('.');
-        name = dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
-      } else {
-        usedNames.set(name, 1);
+      if (controller.signal.aborted) throw new TransferCancelled();
+      try {
+        await openPart(String(att.part), ZIP_MAX_FILE_BYTES, async chunks => {
+          const source = meteredChunks(chunks, totalBudget, retainedBudget)[Symbol.asyncIterator]();
+          const first = await source.next();
+          // An empty or unreadable part is skipped exactly like the buffered path did.
+          if (first.done || first.value.length === 0) return;
+          if (!archive) {
+            // archiver 8 is ESM-only; a dynamic import also works on Node 22.0-22.11, where require(esm) is not enabled by default.
+            // @types/archiver still describes archiver 7's CommonJS default export, so the module shape is narrowed here.
+            const { ZipArchive } = await import('archiver') as unknown as {
+              ZipArchive: new (options?: ArchiverOptions) => Archiver;
+            };
+            archive = new ZipArchive({ zlib: { level: 6 } });
+            archive.on('error', (error: Error) => console.error('ZIP archive error:', error.message));
+            res.setHeader('Content-Type', 'application/zip');
+            res.setHeader('Content-Disposition', attachmentDisposition((message.subject || 'attachments').substring(0, 100) + '-attachments.zip'));
+            archive.pipe(res);
+          }
+          await appendArchiveEntry(archive, Readable.from(withFirst(first.value, source)), {
+            name: uniqueName(usedNames, att.filename),
+            // Already-compressed payloads are stored, not deflated a second time.
+            store: isAlreadyCompressedType(att.type),
+          }, controller.signal);
+        });
+      } catch (caught) {
+        if (caught instanceof AttachmentReadLimitError) throw caught;
+        if (controller.signal.aborted) throw new TransferCancelled();
+        // One unreadable or oversized attachment must not fail the whole archive.
+        console.warn(`Attachment zip: skipped ${att.part}:`, caught instanceof Error ? caught.message : caught);
       }
-      entries.push({ name, buf });
     }
-
-    if (entries.length === 0) return res.status(404).json({ error: 'Could not fetch attachments' });
-
-    const zipName = (message.subject || 'attachments').substring(0, 100) + '-attachments.zip';
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', attachmentDisposition(zipName));
-
-    // archiver 8 is ESM-only; a dynamic import also works on Node 22.0-22.11, where require(esm) is not enabled by default.
-    // @types/archiver still describes archiver 7's CommonJS default export, so the module shape is narrowed here.
-    const { ZipArchive } = await import('archiver') as unknown as {
-      ZipArchive: new (options?: ArchiverOptions) => Archiver;
-    };
-    const archive = new ZipArchive({ zlib: { level: 6 } });
-    archive.on('error', (err: Error) => {
-      console.error('ZIP archive error:', err.message);
-      if (!res.headersSent) res.status(500).json({ error: 'Failed to create ZIP' });
-    });
-    archive.pipe(res);
-    for (const { name, buf } of entries) {
-      archive.append(buf, { name });
+    if (!archive) return void res.status(404).json({ error: 'Could not fetch attachments' });
+    await archive.finalize();
+    await finished(res);
+  } catch (error) {
+    archive?.abort();
+    if (error instanceof AttachmentSourceError) {
+      if (!res.headersSent) return void res.status(error.status).json({ error: error.message, code: error.code });
+      res.destroy(); return;
     }
-    archive.finalize();
-  } catch (err) {
-    if (err instanceof AttachmentReadLimitError) return void res.status(413).json({ code: 'LIMIT', error: 'Attachment size limit exceeded' });
-    console.error('ZIP fetch error:', err);
-    if (!res.headersSent) res.status(500).json({ error: 'Failed to create ZIP' });
+    if (error instanceof AttachmentReadLimitError) {
+      if (!res.headersSent) return void res.status(413).json({ code: 'LIMIT', error: 'Attachment size limit exceeded' });
+      res.destroy(); return;
+    }
+    if (error instanceof TransferCancelled || controller.signal.aborted || res.destroyed) return;
+    console.error('ZIP fetch error:', error);
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to create ZIP' }); else res.destroy();
+  } finally {
+    req.off('aborted', abort);
+    res.off('close', close);
+    release();
   }
 });
 
@@ -1138,84 +1218,60 @@ router.get('/messages/:id/attachments/:part', async (req, res) => {
   const att = attachments.find(a => String(a.part) === String(partNum));
   if (!att) return res.status(404).json({ error: 'Attachment not found' });
 
-  // Reject oversized attachments before opening an IMAP connection.
+  // Reject oversized attachments before opening a connection.
   // att.size comes from the IMAP BODYSTRUCTURE response and is generally accurate.
   // A size of 0 means unknown — allow the fetch to proceed in that case.
-  const ATTACHMENT_SIZE_LIMIT = 50 * 1024 * 1024; // 50 MB
   if (att.size !== undefined && att.size > ATTACHMENT_SIZE_LIMIT) {
     return res.status(413).json({ error: 'Attachment exceeds the 50 MB download limit.' });
   }
 
+  const release = attachmentTransfers.tryAcquire(sessionUserId(req));
+  if (!release) { res.set('Retry-After', '60'); return res.status(429).json({ code: 'RATE_LIMIT' }); }
+
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  req.once('aborted', abort); res.once('close', abort);
+  // The slot is freed when the response is flushed, not a tick later.
+  res.once('finish', release); res.once('close', release);
+  let tempDir: string | undefined;
+  const cleanup = () => { if (tempDir) void rm(tempDir, { recursive: true, force: true }); };
+  res.once('close', cleanup);
   try {
     const accountResult = await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [message.account_id]);
-    if (!accountResult.rows.length) return res.status(404).json({ error: 'Account not found' });
-    const attachmentAccount = accountResult.rows[0];
-    // A native account's attachments come from the provider, addressed by the
-    // Graph attachment id stored as the `part` above.
-    if (attachmentAccount.mail_transport === 'microsoft_graph') {
-      const identity = await resolveGraphMessageIdentity({ query }, {
-        messageId: message.id, accountId: attachmentAccount.id,
-        connectionId: attachmentAccount.provider_connection_id, directProviderMessageId: message.provider_message_id,
-      });
-      if (identity.kind !== 'resolved') {
-        const code = identity.kind === 'account_connection_missing' ? 'ACCOUNT_PROVIDER_CONNECTION_MISSING'
-          : identity.kind === 'binding_ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
-        return res.status(409).json({ error: 'This message has no resolvable Microsoft Graph identity', code });
-      }
-      const bytes = await fetchGraphAttachmentBytes(
-        { userId: attachmentAccount.user_id, connectionId: attachmentAccount.provider_connection_id!, config: microsoftConfigFromEnv(), immutableIds: await immutableIdsEnabled(attachmentAccount.provider_connection_id!) },
-        identity.providerMessageId,
-        partNum,
-        ATTACHMENT_SIZE_LIMIT,
-      );
-      if (!bytes.length) return res.status(404).json({ error: 'Could not fetch attachment' });
-      if (!await approveAttachmentPreview(req, res, bytes)) return;
+    if (!accountResult.rows.length) return void res.status(404).json({ error: 'Account not found' });
+    const openPart = await attachmentPartOpener(message, accountResult.rows[0]);
+    if (req.query.preview !== undefined) {
+      // The scan must precede every byte: spool to a private temp file, scan it,
+      // and only then serve the verified file (Range included).
+      tempDir = await mkdtemp(join(tmpdir(), 'inboxora-attachment-'));
+      const spool = join(tempDir, 'attachment');
+      await openPart(partNum, ATTACHMENT_SIZE_LIMIT, chunks => spoolToFile(spool, chunks, controller.signal));
+      if (controller.signal.aborted) return;
+      const size = (await stat(spool)).size;
+      if (!await approveAttachmentFilePreview(req, res, spool, size)) return;
       res.setHeader('Content-Type', att.type || 'application/octet-stream');
       res.setHeader('Content-Disposition', attachmentDisposition(att.filename || 'attachment'));
-      res.setHeader('Content-Length', bytes.length);
-      return void res.send(bytes);
-    }
-    // A Gmail attachment is addressed by the provider's attachment id, which is what
-    // the local `part` holds for a message this adapter ingested.
-    if (attachmentAccount.mail_transport === 'gmail_api') {
-      if (!attachmentAccount.provider_connection_id) {
-        return res.status(409).json({ error: 'This Gmail account has no provider connection', code: 'ACCOUNT_PROVIDER_CONNECTION_MISSING' });
-      }
-      const api = { userId: attachmentAccount.user_id, connectionId: attachmentAccount.provider_connection_id, config: googleConfigFromEnv() };
-      const identity = await resolveGmailMessageIdentity({ query }, api, {
-        messageId: message.id, accountId: message.account_id, directProviderMessageId: message.provider_message_id,
-        rfcMessageId: message.message_id, fromEmail: message.from_email, subject: message.subject, date: message.date,
-      });
-      if (identity.kind !== 'resolved') {
-        const code = identity.kind === 'ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
-        return res.status(409).json({ error: 'This legacy Gmail message could not be matched safely to a Gmail API message', code });
-      }
-      const bytes = await fetchGmailAttachmentBytes(
-        api,
-        identity.providerMessageId,
-        partNum,
-        ATTACHMENT_SIZE_LIMIT,
-      );
-      if (!bytes.length) return res.status(404).json({ error: 'Could not fetch attachment' });
-      if (!await approveAttachmentPreview(req, res, bytes)) return;
+      await sendFile(res, spool);
+    } else {
+      // A plain download is inert: stream decoded chunks with backpressure.
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', att.type || 'application/octet-stream');
       res.setHeader('Content-Disposition', attachmentDisposition(att.filename || 'attachment'));
-      res.setHeader('Content-Length', bytes.length);
-      return void res.send(bytes);
+      await openPart(partNum, ATTACHMENT_SIZE_LIMIT, chunks => writeChunksToResponse(res, chunks, controller.signal));
+      res.end();
     }
-    const buffer = await imapManager.fetchAttachment(attachmentAccount, message.uid, message.folder, partNum);
-
-    if (!buffer) return res.status(404).json({ error: 'Could not fetch attachment' });
-    if (!await approveAttachmentPreview(req, res, buffer)) return;
-
-    res.setHeader('Content-Type', att.type || 'application/octet-stream');
-    res.setHeader('Content-Disposition', attachmentDisposition(att.filename || 'attachment'));
-    res.setHeader('Content-Length', buffer.length);
-    res.send(buffer);
-  } catch (err) {
-    if (err instanceof AttachmentReadLimitError) return void res.status(413).json({ code: 'LIMIT', error: 'Attachment size limit exceeded' });
-    console.error('Attachment fetch error:', err);
-    res.status(500).json({ error: 'Failed to fetch attachment' });
+  } catch (error) {
+    if (controller.signal.aborted || res.destroyed) return;
+    if (error instanceof AttachmentSourceError) return void res.status(error.status).json({ error: error.message, code: error.code });
+    if (error instanceof AttachmentReadLimitError) return void res.status(413).json({ code: 'LIMIT', error: 'Attachment size limit exceeded' });
+    if (error instanceof TransferCancelled) return;
+    console.error('Attachment fetch error:', error);
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to fetch attachment' }); else res.destroy();
+  } finally {
+    req.off('aborted', abort); res.off('close', abort); res.off('close', cleanup);
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+    release();
   }
 });
 
