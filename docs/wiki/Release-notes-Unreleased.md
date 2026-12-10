@@ -1133,3 +1133,48 @@ selection sets are memoized instead of being recomputed on every render.
   control).
 - `npx tsc --noEmit`, ESLint on the touched files and the full frontend suite
   (4064 tests) pass; the production build succeeds.
+
+## Virtualized mail list
+
+The mail list rendered every loaded row. Infinite scroll keeps appending
+pages, so a long session could hold thousands of rows and more than a hundred
+thousand DOM nodes, and each new page made rendering and scrolling slower. The
+list now virtualizes its rows over the existing single scroll container: only
+the rows around the viewport (plus a small overscan) are mounted, and the
+wrapper keeps the full scroll height. The dependency is `@tanstack/react-virtual`.
+
+Thread rows, expanded thread children and flat message rows are all rendered
+inside one virtual item per thread or message, so their shapes are unchanged.
+Rows keep a stable identity key (the thread id in threaded view, the physical
+message id in the flat list and search results) and report their measured
+height, so expanded conversations and optional snippets do not overlap or
+leave gaps. Selection and shift-range, selection mode and the bulk toolbar,
+swipe actions, long-press, context menu, hover quick actions, thread
+expand/collapse, infinite-scroll loading, pull-to-refresh, the FAB and
+scroll-top state, search results and the empty/loading states are unchanged.
+Scroll-to-selected now asks the virtualizer for the row's index first and
+queries/focuses the row after it is mounted, so arrow-key navigation to an
+offscreen row still works.
+
+### Impact
+
+- No store, API or backend change. The rows are the same rows with the same
+  props and handlers; only the mounted subset changes.
+- Known safe limitations: a row that scrolls out of the window is unmounted.
+  An in-progress desktop drag or a swipe that leaves the window can therefore
+  lose its DOM target; both gestures start on a visible row and stay within
+  one row height, so this needs a deliberate scroll during the gesture.
+  Expanded-thread heights are measured after mount, so the scrollbar can
+  settle by a few pixels on the first expansion.
+
+### Validation
+
+- `MessageList.virtualization.test.tsx` renders 1,000 loaded messages and
+  asserts fewer than 60 `[data-msgid]` rows are mounted, then scrolls to the
+  end and asserts later rows mount while early ones unmount; a second test
+  selects an offscreen message id and asserts the virtualizer scrolls to it
+  and mounts it.
+- `MessageList.loadMore.test.ts` and `MessageList.performance.test.tsx` pass
+  unchanged, as do the full frontend suite, TypeScript, ESLint, the production
+  build and the mail Playwright specs (`e2e/mail-*.spec.ts`) on
+  chromium-desktop.
