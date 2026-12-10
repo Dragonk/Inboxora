@@ -11,8 +11,16 @@ const { authenticateDavCredential, query } = vi.hoisted(() => ({
   authenticateDavCredential: vi.fn<AuthenticateDavCredential>(),
   query: vi.fn<Query>(),
 }));
+const { projectCalendarResources } = vi.hoisted(() => ({ projectCalendarResources: vi.fn() }));
 vi.mock('../services/davCredentials.js', () => ({ authenticateDavCredential }));
 vi.mock('../services/db.js', () => ({ query }));
+// Spy on the pool seam while keeping the real projection: the REPORT must hand its
+// candidates to the bounded pool (and its etag-keyed cache), never expand them inline.
+vi.mock('../services/calendarProjectionPool.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/calendarProjectionPool.js')>();
+  projectCalendarResources.mockImplementation(actual.projectCalendarResources);
+  return { ...actual, projectCalendarResources };
+});
 vi.mock('../services/authLimiter.js', () => ({ authLimiterConfig: { maxRequests: 10, windowMs: 60_000 } }));
 vi.mock('../services/rateLimiter.js', () => ({ consume: vi.fn(async () => ({ limited: false })) }));
 vi.mock('../services/authEvents.js', () => ({ logAuthEvent: vi.fn() }));
@@ -64,6 +72,7 @@ afterAll(async () => {
 beforeEach(() => {
   authenticateDavCredential.mockReset();
   query.mockReset();
+  projectCalendarResources.mockClear();
 });
 
 describe('CalDAV discovery', () => {
@@ -597,6 +606,35 @@ describe('a time-range query is decided by the projection', () => {
     const xml = await response.text();
     expect(xml).toContain('inside-window');
     expect(xml).not.toContain('outside-window');
+  });
+
+  it('projects candidates through the bounded pool instead of the event loop', async () => {
+    authenticateDavCredential.mockResolvedValue({ userId: 'user-1', credentialId: 'credential-1', maxDavMode: 'read_write' });
+    const raw = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:pooled',
+      'DTSTART:20260901T090000Z', 'DTEND:20260901T100000Z',
+      'RRULE:FREQ=DAILY;COUNT=3', 'SUMMARY:Daily', 'END:VEVENT', 'END:VCALENDAR', '',
+    ].join('\r\n');
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'calendar-1', sync_token: 'sync-9', sync_version: 9 }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'pooled-1', uid: 'pooled', etag: 'etag-pooled', raw_ical: raw, dav_filename: null }] });
+
+    const response = await fetch(`${base}/caldav/user-1/calendar-1/`, {
+      method: 'REPORT',
+      headers: { authorization: basic('sam@example.test', 'test-dav-password'), 'content-type': 'application/xml' },
+      body: '<C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav"><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20260901T000000Z" end="20260904T000000Z"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>',
+    });
+
+    expect(response.status).toBe(207);
+    expect(projectCalendarResources).toHaveBeenCalledTimes(1);
+    const [rows, from, to, options] = projectCalendarResources.mock.calls[0];
+    expect(rows).toHaveLength(1);
+    // The resource identity travels with the row so the pool can key its cache.
+    expect(rows[0]).toMatchObject({ id: 'pooled-1', etag: 'etag-pooled' });
+    expect(from).toEqual(new Date('2026-09-01T00:00:00Z'));
+    expect(to).toEqual(new Date('2026-09-04T00:00:00Z'));
+    expect(options?.userId).toBe('user-1');
+    expect(await response.text()).toContain('pooled.ics');
   });
 });
 

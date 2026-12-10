@@ -1,6 +1,7 @@
 import { query, withTransaction } from './db.js';
 import type { DbClient } from './db.js';
 import { projectCalendarResources } from './calendarProjectionPool.js';
+import { mapConcurrent } from '../utils/mapConcurrent.js';
 import { toAppError } from '../utils/errors.js';
 
 // Materialising calendar occurrences.
@@ -21,6 +22,10 @@ const HORIZON_PAST_MONTHS = 3;
 const HORIZON_FUTURE_MONTHS = 18;
 // Events rebuilt per tick. Bounded so a bulk import cannot monopolise the process.
 const BATCH_SIZE = 25;
+// Events a single drain rebuilds at once. Expansion already runs in the bounded
+// projection pool; this bound only decides how many rebuilds may wait on the
+// database concurrently, so it stays small.
+const WORKER_CONCURRENCY = 2;
 // How often the queue is drained.
 const TICK_MS = 5000;
 
@@ -137,29 +142,60 @@ export async function materializeEvent(eventId: string, horizon = occurrenceHori
     starts_at: event.starts_at,
     ends_at: event.ends_at,
     all_day: Boolean(event.all_day),
-    timezone: row.timezone ?? null,
     ...overridesFor(event, row),
   }));
 
   await withTransaction(async client => {
-    await client.query('DELETE FROM calendar_occurrences WHERE event_id = $1', [eventId]);
-    for (const occurrence of insertable) {
-      await client.query(
-        `INSERT INTO calendar_occurrences
-           (event_id, calendar_id, user_id, recurrence_id, starts_at, ends_at, all_day, timezone,
-            summary, description, location, url, organizer, attendees)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)
-         ON CONFLICT (event_id, recurrence_id) DO UPDATE SET
-           starts_at = EXCLUDED.starts_at, ends_at = EXCLUDED.ends_at, all_day = EXCLUDED.all_day,
-           timezone = EXCLUDED.timezone, summary = EXCLUDED.summary, description = EXCLUDED.description,
-           location = EXCLUDED.location, url = EXCLUDED.url, organizer = EXCLUDED.organizer,
-           attendees = EXCLUDED.attendees`,
-        [eventId, row.calendar_id, row.user_id, occurrence.recurrence_id, occurrence.starts_at,
-          occurrence.ends_at, occurrence.all_day, occurrence.timezone, occurrence.summary,
-          occurrence.description, occurrence.location, occurrence.url, occurrence.organizer,
-          occurrence.attendees],
-      );
-    }
+    // One statement for the whole series. The previous loop issued one INSERT per
+    // occurrence inside this transaction: a daily series over the 22-month horizon is
+    // ~670 round trips, and each waited for the previous one. `incoming` is the new
+    // projection as a set; `removed` deletes only the instances it no longer contains;
+    // the upsert rewrites only rows whose values actually changed. That keeps the
+    // transaction short without ever leaving a stale instance behind.
+    await client.query(
+      `WITH incoming AS (
+         SELECT * FROM unnest(
+           $5::text[], $6::timestamptz[], $7::timestamptz[], $8::boolean[],
+           $9::text[], $10::text[], $11::text[], $12::text[], $13::text[], $14::text[]
+         ) AS occurrence(recurrence_id, starts_at, ends_at, all_day, summary, description, location, url, organizer, attendees)
+       ), removed AS (
+         DELETE FROM calendar_occurrences existing
+          WHERE existing.event_id = $1
+            AND NOT EXISTS (SELECT 1 FROM incoming WHERE incoming.recurrence_id = existing.recurrence_id)
+       )
+       INSERT INTO calendar_occurrences
+         (event_id, calendar_id, user_id, recurrence_id, starts_at, ends_at, all_day, timezone,
+          summary, description, location, url, organizer, attendees)
+       SELECT $1, $2, $3, incoming.recurrence_id, incoming.starts_at, incoming.ends_at, incoming.all_day, $4,
+              incoming.summary, incoming.description, incoming.location, incoming.url, incoming.organizer,
+              incoming.attendees::jsonb
+         FROM incoming
+       ON CONFLICT (event_id, recurrence_id) DO UPDATE SET
+         starts_at = EXCLUDED.starts_at, ends_at = EXCLUDED.ends_at, all_day = EXCLUDED.all_day,
+         timezone = EXCLUDED.timezone, summary = EXCLUDED.summary, description = EXCLUDED.description,
+         location = EXCLUDED.location, url = EXCLUDED.url, organizer = EXCLUDED.organizer,
+         attendees = EXCLUDED.attendees
+       WHERE (calendar_occurrences.starts_at, calendar_occurrences.ends_at, calendar_occurrences.all_day,
+              calendar_occurrences.timezone, calendar_occurrences.summary, calendar_occurrences.description,
+              calendar_occurrences.location, calendar_occurrences.url, calendar_occurrences.organizer,
+              calendar_occurrences.attendees)
+         IS DISTINCT FROM
+             (EXCLUDED.starts_at, EXCLUDED.ends_at, EXCLUDED.all_day,
+              EXCLUDED.timezone, EXCLUDED.summary, EXCLUDED.description,
+              EXCLUDED.location, EXCLUDED.url, EXCLUDED.organizer,
+              EXCLUDED.attendees)`,
+      [eventId, row.calendar_id, row.user_id, row.timezone ?? null,
+        insertable.map(occurrence => occurrence.recurrence_id),
+        insertable.map(occurrence => occurrence.starts_at),
+        insertable.map(occurrence => occurrence.ends_at),
+        insertable.map(occurrence => occurrence.all_day),
+        insertable.map(occurrence => occurrence.summary),
+        insertable.map(occurrence => occurrence.description),
+        insertable.map(occurrence => occurrence.location),
+        insertable.map(occurrence => occurrence.url),
+        insertable.map(occurrence => occurrence.organizer),
+        insertable.map(occurrence => occurrence.attendees)],
+    );
     await finalizeMaterialization(client, {
       eventId, horizon, etag: row.etag, truncated: projection.truncated,
     });
@@ -190,10 +226,13 @@ export async function materializePendingOccurrences({ limit = BATCH_SIZE } = {})
     [limit],
   );
   const horizon = occurrenceHorizon();
-  const outcomes = [];
-  for (const { event_id: eventId } of pending.rows) {
+  // Bounded concurrency, not a sequential loop: one rebuild is dominated by the
+  // projection walk and the database round trips, so two can overlap safely while
+  // the bound keeps a bulk import from opening unbounded transactions. Ordered
+  // results keep the reported outcomes deterministic.
+  const outcomes = await mapConcurrent(pending.rows, occurrenceWorkerConcurrency(), async ({ event_id: eventId }) => {
     try {
-      outcomes.push({ eventId, result: await materializeEvent(eventId, horizon) });
+      return { eventId, result: await materializeEvent(eventId, horizon) };
     } catch (caught) {
       const error = toAppError(caught);
       // One broken series must not stall the queue for everyone else. Re-arm it so the next
@@ -201,9 +240,9 @@ export async function materializePendingOccurrences({ limit = BATCH_SIZE } = {})
       await query('UPDATE calendar_occurrence_state SET dirty = true, updated_at = NOW() WHERE event_id = $1', [eventId])
         .catch(() => { /* a failure to re-arm is recovered by the next full pass */ });
       console.warn('Calendar occurrence materialisation failed:', eventId, error.message);
-      outcomes.push({ eventId, result: 'failed' });
+      return { eventId, result: 'failed' };
     }
-  }
+  });
   return { processed: outcomes.length, outcomes };
 }
 
@@ -228,18 +267,37 @@ export function coveragePredicate(alias = 's') {
   return `(${alias}.event_id IS NULL OR ${alias}.dirty OR ${alias}.built_from > $2 OR ${alias}.built_to < $3)`;
 }
 
+/**
+ * Events one drain rebuilds concurrently. Bounded because each rebuild holds a
+ * transaction and feeds the projection pool; unbounded fan-out would let a bulk
+ * import own the database connections the API also needs.
+ */
+export function occurrenceWorkerConcurrency() {
+  return envInt('CALENDAR_OCCURRENCE_CONCURRENCY', WORKER_CONCURRENCY, { min: 1, max: 16 });
+}
+
 let timer: NodeJS.Timeout | null = null;
+// Re-entrancy guard for the timer. A tick rebuilds a batch of whole series and can
+// take minutes when several are pathological; without this, setInterval stacked a
+// new drain on top of the running one every tick, multiplying pool and database load
+// exactly when the process was already saturated.
+let draining = false;
 
 /** Start draining the queue in the background. Safe to call twice. */
 export function startOccurrenceScheduler() {
   if (timer) return;
-  const tick = () => materializePendingOccurrences()
-    .then(summary => {
-      if (summary.processed) {
-        console.log('Calendar occurrences materialised:', JSON.stringify(summary.outcomes.filter(o => o.result !== 'built')));
-      }
-    })
-    .catch(error => console.warn('Calendar occurrence scheduler failed:', error.message));
+  const tick = () => {
+    if (draining) return;
+    draining = true;
+    materializePendingOccurrences()
+      .then(summary => {
+        if (summary.processed) {
+          console.log('Calendar occurrences materialised:', JSON.stringify(summary.outcomes.filter(o => o.result !== 'built')));
+        }
+      })
+      .catch(error => console.warn('Calendar occurrence scheduler failed:', error.message))
+      .finally(() => { draining = false; });
+  };
   timer = setInterval(tick, envInt('CALENDAR_OCCURRENCE_TICK_MS', TICK_MS, { min: 250, max: 600000 }));
   // A long-running process should not be held open by this timer alone, and the first pass
   // should not wait a full tick after a restart.

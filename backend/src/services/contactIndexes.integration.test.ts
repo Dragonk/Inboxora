@@ -100,4 +100,74 @@ suite('contacts performance indexes (PostgreSQL)', () => {
       }
     }
   });
+
+  // G7: the event read needs every contact with a date. The jsonb predicate the
+  // audit found cannot use the contact_dates GIN index; the generated flag and its
+  // partial index must serve it instead.
+  it('serves contacts with dates from the maintained flag and its partial index', async () => {
+    const client = new Client({
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT ?? 5432),
+      database: process.env.DB_NAME,
+      user: process.env.DB_USER,
+      password: process.env.DB_PASSWORD,
+    });
+    await client.connect();
+    const schema = `contact_dates_${randomUUID().replaceAll('-', '')}`;
+    try {
+      await client.query(`CREATE SCHEMA "${schema}"`);
+      await client.query(`SET search_path TO "${schema}"`);
+      await client.query(`
+        CREATE TABLE contacts (
+          id uuid PRIMARY KEY,
+          user_id uuid NOT NULL,
+          display_name text,
+          primary_email text,
+          birthday date,
+          anniversary date,
+          contact_dates jsonb NOT NULL DEFAULT '[]'::jsonb
+        )
+      `);
+      const owner = '00000000-0000-4000-8000-000000000001';
+      const other = '00000000-0000-4000-8000-000000000002';
+      await client.query(`
+        INSERT INTO contacts (id, user_id, display_name, primary_email, birthday, anniversary, contact_dates)
+        SELECT gen_random_uuid(),
+               CASE WHEN i % 10 = 0 THEN $2::uuid ELSE $1::uuid END,
+               'Person ' || i,
+               'person' || i || '@example.test',
+               CASE WHEN i % 50 = 0 THEN DATE '1990-01-02' END,
+               CASE WHEN i % 70 = 0 THEN DATE '2015-06-07' END,
+               CASE WHEN i % 30 = 0 THEN jsonb_build_array(jsonb_build_object('label', 'Other', 'value', '2020-09-14')) ELSE '[]'::jsonb END
+          FROM generate_series(1, 2000) AS i
+      `, [owner, other]);
+
+      // Apply the real migration DDL so the expression and index cannot drift from what ships.
+      const migration = readFileSync(join(process.cwd(), 'migrations/0187_contact_dates_flag.sql'), 'utf8');
+      for (const statement of splitSqlStatements(migration)) await client.query(statement);
+      await client.query('VACUUM (ANALYZE) contacts');
+      await client.query('SET enable_seqscan = off');
+
+      const plan = (await client.query<{ 'QUERY PLAN': string }>(
+        'EXPLAIN (COSTS OFF) SELECT id, display_name, primary_email, birthday, anniversary, contact_dates FROM contacts WHERE user_id = $1 AND has_dates',
+        [owner],
+      )).rows.map(row => row['QUERY PLAN']).join('\n');
+      expect(plan).toContain('contacts_user_has_dates_idx');
+
+      // The stored flag agrees exactly with the predicate it replaced.
+      const mismatches = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM contacts
+          WHERE has_dates IS DISTINCT FROM (birthday IS NOT NULL OR anniversary IS NOT NULL
+            OR (jsonb_typeof(contact_dates) = 'array' AND jsonb_array_length(contact_dates) > 0))`,
+      );
+      expect(mismatches.rows[0].n).toBe(0);
+    } finally {
+      try {
+        await client.query('RESET search_path');
+        await client.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await client.end();
+      }
+    }
+  });
 });

@@ -70,6 +70,94 @@ treats a missing marker as "not marked", but the marker write needs the column.
   list. The full backend suite passes (4,909 passed / 860 skipped), as do
   `tsc --noEmit` and ESLint on the touched files; frontend typecheck and ESLint
   pass for `ConversationReader.tsx`.
+## Transactions no longer wrap provider I/O or lock waits
+
+A mail action (archive or move through IMAP) used to run its provider round trip
+inside a SERIALIZABLE transaction. `withTransaction` retries that whole
+transaction on a serialization failure or deadlock, so a retry could dispatch
+the same non-idempotent provider move again. `withTransaction` also took a
+session advisory lock while holding a pooled connection, so a busy account
+could pin pool clients just by waiting.
+
+Conversation actions now claim each message durably first, in the existing
+`provider_operations` journal: the claim carries a lease token and a generation,
+and the new partial unique index `provider_operations_mail_action_inflight_idx`
+allows one in-flight mail-action claim per message, so two actions on one
+message (of any action class) serialize. The claim is committed before the
+provider call; the IMAP move runs outside every transaction; the local
+projection then runs in one short transaction that re-reads the claim
+`FOR UPDATE`, checks its token and generation, revalidates the conversation
+ownership and the message row identity, and only then writes. Only that final
+transaction is retried on a serialization failure, so the provider is called
+once. If the provider answer or the final commit is uncertain, the claim is
+parked as `outcome_unknown` and a folder readback is requested; it is never
+retried automatically. A second action on a claimed message waits briefly for
+the claim and otherwise answers `409` instead of overlapping it.
+
+`withTransaction` now opens the transaction first, tries the per-account
+advisory lock with `pg_try_advisory_xact_lock`, bounds every lock wait with
+`lock_timeout`, and retries with jitter only after the pooled client has been
+released. The pool sets `idle_in_transaction_session_timeout` above the
+maximum legal provider I/O time, so an abandoned transaction cannot hold a
+connection forever.
+
+Conversation rebuilds run one job per process with smaller batches that
+checkpoint more often. A dry run is now a real READ ONLY transaction: the exact
+decision path is simulated under a savepoint per row and the would-change
+verdict is computed from the would-be snapshot, so PostgreSQL makes a
+persistent write impossible. A running rebuild job is never evicted from the
+status map, however many later jobs are started. Bulk conversation requests are
+capped at 100 items.
+
+### Upgrade and migration
+
+`0188_mail_action_claims.sql` (after `0186_mail_folder_empty_jobs.sql`) adds the
+partial unique index with `CREATE INDEX CONCURRENTLY` under `-- no-transaction`.
+It is additive: no row is rewritten and no existing index is dropped. Apply the
+migration before rolling out this backend; an interrupted concurrent build can
+leave an INVALID index that `IF NOT EXISTS` will not replace, so repair it with
+a forward migration (the `0175` precedent).
+
+### Known safe limitations
+
+- The in-flight guard is one claim per message, not a queue: a conflicting
+  action waits up to a few seconds and then gets `409`; the first action's
+  result is still applied and broadcast.
+- A claim whose owner died stays until its lease expires; a later action parks
+  it as `outcome_unknown` and asks for a readback rather than guessing whether
+  the provider applied it.
+- The dry-run verdict needs the read-only simulation to reach the attachment
+  UPDATE. Rows rejected earlier are counted as changed, which is what a real
+  rebuild would do for them.
+- `idle_in_transaction_session_timeout` only reaps a connection that is idle in
+  a transaction; a statement still running is bounded by `statement_timeout`.
+
+### Validation
+
+- `backend/src/services/db.test.ts`: no session advisory lock is taken, the
+  client is released before a contended lock is retried, serialization failures
+  and `lock_timeout` retry the whole transaction, a non-retryable error does
+  not, and the pool startup options carry the idle-in-transaction timeout above
+  the maximum provider I/O time.
+- `backend/src/services/conversationActions.test.ts`: provider I/O runs between
+  the claim and final transactions, a serialization failure of the final
+  transaction calls the provider once, an ambiguous provider answer is parked
+  as `outcome_unknown` with a readback, two actions on one message serialize,
+  bulk is capped, and the bulk response shape is unchanged.
+- `backend/src/services/conversationRebuild.test.ts` and
+  `conversationRebuildJobs.test.ts`: dry-run is READ ONLY and writes no
+  checkpoint, a busy rebuild lock is a retryable `55P03`, the batch limit is
+  capped, one job runs per process and a running job is neither evicted nor
+  treated as expired.
+- Full backend suite on this checkout: 395 test files and 4,917 tests passed
+  (858 skipped). Against a throwaway `postgres:16-alpine`: the full migration
+  chain (including 0187), `conversationStorage.integration.test.ts` (17),
+  `conversationPgRegression.integration.test.ts` (10),
+  `conversationRebuildIdempotencyReal.integration.ts` (3, dry-run checksum
+  unchanged), `conversationCopyScopesReal.integration.ts` (4),
+  `conversationConcurrencyReal.integration.ts` (3) and
+  `conversationPostgresIntegration.ts` (dry-run would-change matches the write
+  pass, second pass is idempotent).
 
 ## Gmail synchronization: bounded fetches and fewer redundant writes
 
@@ -1784,6 +1872,83 @@ resume automatically after a restart.
 - Frontend: `MessageList.folderSync.test.ts` proves a second open of the same
   empty folder makes no second sync request; `tsc --noEmit` and ESLint pass.
 
+## Calendar backend: projection off the event loop, batched materialisation
+
+A CalDAV `calendar-query` REPORT used to expand every candidate series inline on
+the API event loop: each row was parsed and walked synchronously, with no cache
+and no deadline, so one large calendar could freeze mail, contacts and auth for
+the duration of the request. The time-range decision now goes through the
+bounded projection worker pool and its etag-keyed cache, in bounded chunks so a
+huge collection cannot overflow the pool queue. A resource the pool cannot
+finish (its timeout, iteration budget or a worker failure) is decided by the old
+inline path under a deadline instead of being silently dropped; past that
+deadline the resource is included, because an extra candidate is recoverable by
+the client while a missing one is not.
+
+Materialising a series wrote one `INSERT` per occurrence inside a transaction
+after deleting all of them: a daily series over the ~22-month horizon is about
+670 round trips, each waiting for the previous one. The whole projection is now
+one statement: the new instances are upserted, only instances whose values
+changed are rewritten, and only instances that no longer exist are deleted. The
+dirty flag, the etag guard and the lease/claim protocol are unchanged.
+
+The occurrence scheduler no longer stacks ticks: a slow drain (several
+pathological series can take minutes) is not joined by the next timer tick, and
+a drain rebuilds events with bounded concurrency instead of strictly one at a
+time.
+
+`GET /api/calendar/events` ran five or six query waves in sequence even where
+nothing depended on the previous one. The materialised occurrence read, the live
+fallback, the contact read and the colour preference read now run together, and
+the default calendar selection is derived from a focused query instead of
+rebuilding the whole presentation model that the rail already fetches through
+`/presentation` and `/calendars`.
+
+Finally, the contact-date read selected every contact with
+`jsonb_typeof`/`jsonb_array_length`, which the `contact_dates` GIN index cannot
+serve, so the default view scanned and detoasted all of a user's contacts. A
+stored generated `has_dates` column with a partial index answers it, and the
+label hash used in occurrence ids is computed once per label instead of once per
+date/year instance.
+
+### Upgrade and migration
+
+`0187_contact_dates_flag.sql` (after `0186`) adds the generated `contacts.has_dates`
+column and builds `contacts_user_has_dates_idx` concurrently. It is additive: no
+column, index or row is dropped and no value changes semantically. The `ALTER
+TABLE` rewrites `contacts` once under an `ACCESS EXCLUSIVE` lock, so apply it in a
+maintenance window on a very large contacts table; the index build afterwards
+does not block writes. Apply migrations before rolling out this backend.
+
+### Known safe limitations
+
+- The CalDAV inline fallback has a one-second shared deadline for resources the
+  pool could not finish. A resource included because the deadline was reached
+  may match nothing, but no matching resource is ever omitted.
+- The projection cache and the scheduler's re-entrancy guard are per process.
+  Another replica may re-expand a window once, and each replica drains its own
+  tick; the existing occurrence claim (`FOR UPDATE SKIP LOCKED`) still prevents
+  duplicate rebuilds.
+- The `has_dates` column stays if the backend is rolled back; it is a generated
+  column, so it cannot drift from the rows, and the previous predicate keeps
+  working.
+
+### Validation
+
+- Backend: `calendarOccurrences.test.ts` (one batched occurrence write, no
+  overlapping scheduler ticks, bounded-concurrency drain), `caldav.test.ts`
+  (REPORT candidates go through the projection pool; the time-range filter is
+  unchanged), `calendar.test.ts` / `calendar.events.test.ts` (independent reads
+  issued concurrently, selection without the full presentation model,
+  `has_dates` contact read), `migrationIntegrity.test.ts` and the full backend
+  vitest suite pass; `tsc --noEmit` and ESLint (`--max-warnings 0`) pass on the
+  touched files.
+- PostgreSQL 16: `calendarOccurrences.integration.test.ts` (stored occurrences
+  equal a live expansion; a rebuild keeps row identity and row versions and
+  removes only stale instances; an empty window clears the set) and
+  `contactIndexes.integration.test.ts` (the flag matches the old predicate and
+  the partial index serves the read) pass, together with the existing calendar
+  integration suites.
 ## Mail search: provider work off the keystroke path
 
 Search used to wait for every provider before running the local query (up to

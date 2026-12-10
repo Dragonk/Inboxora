@@ -12,6 +12,18 @@ function databasePort(value: string | undefined): number {
   return port || 5432;
 }
 
+/**
+ * The longest a single provider round trip may legally take. It is the I/O
+ * budget a transaction must never sit idle waiting for (provider work belongs
+ * outside transactions), and it bounds the values below: a transaction may be
+ * idle between statements for longer than one statement (up to
+ * statement_timeout) but a connection left idle in a transaction while a
+ * provider call runs is exactly the leak the timeout must eventually reap.
+ */
+export const MAX_LEGAL_PROVIDER_IO_MS = 90_000;
+/** A statement may run for 30 s (statement_timeout); an idle transaction gets 2 minutes. */
+export const IDLE_IN_TRANSACTION_TIMEOUT_MS = 120_000;
+
 export const pool = new Pool({
   host: process.env.DB_HOST || 'postgres',
   port: databasePort(process.env.DB_PORT),
@@ -21,12 +33,17 @@ export const pool = new Pool({
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
-  // Apply statement_timeout via PostgreSQL startup options so it is set during
-  // the connection handshake, before any queries can run. The alternative —
+  // Apply timeouts via PostgreSQL startup options so they are set during the
+  // connection handshake, before any queries can run. The alternative —
   // pool.on('connect') + client.query('SET ...') — is racy: pg does not await
   // the async handler before dispatching the client, so the SET command and the
   // first application query can land on the same client concurrently.
-  options: '-c statement_timeout=30000',
+  //
+  // idle_in_transaction_session_timeout is deliberately above
+  // MAX_LEGAL_PROVIDER_IO_MS and statement_timeout: it must never kill a
+  // transaction that is doing legal work, only one abandoned while holding a
+  // connection open (for example waiting on an I/O that should not be there).
+  options: `-c statement_timeout=30000 -c idle_in_transaction_session_timeout=${IDLE_IN_TRANSACTION_TIMEOUT_MS}`,
 });
 
 // pg removes failed idle clients itself, then emits on the pool. Without a
@@ -99,56 +116,133 @@ export function timedTransactionClient(client: PoolClient): PoolClient {
   });
 }
 
+/** Serialization failure and deadlock: the transaction ran on a stale snapshot or lost a lock cycle. */
+const RETRYABLE_TRANSACTION_CODES = new Set(['40001', '40P01']);
+/** A lock_timeout cancelled a statement: the transaction did no work that survived, it is safe to rerun. */
+const LOCK_NOT_AVAILABLE_CODE = '55P03';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Exponential backoff with full jitter, capped at 500 ms. Jitter matters when
+ * many workers retry the same serialization failure: without it they wake up
+ * together and collide again.
+ */
+function retryBackoffMs(attempt: number): number {
+  const cap = Math.min(500, 20 * 2 ** attempt);
+  return Math.floor(cap / 2 + Math.random() * (cap / 2));
+}
+
+export interface WithTransactionOptions {
+  serializable?: boolean;
+  retries?: number;
+  /** Advisory-lock key shared by transactions that must not overlap (per account, for conversation work). */
+  serializeKey?: string | null;
+  /**
+   * Open the transaction as READ ONLY. PostgreSQL then rejects every write, so
+   * simulation code that runs the write path inside SAVEPOINTs can never leave a
+   * persistent change behind even if a rollback is forgotten.
+   */
+  readOnly?: boolean;
+  /**
+   * How long one transaction attempt may wait for a lock before it is cancelled
+   * and retried. Defaults to 5 s when a serializeKey is used (the contended
+   * path), and to no lock_timeout otherwise.
+   */
+  lockTimeoutMs?: number;
+  /** Total time a caller may spend waiting for a lock, across attempts. */
+  lockWaitMs?: number;
+}
+
 export async function withTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
-  { serializable = false, retries = 2, serializeKey = null }: { serializable?: boolean; retries?: number; serializeKey?: string | null } = {},
+  { serializable = false, retries = 2, serializeKey = null, readOnly = false, lockTimeoutMs, lockWaitMs = 20000 }: WithTransactionOptions = {},
 ): Promise<T> {
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  const lockDeadline = Date.now() + Math.max(lockWaitMs, 0);
+  const effectiveLockTimeoutMs = lockTimeoutMs ?? (serializeKey ? 5000 : null);
+  const safeLockTimeoutMs = effectiveLockTimeoutMs === null ? null : Math.max(1, Math.floor(effectiveLockTimeoutMs));
+  let serializationRetries = 0;
+  let waitAttempt = 0;
+  for (;;) {
     const waitStart = process.hrtime.bigint();
     // finally also runs when the pool times out: a rejected acquisition is the
     // most important wait sample to keep, not one to drop.
     const client = await pool.connect().finally(() => {
       recordPoolWait(Number(process.hrtime.bigint() - waitStart) / 1e6);
     });
-    let advisoryLocked = false;
+    let retryKind: 'serialization' | 'lock' | null = null;
+    let failure: unknown = null;
+    let result: T | undefined;
+    let committed = false;
     let discardClient = false;
     try {
-      // A session advisory lock is acquired BEFORE BEGIN. A transaction that had to wait
-      // therefore starts SERIALIZABLE with a fresh snapshot instead of waiting inside an
-      // already-open transaction and immediately conflicting with the transaction ahead of it.
+      const begin = serializable
+        ? `BEGIN ISOLATION LEVEL SERIALIZABLE${readOnly ? ' READ ONLY' : ''}`
+        : readOnly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN';
+      await client.query(begin);
+      if (safeLockTimeoutMs !== null) {
+        // A lock wait inside the transaction is bounded: when it fires the
+        // transaction is rolled back and retried after the client is released,
+        // so a pooled connection is never pinned by an unbounded wait.
+        await client.query(`SET LOCAL lock_timeout = ${safeLockTimeoutMs}`);
+      }
       if (serializeKey) {
-        await client.query('SELECT pg_advisory_lock(hashtext($1), hashtext($2))', [serializeKey, serializeKey + ':2']);
-        advisoryLocked = true;
+        // The lock is taken inside the transaction and only acquired, never
+        // waited for: a contended caller rolls back, releases its pooled client
+        // and retries with jitter. Waiting here would pin a pool connection for
+        // as long as the transaction ahead of us runs.
+        const locked = await client.query<{ locked: boolean }>(
+          'SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS locked',
+          [serializeKey, serializeKey + ':2'],
+        );
+        if (!locked.rows[0]?.locked) retryKind = 'lock';
       }
-      await client.query(serializable ? 'BEGIN ISOLATION LEVEL SERIALIZABLE' : 'BEGIN');
-      const result = await fn(timedTransactionClient(client));
-      await client.query('COMMIT');
-      return result;
+      if (!retryKind) {
+        result = await fn(timedTransactionClient(client));
+        await client.query('COMMIT');
+        committed = true;
+      }
     } catch (err) {
-      // P2-02: Don't let a failed ROLLBACK mask the original error.
-      try {
-        await client.query('ROLLBACK');
-      } catch (caught) {
-        const rollbackErr = toAppError(caught);
-        console.warn('ROLLBACK failed (original error preserved):', rollbackErr.message);
-      }
+      failure = err;
       const txErr = toAppError(err);
-      if (serializable && (txErr.code === '40001' || txErr.code === '40P01') && attempt < retries) continue;
-      throw err;
+      if (safeLockTimeoutMs !== null && txErr.code === LOCK_NOT_AVAILABLE_CODE) {
+        // lock_timeout fired on a row/table lock inside the transaction. Nothing
+        // committed, so the whole transaction is retried after the client is back
+        // in the pool.
+        retryKind = 'lock';
+      } else if (serializable && txErr.code && RETRYABLE_TRANSACTION_CODES.has(txErr.code) && serializationRetries < retries) {
+        serializationRetries++;
+        retryKind = 'serialization';
+      }
     } finally {
-      if (advisoryLocked && serializeKey) {
+      if (!committed) {
+        // P2-02: Don't let a failed ROLLBACK mask the original error. A client
+        // whose ROLLBACK failed may still be inside a transaction, so it is
+        // destroyed instead of returned to the pool.
         try {
-          const unlocked = await client.query<{ unlocked: boolean }>('SELECT pg_advisory_unlock(hashtext($1), hashtext($2)) AS unlocked', [serializeKey, serializeKey + ':2']);
-          if (unlocked.rows[0]?.unlocked !== true) discardClient = true;
+          await client.query('ROLLBACK');
         } catch (caught) {
           discardClient = true;
-          console.warn('Conversation serialization advisory unlock failed:', toAppError(caught).message);
+          console.warn('ROLLBACK failed (original error preserved):', toAppError(caught).message);
         }
       }
       client.release(discardClient);
     }
+
+    if (!retryKind) {
+      if (failure) throw failure;
+      return result as T;
+    }
+    if (retryKind === 'lock' && Date.now() >= lockDeadline) {
+      const label = serializeKey ? ` on ${serializeKey}` : '';
+      throw failure ?? Object.assign(new Error(`Timed out waiting for a transaction lock${label}`), { code: LOCK_NOT_AVAILABLE_CODE });
+    }
+    // The client is released before this wait: no pool connection is held while
+    // a lock is being waited for.
+    await sleep(retryBackoffMs(waitAttempt++));
   }
-  throw new Error('Transaction retry limit exceeded');
 }
 
 /**
