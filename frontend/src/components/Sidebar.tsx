@@ -23,6 +23,7 @@ import type { ReactNode } from 'react';
 import { toAppError } from '../utils/errors.ts';
 import { isVisualViewportZoomed } from '../hooks/mobileGestureArbiter.ts';
 import { prefetchMailView } from '../utils/mailViewPrefetch.ts';
+import { foldersResource, invalidateFoldersResource } from '../utils/foldersResource.ts';
 
 const ICONS = {
   inbox: (
@@ -284,7 +285,6 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
   const setAdminTab = useStore((s) => s.setAdminTab);
   const openCompose = useStore((s) => s.openCompose);
   const folders = useStore((s) => s.folders);
-  const setFolders = useStore((s) => s.setFolders);
   const setAccounts = useStore((s) => s.setAccounts);
   const user = useStore((s) => s.user);
   const setUser = useStore((s) => s.setUser);
@@ -490,9 +490,9 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
 
   const toggleAccount = (id: string) => {
     setExpandedAccounts(prev => ({ ...prev, [id]: !prev[id] }));
-    if (!expandedAccounts[id] && !folders[id]) {
-      api.getFolders(id).then(f => setFolders(id, f)).catch(console.error);
-    }
+    // The shared resource reads the store first, joins an in-flight request and
+    // backs off after a failure, so expanding twice cannot fire two requests.
+    if (!expandedAccounts[id]) void foldersResource(id).catch(console.error);
   };
 
   // When accounts finish loading, fetch folders for any account that was
@@ -504,11 +504,9 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
     accounts.forEach(account => {
       const needsFolders = (expandedAccounts[account.id] || favoriteFolders.some(f => f.accountId === account.id))
         && !folders[account.id];
-      if (needsFolders) {
-        api.getFolders(account.id).then(f => setFolders(account.id, f)).catch(console.error);
-      }
+      if (needsFolders) void foldersResource(account.id).catch(console.error);
     });
-  }, [accounts, accountsReady, expandedAccounts, favoriteFolders, folders, setFolders]);
+  }, [accounts, accountsReady, expandedAccounts, favoriteFolders, folders]);
 
   // Update-available check (#261). Reads the cached server-side status; the browser
   // never contacts GitHub. Silent on any failure.
@@ -581,7 +579,8 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
       await api.markAllRead(accountId, folder);
       window.dispatchEvent(new CustomEvent('inboxora:refresh'));
       refreshUnreadCounts();
-      api.getFolders(accountId).then(f => setFolders(accountId, f)).catch(() => {});
+      invalidateFoldersResource(accountId);
+      foldersResource(accountId, { fresh: true }).catch(() => {});
     } catch (err) { console.error('markAllRead failed:', toAppError(err).message); }
   };
 
@@ -605,8 +604,8 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
     setFolderOpLoading(true);
     try {
       const { newPath } = await api.renameFolder(renamingFolder.accountId, renamingFolder.path, renamingFolder.value.trim());
-      const updated = await api.getFolders(renamingFolder.accountId);
-      setFolders(renamingFolder.accountId, updated);
+      invalidateFoldersResource(renamingFolder.accountId);
+      await foldersResource(renamingFolder.accountId, { fresh: true });
       // If we were viewing the renamed folder, navigate to it
       if (selectedAccountId === renamingFolder.accountId && selectedFolder === renamingFolder.path) {
         setSelectedAccount(renamingFolder.accountId, newPath || 'INBOX');
@@ -631,8 +630,8 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
       onConfirm: async () => {
         try {
           await api.deleteFolder(accountId, folderPath);
-          const updated = await api.getFolders(accountId);
-          setFolders(accountId, updated);
+          invalidateFoldersResource(accountId);
+          await foldersResource(accountId, { fresh: true });
           if (selectedAccountId === accountId && selectedFolder === folderPath) {
             setSelectedAccount(accountId, 'INBOX');
           }
@@ -671,9 +670,7 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
     setCreateName('');
     if (!expandedAccounts[accountId]) {
       setExpandedAccounts(prev => ({ ...prev, [accountId]: true }));
-      if (!folders[accountId]) {
-        api.getFolders(accountId).then(f => setFolders(accountId, f)).catch(console.error);
-      }
+      void foldersResource(accountId).catch(console.error);
     }
   };
 
@@ -685,8 +682,8 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
     }
     try {
       await api.createFolder(creatingFolder.accountId, createName.trim(), creatingFolder.parentPath);
-      const updated = await api.getFolders(creatingFolder.accountId);
-      setFolders(creatingFolder.accountId, updated);
+      invalidateFoldersResource(creatingFolder.accountId);
+      await foldersResource(creatingFolder.accountId, { fresh: true });
       setCreatingFolder(null);
       setCreateName('');
     } catch (err) {
@@ -851,8 +848,8 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
 
   return (
     <div className="inboxora-sidebar" style={{
-      width: sidebarCollapsed ? 60 : sidebarWidth,
-      minWidth: sidebarCollapsed ? 60 : sidebarWidth,
+      width: sidebarCollapsed ? 60 : `var(--sidebar-width, ${sidebarWidth}px)`,
+      minWidth: sidebarCollapsed ? 60 : `var(--sidebar-width, ${sidebarWidth}px)`,
       height: isMobile ? '100%' : '100%',
       background: 'var(--bg-secondary)',
       borderRight: '1px solid var(--border-subtle)',

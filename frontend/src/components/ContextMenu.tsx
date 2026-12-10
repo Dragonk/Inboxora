@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.ts';
 import { api } from '../utils/api.ts';
 import { getContextMenuPolicy, resolveContextMenuMessage } from '../utils/contextMenuPolicy.ts';
+import { foldersResource } from '../utils/foldersResource.ts';
 import { usePluginCollected } from '../plugins/PluginSlot.tsx';
 import type { PluginMenuAction } from '../plugins/registry.ts';
 import MessageHeaderModal from './MessageHeaderModal.tsx';
@@ -148,9 +149,9 @@ export default function ContextMenu({ x, y, message, onClose, onAction, defaultM
     setMoveFolders(null);
     setMoveFoldersLoading(true);
 
-    api.getFolders(message.account_id)
+    foldersResource(message.account_id)
       .then(data => {
-        if (!cancelled) setMoveFolders(Array.isArray(data) ? data : (data.folders || []));
+        if (!cancelled) setMoveFolders(data);
       })
       .catch(() => {
         if (!cancelled) setMoveFolders([]);
@@ -167,8 +168,8 @@ export default function ContextMenu({ x, y, message, onClose, onAction, defaultM
     if (moveFolders) return; // already loaded
     setMoveFoldersLoading(true);
     try {
-      const data = await api.getFolders(message.account_id);
-      setMoveFolders(Array.isArray(data) ? data : (data.folders || []));
+      const data = await foldersResource(message.account_id);
+      setMoveFolders(data);
     } catch {
       setMoveFolders([]);
     } finally {
