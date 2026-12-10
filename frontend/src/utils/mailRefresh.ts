@@ -72,7 +72,9 @@ export function requestMailRefresh(accountId?: string, { invalidateCache = true 
       const relevant = global || [...affected].some(id => state.selectedAccountId === id
         || (state.selectedAccountId === null && accountAffectsUnifiedInbox(state.accounts, id)));
       if (relevant) {
-        window.dispatchEvent(new CustomEvent('inboxora:refresh', { detail: { refreshThreads: true } }));
+        window.dispatchEvent(new CustomEvent('inboxora:refresh', {
+          detail: { refreshThreads: true, ...(global ? {} : { accountIds: [...affected] }) },
+        }));
         window.dispatchEvent(new CustomEvent('inboxora:sync_done'));
       }
       const folderAccounts = global ? Object.keys(state.folders) : [...affected].filter(id => state.folders[id]);

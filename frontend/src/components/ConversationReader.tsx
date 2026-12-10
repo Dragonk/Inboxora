@@ -18,6 +18,7 @@ import { isInboxPhysicalMessage } from '../utils/mailFlagIntents.ts';
 import { mailMutationStatus, mailMutationFailure, mutationNotice } from '../utils/mailMutationOutcome.ts';
 import { toAppError } from '../utils/errors.ts';
 import { ByteLruCache, MESSAGE_BODY_CACHE_BUDGET_BYTES, estimateMessageBodyBytes } from '../utils/byteLruCache.ts';
+import { conversationRefreshConcerns, type ReaderRefreshDetail } from '../utils/conversationRefreshScope.ts';
 
 // Data-only CE adapter. It owns logical/physical identity and expansion policy;
 // MessagePane owns the pane geometry and ConversationMessage uses MessagePane visuals.
@@ -96,7 +97,20 @@ export interface MessageBody { html?: string | null; text?: string | null; body_
 /** Whether a body is loading or unavailable. */
 export interface MessageBodyStatus { loading?: boolean; unavailable?: boolean; [key: string]: unknown }
 
-export default function ConversationReader({ conversationId, targetLogicalMessageId = null, selectedCopyId = null, selectedAccountId = null, accounts = [], onReply, nativeThreadId = null, nativeFolder = null, onNativeThreadUnavailable }: ConversationReaderProps) {
+// Stable identities for props that rarely change: a default `[]` literal would defeat
+// ConversationMessage's memo on every reader render.
+const EMPTY_ACCOUNTS: StoreState['accounts'] = [];
+const UNAVAILABLE_STATUS: MessageBodyStatus = { unavailable: true };
+const REFRESH_COALESCE_MS = 250;
+
+/** Keep a callback's identity stable while always invoking the latest closure. */
+function useLatestCallback<Args extends unknown[], Result>(callback: (...args: Args) => Result): (...args: Args) => Result {
+  const latest = useRef(callback);
+  latest.current = callback;
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
+export default function ConversationReader({ conversationId, targetLogicalMessageId = null, selectedCopyId = null, selectedAccountId = null, accounts = EMPTY_ACCOUNTS, onReply, nativeThreadId = null, nativeFolder = null, onNativeThreadUnavailable }: ConversationReaderProps) {
   const { t } = useTranslation();
   const [data, setData] = useState<ConversationReaderData | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -119,6 +133,7 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   const [activeTargetLogicalId, setActiveTargetLogicalId] = useState<string | null>(null);
   const updateMessage = useStore((state: StoreState) => state.updateMessage);
   const refreshEpoch = useRef(0);
+  const refreshTimer = useRef<number | null>(null);
   const authEpoch = useStore(state => state.authEpoch);
   const readerScope = JSON.stringify([authEpoch, conversationId, nativeThreadId, nativeFolder, selectedAccountId, selectedCopyId]);
   const readerScopeRef = useRef(readerScope);
@@ -197,6 +212,8 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
       ? mergeThreadWithConversation(ce?.logicalMessages || [], nativeMessages)
       : ce.logicalMessages || previous.logicalMessages });
   }, [conversationId, nativeThreadId, nativeFolder, selectedAccountId, data, captureReaderScope]);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   const handleActionComplete = useCallback(async (mutation: { logicalMessageId?: string; copyId?: string; [key: string]: unknown }) => {
     const { action, copyId, logicalMessageId, isRead, isStarred } = mutation || {};
     if (typeof action === 'string' && ['delete', 'archive', 'move'].includes(action) && copyId) {
@@ -217,18 +234,29 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
     window.dispatchEvent(new CustomEvent('inboxora:refresh'));
   }, [updateMessage, selectedAccountId]);
   useEffect(() => {
-    const handleConversationRefresh = (event: CustomEvent<{ refreshThreads?: boolean; conversationId?: string }>) => {
-      if (event.type === 'inboxora:refresh' || event.detail?.refreshThreads || event.detail?.conversationId === conversationId) {
-        void refresh().catch(reason => console.error('Conversation refresh failed:', toAppError(reason).message));
+    const handleConversationRefresh = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return;
+      const detail = (event.detail || {}) as ReaderRefreshDetail;
+      if (!conversationRefreshConcerns(event.type, detail, conversationId, selectedAccountId)) return;
+      // Coalesce bursts (socket sync + optimistic action + list refresh) into one
+      // CE/native GET pair instead of refetching twice per event.
+      if (refreshTimer.current !== null) return;
+      refreshTimer.current = window.setTimeout(() => {
+        refreshTimer.current = null;
+        void refreshRef.current().catch(reason => console.error('Conversation refresh failed:', toAppError(reason).message));
+      }, REFRESH_COALESCE_MS);
+    };
+    window.addEventListener('inboxora:conversation-refresh', handleConversationRefresh);
+    window.addEventListener('inboxora:refresh', handleConversationRefresh);
+    return () => {
+      window.removeEventListener('inboxora:conversation-refresh', handleConversationRefresh);
+      window.removeEventListener('inboxora:refresh', handleConversationRefresh);
+      if (refreshTimer.current !== null) {
+        window.clearTimeout(refreshTimer.current);
+        refreshTimer.current = null;
       }
     };
-    window.addEventListener('inboxora:conversation-refresh', handleConversationRefresh as EventListener);
-    window.addEventListener('inboxora:refresh', handleConversationRefresh as EventListener);
-    return () => {
-      window.removeEventListener('inboxora:conversation-refresh', handleConversationRefresh as EventListener);
-      window.removeEventListener('inboxora:refresh', handleConversationRefresh as EventListener);
-    };
-  }, [conversationId, refresh]);
+  }, [conversationId, selectedAccountId]);
   const selectedCopyFor = useCallback((logicalId: string) => {
     const logical = messages.find(item => item.id === logicalId);
     const sameAccountCopies = (logical?.copies || []).filter(copy => String(copy.accountId ?? copy.account_id) === String(selectedAccountId));
@@ -491,12 +519,22 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   // ConversationMessage declares onReply as required; the reader keeps it optional
   // for callers and always forwards an explicit handler.
   const handleReply = useCallback((message: ConversationReplyPayload, all?: boolean) => { onReply?.(message, all); }, [onReply]);
+  // The card is memoized; ref-backed wrappers keep its callback props identical across
+  // reader renders (body/expansion changes) while still calling the latest closures.
+  const stableToggle = useLatestCallback(toggle);
+  const stableLoadBody = useLatestCallback(loadBody);
+  const stableRemoteImages = useLatestCallback((id: string) => { void loadBody(id, true, true); });
+  const stableReply = useLatestCallback(handleReply);
+  const stableActionComplete = useLatestCallback(handleActionComplete);
+  const stableSetRead = useLatestCallback(setCopyReadState);
+  const stableSetStarred = useLatestCallback(setCopyStarredState);
+  const stableInitialBodyLayout = useLatestCallback(handleInitialTargetBodyLayout);
   if (!data && !error) return <div role="status" style={{ padding: 24, textAlign: 'center', color: 'var(--text-tertiary)' }}>{t('conversation.loading')}</div>;
   if (error) return <div role="alert" style={{ padding: 16, color: 'var(--text-danger)' }}>{error instanceof Error ? toAppError(error).message : String(error)}</div>;
   return <section ref={readerRef} aria-label={t('conversation.label')} data-conversation-id={conversationId} data-reader-source={nativeThreadId ? 'native-thread' : 'conversation'} data-selected-copy-id={selectedCopyId || ''} data-selected-account-id={selectedAccountId || ''} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: 0, minWidth: 0 }}>
     {messages.map(message => {
       const physicalCopyId = selectedCopyFor(message.id)?.id;
-      return <ConversationMessage key={message.id} conversationId={conversationId} message={message} selectedCopyId={selectedCopyId} selectedAccountId={selectedAccountId} accounts={accounts} expanded={expanded.has(message.id)} onToggle={toggle} body={physicalCopyId ? bodiesByCopy[physicalCopyId] : null} status={selectedAccountAvailable && physicalCopyId ? bodyStatusByCopy[physicalCopyId] : { unavailable: true }} onLoadBody={loadBody} onRemoteImages={id => loadBody(id, true, true)} onReply={handleReply} onActionComplete={handleActionComplete} onSetRead={setCopyReadState} onSetStarred={setCopyStarredState} onInitialBodyLayout={handleInitialTargetBodyLayout} />;
+      return <ConversationMessage key={message.id} conversationId={conversationId} message={message} selectedCopyId={selectedCopyId} selectedAccountId={selectedAccountId} accounts={accounts} expanded={expanded.has(message.id)} onToggle={stableToggle} body={physicalCopyId ? bodiesByCopy[physicalCopyId] : null} status={selectedAccountAvailable && physicalCopyId ? bodyStatusByCopy[physicalCopyId] : UNAVAILABLE_STATUS} onLoadBody={stableLoadBody} onRemoteImages={stableRemoteImages} onReply={stableReply} onActionComplete={stableActionComplete} onSetRead={stableSetRead} onSetStarred={stableSetStarred} onInitialBodyLayout={stableInitialBodyLayout} />;
     })}
   </section>;
 }

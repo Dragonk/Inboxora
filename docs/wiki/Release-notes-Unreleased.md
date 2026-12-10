@@ -1225,3 +1225,61 @@ offscreen row still works.
   unchanged, as do the full frontend suite, TypeScript, ESLint, the production
   build and the mail Playwright specs (`e2e/mail-*.spec.ts`) on
   chromium-desktop.
+
+## Conversation reader and store render costs
+
+The remaining frontend findings of the performance audit remove repeated work
+without changing what is displayed:
+
+- A conversation reader now coalesces refresh hints (socket sync, optimistic
+  action, list refresh) into one CE/native fetch pair, and ignores hints that
+  name another account or conversation. Previously every `inboxora:refresh`
+  refetched both the conversation detail and the native thread.
+- Conversation cards are memoized and receive stable callbacks, so expanding
+  one card or loading one body no longer re-renders every sibling. Address
+  strings are parsed once per raw value, and the reader date formatter is
+  cached per locale instead of being rebuilt on every render.
+- A socket refresh clears the thread cache with one store update instead of one
+  update per cached thread, and only threads that can belong to the refreshed
+  accounts are dropped (deep-link stashes and the expanded thread are kept).
+- The selected-message id selector reuses a flattened thread index until the
+  thread cache actually changes, instead of flattening every cached thread on
+  every store notification.
+- Unread-count increment/decrement and server-count application compare first
+  and skip the store write when nothing changed, so no-op updates no longer
+  notify subscribers. Message restore sorts by precomputed timestamps.
+- `useMobile` is backed by one module-level viewport store: all consumers share
+  a single matchMedia listener, ResizeObserver and post-layout timer instead of
+  creating a set per component.
+- The command palette mounts its dialog only while open, so its action list and
+  icons are not rebuilt during closed-palette renders.
+- Preference hydration accumulates independent fields into one store update
+  after login, and the (up to 2 MB) custom notification sound is read from
+  localStorage lazily on first playback or when the notification settings open,
+  not during store creation.
+
+### Known safe limitations
+
+- Refresh hints without account information (generic `inboxora:refresh`
+  events) still refresh the open reader; only hints that carry an account are
+  scoped.
+- Cached threads whose messages have no account id are cleared conservatively.
+
+### Validation
+
+- `store/frontendPerfBatch.test.ts` asserts one notification for a bulk thread
+  clear, account-scoped retention, no notification for kept threads, a single
+  thread flatten across repeated selector calls, no notification for no-op
+  unread writes, and newest-first restore order.
+- `store/preferenceHydration.test.ts` asserts a large preference response
+  produces exactly one store notification; `store/customSoundLazy.test.ts`
+  asserts the custom sound is read once, lazily.
+- `hooks/useMobile.test.tsx` mounts two consumers and asserts one shared
+  matchMedia listener, ResizeObserver and timer, plus cleanup on unmount;
+  `components/CommandPalette.closed.test.tsx` asserts zero translation/action
+  work while closed and a built list when open.
+- `utils/formatDateCache.test.ts` counts Intl formatter construction;
+  `components/ConversationMessage.reply.test.ts` counts address-property reads;
+  `utils/conversationRefreshScope.test.ts` covers account/conversation scoping.
+- Full frontend suite (4,118 tests), `tsc --noEmit`, ESLint and the production
+  build pass.

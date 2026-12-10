@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ConversationLogicalMessage, ConversationReplyPayload, MessageBody, MessageBodyStatus } from './ConversationReader.tsx';
 import type { StoreState } from '../store/index.ts';
@@ -13,18 +13,39 @@ import { physicalCopyDirection, preferredAccountCopy } from '../utils/conversati
 import { api, isAbortError } from '../utils/api.ts';
 import { conversationApi } from '../utils/conversationApi.ts';
 import { toAppError } from '../utils/errors.ts';
+import { formatDateTime } from '../utils/formatDate.ts';
 import AiMarkdown from './AiMarkdown.tsx';
 
-function address(value: unknown): string {
+// Address values come back unchanged on every card render (only the copy view wrapper is
+// rebuilt), so cache the formatted result per raw value instead of re-parsing JSON each time.
+const addressObjectCache = new WeakMap<object, string>();
+const addressStringCache = new Map<string, string>();
+const ADDRESS_STRING_CACHE_LIMIT = 500;
+
+export function address(value: unknown): string {
   if (!value) return '';
+  const cacheable = typeof value === 'object';
+  if (cacheable) {
+    const cached = addressObjectCache.get(value as object);
+    if (cached !== undefined) return cached;
+  } else if (typeof value === 'string') {
+    const cached = addressStringCache.get(value);
+    if (cached !== undefined) return cached;
+  }
   let parsed: unknown = value;
   if (typeof value === 'string') { try { parsed = JSON.parse(value); } catch { return value; } }
   const values = Array.isArray(parsed) ? parsed : [parsed];
-  return values.map(item => {
+  const result = values.map(item => {
     if (typeof item === 'string') return item;
     const email = item.email || item.address || '';
     return item.name && email ? `${item.name} <${email}>` : (email || item.name || '');
   }).filter(Boolean).join(', ');
+  if (cacheable) addressObjectCache.set(value as object, result);
+  else if (typeof value === 'string') {
+    if (addressStringCache.size >= ADDRESS_STRING_CACHE_LIMIT) addressStringCache.clear();
+    addressStringCache.set(value, result);
+  }
+  return result;
 }
 
 interface ToolbarFolder {
@@ -53,9 +74,7 @@ function toToolbarFolders(value: unknown): ToolbarFolder[] {
 }
 
 function date(value: string | number | Date | null | undefined): string {
-  return value ? new Date(value).toLocaleString([], {
-    year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-  }) : '';
+  return formatDateTime(value);
 }
 
 function text(value: unknown): string | undefined {
@@ -192,7 +211,7 @@ interface ConversationMessageProps {
   onSetStarred: (copyId: string, starred: boolean) => Promise<void>;
   onInitialBodyLayout?: (copyId: string) => void;
 }
-export default function ConversationMessage({ conversationId, message, selectedCopyId, selectedAccountId, accounts, expanded, onToggle, body, status, onLoadBody, onRemoteImages, onReply, onActionComplete, onSetRead, onSetStarred, onInitialBodyLayout }: ConversationMessageProps) {
+function ConversationMessage({ conversationId, message, selectedCopyId, selectedAccountId, accounts, expanded, onToggle, body, status, onLoadBody, onRemoteImages, onReply, onActionComplete, onSetRead, onSetStarred, onInitialBodyLayout }: ConversationMessageProps) {
   const { t } = useTranslation();
   const isMobile = useMobile();
   const replyDefault = useStore((s) => s.replyDefault);
@@ -555,3 +574,5 @@ export default function ConversationMessage({ conversationId, message, selectedC
     {showHeaders && copy.id && <MessageHeaderModal messageId={copy.id} subject={subject} onClose={() => setShowHeaders(false)} />}
   </article>;
 }
+
+export default memo(ConversationMessage);

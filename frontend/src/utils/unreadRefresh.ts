@@ -1,5 +1,5 @@
 import { api } from './api.ts';
-import { useStore } from '../store/index.ts';
+import { useStore, sameUnreadCounts } from '../store/index.ts';
 import { pendingMarkReadMap } from './pendingReads.ts';
 import { accountAffectsUnifiedInbox } from './unifiedInbox.ts';
 import { recordDiagEvent } from './diagEvents.ts';
@@ -17,9 +17,10 @@ import { recordDiagEvent } from './diagEvents.ts';
 // (current optimistic + pending size). If the server count is already lower,
 // the DB has applied those reads and subtracting again would double-count.
 function _applyServerCounts(counts: ReturnType<typeof useStore.getState>['unreadCounts']) {
-  const _before = useStore.getState().unreadCounts.total;
+  const state = useStore.getState();
+  const _before = state.unreadCounts.total;
+  let next = counts;
   if (pendingMarkReadMap.size > 0) {
-    const state = useStore.getState();
     const current = state.unreadCounts;
     const pendingUnifiedCount = [...pendingMarkReadMap.values()]
       .filter(accountId => accountAffectsUnifiedInbox(state.accounts, accountId))
@@ -31,15 +32,12 @@ function _applyServerCounts(counts: ReturnType<typeof useStore.getState>['unread
         if (byAccount[accountId] > 0) byAccount[accountId]--;
       }
       const total = Math.max(0, counts.total - pendingUnifiedCount);
-      useStore.setState({ unreadCounts: { total, byAccount } });
-    } else {
-      // DB already applied the reads — use the authoritative count directly.
-      useStore.setState({ unreadCounts: counts });
+      next = { total, byAccount };
     }
-  } else {
-    useStore.setState({ unreadCounts: counts });
   }
-  recordDiagEvent({ category: 'unread', cause: 'server_counts', beforeTotal: _before, afterTotal: useStore.getState().unreadCounts.total });
+  // Identical counts are not a state change; a setState here would notify every subscriber.
+  if (!sameUnreadCounts(state.unreadCounts, next)) useStore.setState({ unreadCounts: next });
+  recordDiagEvent({ category: 'unread', cause: 'server_counts', beforeTotal: _before, afterTotal: next.total });
 }
 
 
