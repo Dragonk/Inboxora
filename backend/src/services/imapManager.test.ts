@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Mock } from 'vitest';
 
 vi.mock('imapflow', () => ({ ImapFlow: vi.fn() }));
 vi.mock('./mailBodyPrefetch.js', () => ({ prefetchVisibleBodies: vi.fn(), readNativePrefetchBody: vi.fn() }));
@@ -3620,5 +3621,83 @@ describe('IMAP server-side search pagination', () => {
     // The window doubles, so a rare query over a huge mailbox costs O(log n) searches.
     expect([...ImapManager.searchUidWindows(1000, 50, 500)].map(range => range.upper - range.lower + 1)).toEqual([50, 100, 200, 400, 250]);
     expect([...ImapManager.searchUidWindows(0, 50)]).toEqual([]);
+  });
+});
+
+describe('WebSocket fan-out', () => {
+  type SocketDouble = {
+    readyState: number;
+    userId?: string;
+    bufferedAmount?: number;
+    send: Mock<(data: string) => void>;
+    close: Mock<(code?: number, reason?: string) => void>;
+    terminate: Mock<() => void>;
+  };
+  const socket = (overrides: Partial<SocketDouble> = {}): SocketDouble => ({
+    readyState: 1, userId: undefined, bufferedAmount: 0,
+    send: vi.fn(), close: vi.fn(), terminate: vi.fn(), ...overrides,
+  });
+
+  it('sends only to the owner\'s tracked sockets', () => {
+    const mine = socket(); const other = socket();
+    const mgr = new ImapManager({ clients: new Set([mine, other]) });
+    mgr.trackMailSocket(mine, 'u1');
+    mgr.trackMailSocket(other, 'u2');
+    mgr.broadcast({ type: 'new_messages', messages: [] }, 'u1');
+    expect(mine.send).toHaveBeenCalledOnce();
+    expect(other.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps the owner filter for servers that never registered sockets', () => {
+    const mine = socket({ userId: 'u1' }); const other = socket({ userId: 'u2' });
+    const mgr = new ImapManager({ clients: new Set([mine, other]) });
+    mgr.broadcast({ type: 'new_messages', messages: [] }, 'u1');
+    expect(mine.send).toHaveBeenCalledOnce();
+    expect(other.send).not.toHaveBeenCalled();
+  });
+
+  it('drops a slow socket instead of buffering it, and stops targeting it', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const slow = socket({ bufferedAmount: 2 * 1024 * 1024 });
+    const fast = socket();
+    const mgr = new ImapManager({ clients: new Set([slow, fast]) });
+    mgr.trackMailSocket(slow, 'u1');
+    mgr.trackMailSocket(fast, 'u1');
+    mgr.broadcast({ type: 'new_messages', messages: [] }, 'u1');
+    expect(slow.send).not.toHaveBeenCalled();
+    expect(slow.terminate).toHaveBeenCalledOnce();
+    expect(fast.send).toHaveBeenCalledOnce();
+    mgr.broadcast({ type: 'new_messages', messages: [] }, 'u1');
+    expect(fast.send).toHaveBeenCalledTimes(2);
+    expect(slow.send).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Dropping a slow WebSocket client'));
+  });
+
+  it('coalesces repeated refresh hints per account and flushes each account once', () => {
+    vi.useFakeTimers();
+    try {
+      const ws = socket();
+      const mgr = new ImapManager({ clients: new Set([ws]) });
+      mgr.trackMailSocket(ws, 'u1');
+      mgr.broadcast({ type: 'sync_complete', accountId: 'a1' }, 'u1');
+      mgr.broadcast({ type: 'sync_complete', accountId: 'a1' }, 'u1');
+      mgr.broadcast({ type: 'sync_complete', accountId: 'a2' }, 'u1');
+      expect(ws.send).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
+      expect(ws.send).toHaveBeenCalledTimes(2);
+      expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ type: 'sync_complete', accountId: 'a1' }));
+      expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ type: 'sync_complete', accountId: 'a2' }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never coalesces an event that carries data', () => {
+    const ws = socket();
+    const mgr = new ImapManager({ clients: new Set([ws]) });
+    mgr.trackMailSocket(ws, 'u1');
+    mgr.broadcast({ type: 'new_messages', accountId: 'a1', messages: [{ id: '1' }] }, 'u1');
+    mgr.broadcast({ type: 'new_messages', accountId: 'a1', messages: [{ id: '2' }] }, 'u1');
+    expect(ws.send).toHaveBeenCalledTimes(2);
   });
 });

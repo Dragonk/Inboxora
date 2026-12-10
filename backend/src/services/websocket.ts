@@ -47,9 +47,15 @@ interface SessionMiddlewareLike {
 
 interface ImapManagerLike {
   connectAllForUser(userId: string): Promise<void>;
+  /** Optional so plain test doubles keep working; the real manager indexes sockets per user. */
+  trackMailSocket?(ws: WebSocketLike, userId: string): void;
+  untrackMailSocket?(ws: WebSocketLike): void;
 }
 
 export function setupWebSocket(wss: WebSocketServerLike, sessionMiddleware: SessionMiddlewareLike, imapManager: ImapManagerLike) {
+  // A tab (or a native push socket) re-runs the IMAP reconnect on every successful
+  // connection; one run per user is enough while it is in flight.
+  const reconnecting = new Map<string, Promise<void>>();
   wss.on('connection', (ws: WebSocketLike, req: { headers: { origin?: string; authorization?: string }; session?: { userId?: string; locked?: boolean } | null }) => {
     let unsubscribeMailState: (() => void) | undefined;
     // Transport errors can arrive during session lookup, before authentication.
@@ -109,6 +115,7 @@ export function setupWebSocket(wss: WebSocketServerLike, sessionMiddleware: Sess
         return;
       }
       ws.userId = userId;
+      imapManager.trackMailSocket?.(ws, userId);
       unsubscribeMailState = subscribeMailStateChanges(userId, event => {
         if (ws.readyState !== 1) return;
         if (req.session && (req.session.userId !== userId || req.session.locked)) return;
@@ -119,10 +126,20 @@ export function setupWebSocket(wss: WebSocketServerLike, sessionMiddleware: Sess
       ws._diagCounted = true;
       console.log(`WebSocket connected for user ${userId}`);
       ws.send(JSON.stringify({ type: 'connected' }));
-      // Re-establish IMAP connections if the server restarted (skips already-connected accounts)
-      imapManager.connectAllForUser(userId).catch((err: unknown) => {
-        console.error('WebSocket account reconnect failed:', err instanceof Error ? err.message : String(err));
-      });
+      // Re-establish IMAP connections if the server restarted (skips already-connected accounts).
+      // Concurrent tabs share the in-flight run instead of each querying and scheduling the
+      // same accounts; a later connection starts a fresh run once it has settled.
+      let reconnect = reconnecting.get(userId);
+      if (!reconnect) {
+        reconnect = imapManager.connectAllForUser(userId)
+          .catch((err: unknown) => {
+            console.error('WebSocket account reconnect failed:', err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            if (reconnecting.get(userId) === reconnect) reconnecting.delete(userId);
+          });
+        reconnecting.set(userId, reconnect);
+      }
     });
 
     ws.on('message', async (data: unknown) => {
@@ -134,6 +151,7 @@ export function setupWebSocket(wss: WebSocketServerLike, sessionMiddleware: Sess
 
     ws.on('close', () => {
       unsubscribeMailState?.();
+      imapManager.untrackMailSocket?.(ws);
       if (ws._diagCounted) recordWsDisconnect();
       console.log(`WebSocket disconnected`);
     });
