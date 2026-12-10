@@ -69,20 +69,22 @@ const add = (body: unknown) => fetch(`${base}/api/accounts/native`, {
 });
 
 describe('adding a native mailbox', () => {
-  it('returns the created account, on the provider transport', async () => {
+  it('returns the created account, on the provider transport, before the baseline runs', async () => {
     mocks.createNative.mockResolvedValue({
       status: 'created',
       connectionId: 'connection-1',
-      discovered: true,
-      folders: 6,
+      discovered: false,
+      folders: 0,
+      sync: 'scheduled',
       account: { id: 'account-1', email_address: 'user@outlook.com', mail_transport: 'microsoft_graph', protocol: 'microsoft_graph' },
     });
 
     const response = await add({ provider: 'microsoft' });
 
-    expect(response.status).toBe(201);
+    // 202: the row exists and the mailbox sync continues in the background.
+    expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({
-      ok: true, created: true, connectionId: 'connection-1', discovered: true, folders: 6,
+      ok: true, created: true, connectionId: 'connection-1', discovered: false, folders: 0, sync: 'scheduled',
     });
     // The identity came from the provider, so the route passes no address of its own.
     expect(mocks.createNative).toHaveBeenCalledWith(expect.objectContaining({ provider: 'microsoft' }));

@@ -192,8 +192,20 @@ async function applyFolder(client: PoolClient, context: FolderContext, remoteId:
       // taking the path over rather than failing the whole run.
       await client.query('DELETE FROM folders WHERE account_id = $1 AND path = $2 AND id <> $3', [context.accountId, local.path, folderId]);
       await client.query('UPDATE folders SET path = $2, updated_at = NOW() WHERE id = $1', [folderId, local.path]);
-      const moved = await client.query('UPDATE messages SET folder = $2 WHERE account_id = $1 AND folder = $3', [context.accountId, local.path, previousPath]);
-      movedMessages = moved.rowCount ?? 0;
+      // One rename can re-home a whole mailbox's worth of messages. The statement is bounded so a
+      // single UPDATE never locks the entire folder, while looping here keeps the move atomic with
+      // the path change it belongs to.
+      for (;;) {
+        const moved = await client.query(
+          `UPDATE messages SET folder = $2
+            WHERE id IN (
+              SELECT id FROM messages WHERE account_id = $1 AND folder = $3 ORDER BY id LIMIT ${MESSAGE_RELOCATE_BATCH}
+            )`,
+          [context.accountId, local.path, previousPath],
+        );
+        movedMessages += moved.rowCount ?? 0;
+        if ((moved.rowCount ?? 0) < MESSAGE_RELOCATE_BATCH) break;
+      }
     }
   } else {
     const inserted = await client.query<{ id: string }>(
@@ -253,18 +265,22 @@ export async function applyGraphMailFolders(
   // here would be destructive on the strength of a snapshot that could be wrong, and a message that moved is
   // re-homed by the destination folder's own delta, which is the authority on where it now lives.
   if (options.complete !== false) {
-    const remoteIds = [...folders.keys()];
-    const retracted = await client.query(
-      `UPDATE integration_collections
-          SET enabled = false, updated_at = NOW()
-        WHERE user_id = $1 AND connection_id = $2 AND account_id = $3 AND kind = 'mail_folder'
-          AND enabled = true AND remote_id <> ALL($4::text[])
-        RETURNING id`,
-      [context.userId, context.connectionId, context.accountId, remoteIds],
-    );
-    totals.retracted = retracted.rowCount ?? retracted.rows.length;
+    totals.retracted = await retractGraphMailCollectionLinks(client, context, [...folders.keys()]);
   }
   return totals;
+}
+
+/** Disable the mail-folder links a complete snapshot no longer lists. */
+async function retractGraphMailCollectionLinks(client: PoolClient, context: FolderContext, remoteIds: readonly string[]): Promise<number> {
+  const retracted = await client.query(
+    `UPDATE integration_collections
+        SET enabled = false, updated_at = NOW()
+      WHERE user_id = $1 AND connection_id = $2 AND account_id = $3 AND kind = 'mail_folder'
+        AND enabled = true AND remote_id <> ALL($4::text[])
+      RETURNING id`,
+    [context.userId, context.connectionId, context.accountId, remoteIds],
+  );
+  return retracted.rowCount ?? retracted.rows.length;
 }
 
 /**
@@ -281,6 +297,8 @@ export async function syncGraphMailFolders(input: {
   owner?: string;
   /** Bound on delta rounds read before falling back to a tree snapshot; injectable for tests. */
   maxDeltaPages?: number;
+  /** Folders per fenced transaction; injectable so the chunk boundary is provable. */
+  folderApplyChunk?: number;
 }): Promise<GraphMailFolderSyncResult[]> {
   const resolution = await withTransaction(async client => {
     const accountIds = await listGraphMailAccounts(client, {
@@ -373,17 +391,25 @@ export async function syncGraphMailFoldersForAccount(input: {
   wellKnownById?: ReadonlyMap<string, string>;
   /** Bound on delta rounds read in one run; injectable for tests. */
   maxDeltaPages?: number;
+  /** Folders per fenced transaction; injectable so the chunk boundary is provable. */
+  folderApplyChunk?: number;
 }): Promise<GraphMailFolderSyncResult> {
-  const syncStateId = await withTransaction(client => ensureSyncState(client, {
-    userId: input.userId,
-    connectionId: input.connectionId,
-    accountId: input.accountId,
-    feature: 'mail',
-    coverage: 'folders',
-  }));
-
   const owner = input.owner ?? `graph-mail-folders:${input.accountId}`;
-  const lease = await withTransaction(client => acquireSyncLease(client, { syncStateId, owner }));
+  // One transaction for the bookkeeping that must agree: the state row, its lease and the cursor the
+  // run resumes from. Splitting them cost three round trips per folder even when the delta was empty.
+  const opened = await withTransaction(async client => {
+    const syncStateId = await ensureSyncState(client, {
+      userId: input.userId,
+      connectionId: input.connectionId,
+      accountId: input.accountId,
+      feature: 'mail',
+      coverage: 'folders',
+    });
+    const lease = await acquireSyncLease(client, { syncStateId, owner });
+    const state = lease ? await readSyncState(client, syncStateId) : null;
+    return { syncStateId, lease, state };
+  });
+  const { syncStateId, lease, state } = opened;
   if (!lease) {
     throw new GraphApiError({
       code: 'SYNC_ALREADY_RUNNING',
@@ -414,7 +440,6 @@ export async function syncGraphMailFoldersForAccount(input: {
     // the whole request (GRAPH-01). Roles come from resolving each well-known alias to its real id instead. The
     // snapshot's completeness decides whether a folder that is absent may be retracted (GRAPH-06).
     const wellKnownById = input.wellKnownById ?? await fetchWellKnownFolderIds(api);
-    const state = await withTransaction(client => readSyncState(client, syncStateId));
     let storedCursor = state?.cursor ?? null;
     let link: string | null = null;
     let deltaLink: string | null = storedCursor;
@@ -460,14 +485,21 @@ export async function syncGraphMailFoldersForAccount(input: {
 
     if (deltaComplete && !structural) {
       // Only counters (or nothing) moved: refresh them in place and store the cursor. The tree walk and
-      // the per-folder link writes are skipped entirely.
-      await withTransaction(client => applyGraphFolderCounts(client, context, deltaFolders));
+      // the per-folder link writes are skipped entirely. An empty delta writes nothing at all beyond the
+      // one transaction that finishes the run and releases its lease.
+      if (deltaFolders.length) {
+        await withTransaction(client => applyGraphFolderCounts(client, context, deltaFolders));
+      }
       const nextCursor = deltaLink ?? storedCursor;
       const committed = await withTransaction(async client => {
         const saved = await commitSyncCheckpoint(client, {
           syncStateId, generation: lease.generation, cursor: nextCursor, clearPageCheckpoint: true, lastErrorCode: null,
         });
-        return saved && finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null });
+        if (!saved) return false;
+        if (!await finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null })) return false;
+        // The checkpoint is what must not be lost; a lease release that fails here expires on its own.
+        try { await releaseSyncLease(client, { syncStateId, generation: lease.generation }); } catch { /* expires on its own */ }
+        return true;
       });
       if (!committed) {
         throw new GraphApiError({
@@ -476,7 +508,6 @@ export async function syncGraphMailFoldersForAccount(input: {
           status: 409,
         });
       }
-      await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
       return { accountId: input.accountId, folders: localByRemoteId.size, created: 0, updated: 0, renamed: 0, relocatedMessages: 0 };
     }
 
@@ -492,7 +523,34 @@ export async function syncGraphMailFoldersForAccount(input: {
     // INBOX, Sent and Drafts first, then parents before their children: the folders a user notices
     // first are projected first instead of following an opaque provider id order.
     const ordered = new Map([...mapped.entries()].sort((a, b) => compareGraphFoldersForSync(a[1], b[1])));
-    const applied = await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGraphMailFolders(client, context, ordered, { complete: snapshot.complete }) });
+    // Apply the snapshot in bounded chunks, each fenced by the same lease. A chunk commits on its own,
+    // so one slow or oversized folder tree never holds a single transaction (and its locks) for the
+    // whole walk; the projection is idempotent, so a later chunk failing is retried by the next run.
+    const entries = [...ordered.entries()];
+    const applied = { created: 0, updated: 0, renamed: 0, relocatedMessages: 0, retracted: 0 };
+    const chunkSize = Math.max(1, input.folderApplyChunk ?? FOLDER_APPLY_CHUNK);
+    for (let offset = 0; offset < entries.length; offset += chunkSize) {
+      const chunk = new Map(entries.slice(offset, offset + chunkSize));
+      const partial = await withFencedSyncLease({
+        syncStateId, generation: lease.generation,
+        run: client => applyGraphMailFolders(client, context, chunk, { complete: false }),
+      });
+      applied.created += partial.created;
+      applied.updated += partial.updated;
+      applied.renamed += partial.renamed;
+      applied.relocatedMessages += partial.relocatedMessages;
+    }
+    if (snapshot.complete) {
+      // Retraction is a set operation against the whole snapshot, so it runs once after every chunk.
+      applied.retracted = await withFencedSyncLease({
+        syncStateId, generation: lease.generation,
+        run: client => retractGraphMailCollectionLinks(client, context, entries.map(entry => entry[0])),
+      });
+    }
+    if (applied.created || applied.updated || applied.renamed || applied.retracted) {
+      // Progress for the interface: folders changed, so the account's mail views may be stale.
+      publishMailStateChanged({ userId: input.userId, accountId: input.accountId });
+    }
     const cursorToStore = deltaComplete && snapshot.complete ? (deltaLink ?? storedCursor) : storedCursor;
     const committed = await withTransaction(async client => {
       const saved = await commitSyncCheckpoint(client, {
@@ -504,7 +562,10 @@ export async function syncGraphMailFoldersForAccount(input: {
       });
       if (!saved) return false;
       // The folder snapshot is the whole declared scope of this run (SYNC-02).
-      return finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null });
+      if (!await finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null })) return false;
+      // The checkpoint is what must not be lost; a lease release that fails here expires on its own.
+      try { await releaseSyncLease(client, { syncStateId, generation: lease.generation }); } catch { /* expires on its own */ }
+      return true;
     });
     if (!committed) {
       throw new GraphApiError({
@@ -513,7 +574,6 @@ export async function syncGraphMailFoldersForAccount(input: {
         status: 409,
       });
     }
-    await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
     return { accountId: input.accountId, folders: ordered.size, ...applied };
   } catch (caught) {
     // `ProviderAuthError` is not a `GraphApiError`, and a token or grant problem is the most common reason a
@@ -591,6 +651,17 @@ interface MessageContext {
 const MESSAGE_MAX_PAGES = 1000;
 /** Folder-delta page size preference; the tree walk in the adapter pages at the same size. */
 const FOLDER_DELTA_PAGE_SIZE = 100;
+/**
+ * How many folders one fenced transaction applies.
+ *
+ * The folder tree is bounded at 2 000 entries and each entry costs several statements, so one
+ * transaction for the whole snapshot held locks for the entire walk. Chunks commit independently:
+ * a failed run keeps the folders it already applied (the projection is idempotent) and the cursor is
+ * only advanced after the last chunk.
+ */
+const FOLDER_APPLY_CHUNK = 100;
+/** Rows moved per statement when a folder rename re-homes its messages. */
+const MESSAGE_RELOCATE_BATCH = 500;
 
 /**
  * Graph message delta is folder-scoped: @removed(reason=deleted) may mean a
@@ -1011,6 +1082,12 @@ export async function syncGraphMailMessagesForAccount(input: {
   maxPages?: number;
   /** Bounded local legacy-alias recovery slice; test/operational injection only. */
   legacyBindingRepairLimit?: number;
+  /**
+   * A push hint names the resource that changed, not the whole mailbox. When set, only that
+   * collection (or the first folders, INBOX first, for a mailbox-wide notification) is pulled;
+   * the periodic schedule still covers everything.
+   */
+  folderScope?: { collectionId?: string | null; maxFolders?: number };
 }): Promise<GraphMailMessageSyncResult> {
   // Loaded once, for the conversation projection: the folder-level function would
   // otherwise query it per folder, and the projection needs the transport and host to
@@ -1026,7 +1103,14 @@ export async function syncGraphMailMessagesForAccount(input: {
   // folder/visibility/removal pass, instead of re-reading the connection per folder.
   const immutableIds = await immutableIdsEnabled(input.connectionId);
   await reconcileGraphMailVisibility({ ...input, immutableIds });
-  const targets = await withTransaction(client => listGraphFolderTargets(client, input));
+  const allTargets = await withTransaction(client => listGraphFolderTargets(client, input));
+  // `listGraphFolderTargets` already orders INBOX first, so a mailbox-wide hint's bounded slice is the
+  // folder the user notices first; a hint that names a collection pulls exactly that one.
+  const targets = input.folderScope
+    ? (input.folderScope.collectionId
+      ? allTargets.filter(target => target.collectionId === input.folderScope!.collectionId)
+      : allTargets.slice(0, Math.max(1, input.folderScope.maxFolders ?? 1)))
+    : allTargets;
   const totals: GraphMailMessageSyncResult = {
     accountId: input.accountId, folders: 0, created: 0, updated: 0, deleted: 0, skipped: 0, fullSyncFolders: 0, incompleteFolders: 0, failedFolders: 0,
   };
@@ -1217,10 +1301,6 @@ export async function syncGraphMailMessagesForFolder(input: {
           client, context, prepared.messages, prepared.checks,
         ),
       });
-      // The fenced page transaction has committed; never publish from inside it.
-      if (applied.created || applied.updated || applied.deleted) {
-        publishMailStateChanged({ userId: input.userId, accountId: input.accountId });
-      }
       await persistConversations(applied.rowIds, input.account);
       // MAIL-01: a blocked sender's mail must not stay in a native account's inbox either. The block list
       // runs on the rows this page just stored, through the provider port, and only for a folder that is the
@@ -1304,7 +1384,10 @@ export async function syncGraphMailMessagesForFolder(input: {
       }
 
       // The delta was read to its end, so the run may claim a successful synchronisation (SYNC-02).
-      return finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null });
+      if (!await finishSyncRun(client, { syncStateId, generation: lease.generation, lastErrorCode: null })) return false;
+      // The checkpoint is what must not be lost; a lease release that fails here expires on its own.
+      try { await releaseSyncLease(client, { syncStateId, generation: lease.generation }); } catch { /* expires on its own */ }
+      return true;
     });
     if (!committed) {
       throw new GraphApiError({
@@ -1313,7 +1396,6 @@ export async function syncGraphMailMessagesForFolder(input: {
         status: 409,
       });
     }
-    await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
     return { ...totals, fullSync, incomplete: false };
   } catch (caught) {
     // `ProviderAuthError` is not a `GraphApiError`, and a token or grant problem is the most common reason a

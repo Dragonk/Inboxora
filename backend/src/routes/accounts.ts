@@ -451,13 +451,16 @@ router.post('/native', async (req, res) => {
     const result = await createNativeMailAccount({ userId, provider, connectionId: connectionId ?? null, name: name ?? null });
     switch (result.status) {
       case 'created':
-        return res.status(201).json({
+        // The account row exists; its first discovery and baseline run in the scheduler. The
+        // interface refreshes on the mail-state WebSocket events instead of holding the request.
+        return res.status(202).json({
           ok: true,
           created: true,
           account: result.account,
           connectionId: result.connectionId,
           discovered: result.discovered,
           folders: result.folders,
+          sync: result.sync ?? 'not_requested',
         });
       case 'exists_native':
         // Idempotent: the mailbox is already added on this transport.
@@ -741,13 +744,15 @@ function respondMicrosoftCutoverResult(res: Response, id: string, result: Awaite
       imapManager.disconnectAccount(id).catch(err =>
         console.error(`Failed to disconnect account ${id} after the Graph cutover:`, err instanceof Error ? err.message : err)
       );
-      res.json({
+      // The switch is committed; discovery and the baseline continue in the scheduler.
+      res.status(202).json({
         ok: true,
         alreadyNative: false,
         transport: 'microsoft_graph',
         connectionId: result.connectionId,
         transitions: result.transitions,
         foldersDiscovered: result.foldersDiscovered,
+        sync: result.sync ?? 'not_requested',
         account: cutoverAccountPayload(result.account),
       });
       return;
