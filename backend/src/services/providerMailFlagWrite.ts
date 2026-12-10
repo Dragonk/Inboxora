@@ -58,23 +58,53 @@ export async function pushProviderMessageFlags(inputs: readonly MailFlagIntentIn
     });
     const immediateLimit = Math.max(0, Math.min(25, Math.trunc(options.immediateLimit ?? 25)));
     const queue = [...jobs.values()].slice(0, immediateLimit);
-    const deadline = performance.now() + Math.max(0, Math.min(2000, options.timeBudgetMs ?? 2000));
+    const budgetMs = Math.max(0, Math.min(2000, options.timeBudgetMs ?? 2000));
+    const deadline = performance.now() + budgetMs;
+    // The deadline bounds calls already started, not just the next loop turn: the
+    // signal is handed to the provider call, so a hung Graph/Gmail request is
+    // cancelled instead of holding the response for its own 20 s timeout. A
+    // cancelled write is left outcome_unknown for readback, never retried.
+    const deadlineController = new AbortController();
+    const deadlineTimer = setTimeout(() => deadlineController.abort(), budgetMs);
+    deadlineTimer.unref?.();
+    const batchPorts: MailFlagPorts = {
+        ...ports,
+        signal: ports.signal ? AbortSignal.any([ports.signal, deadlineController.signal]) : deadlineController.signal,
+    };
+    const deadlineReached = new Promise<null>(resolve => {
+        if (deadlineController.signal.aborted) resolve(null);
+        else deadlineController.signal.addEventListener('abort', () => resolve(null), { once: true });
+    });
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
-        while (next < queue.length && performance.now() < deadline && !ports.shouldStop?.()) {
-            const job = queue[next++];
-            let result: MailFlagOutcome;
-            try {
-                result = await processMailFlagIntent(job.intent.message_id, job.intent.flag, ports, job.intent.generation);
-            } catch (error) {
-                // A persisted writing claim remains readback-only after expiry.
-                // Do not replay it or lose the rest of the already-durable batch.
-                console.error('Mail flag batch item requires reconciliation:', error instanceof Error ? error.message : error);
-                result = { status: 'outcome_unknown', code: 'MUTATION_OUTCOME_UNKNOWN' };
+    try {
+        await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
+            while (next < queue.length && performance.now() < deadline && !ports.shouldStop?.()) {
+                const job = queue[next++];
+                let result: MailFlagOutcome | null;
+                try {
+                    result = await Promise.race([
+                        processMailFlagIntent(job.intent.message_id, job.intent.flag, batchPorts, job.intent.generation),
+                        deadlineReached,
+                    ]);
+                } catch (error) {
+                    // A persisted writing claim remains readback-only after expiry.
+                    // Do not replay it or lose the rest of the already-durable batch.
+                    console.error('Mail flag batch item requires reconciliation:', error instanceof Error ? error.message : error);
+                    result = { status: 'outcome_unknown', code: 'MUTATION_OUTCOME_UNKNOWN' };
+                }
+                // null means the deadline won the race. The write was started, so its
+                // outcome is unknown: report that (never a retryable failure) and leave
+                // the durable intent to the worker's readback.
+                if (!result) {
+                    for (const index of job.indices) outcomes[index] = { id: inputs[index].messageId, status: 'outcome_unknown', code: 'MUTATION_OUTCOME_UNKNOWN' };
+                    continue;
+                }
+                for (const index of job.indices) outcomes[index] = { id: inputs[index].messageId, ...result };
             }
-            for (const index of job.indices) outcomes[index] = { id: inputs[index].messageId, ...result };
-        }
-    }));
+        }));
+    } finally {
+        clearTimeout(deadlineTimer);
+    }
     return outcomes;
 }
 const nativePort: ImapFlagPort = {

@@ -1,6 +1,6 @@
 import { hydrateRequiredImapRuleBody } from './imapRuleBody.js';
 import { query } from './db.js';
-import { pushProviderMessageFlag } from './providerMailFlagWrite.js';
+import { pushProviderMessageFlag, pushProviderMessageFlags } from './providerMailFlagWrite.js';
 import { resolveArchiveFolder, isAllMailFolder, resolveTrashFolder, resolveAllTrashPaths, getDeleteStrategy, adjustFolderCounts } from '../utils/mailUtils.js';
 import type { FolderMappings } from '../utils/mailUtils.js';
 import { toAppError } from '../utils/errors.js';
@@ -74,6 +74,24 @@ export async function ruleDataRequirementsForAccount(userId: string, accountId: 
 
 function normalizeStr(val: unknown): string {
   return String(val || '').toLowerCase().trim();
+}
+
+/** IMAP body fallback reads per rule batch: enough to hide latency, few enough for the account pool. */
+const RULE_BODY_HYDRATION_CONCURRENCY = 4;
+
+/** Run `task` over `items` with at most `limit` in flight; results keep the input order. */
+async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, task: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await task(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return results;
 }
 
 /** True when a parsed-headers value is a header bag (a plain object of header values). */
@@ -252,27 +270,29 @@ export async function applyInboxRules<T extends RuleMessage>(
       );
       const byId: Record<string, (typeof res.rows)[number]> = {};
       for (const row of res.rows) byId[row.id] = row;
-      for (const msg of messages) {
+      // One body read per message is a network round trip on IMAP, so the
+      // fallback reads run with bounded concurrency instead of one at a time.
+      // Each message keeps its own failure: a missing body is "unknown" for
+      // that message's body conditions, never an empty body.
+      await mapWithConcurrency(messages, RULE_BODY_HYDRATION_CONCURRENCY, async msg => {
         const body = byId[msg.id]?.body_text;
-        if (typeof body === 'string') msg._bodyText = body;
-        else {
-          delete msg._bodyText;
-          // Native accounts already have a durable provider-rule hydration path.
-          // IMAP rules need an explicit read when metadata-first sync did not
-          // cache the body; never depend on a user opening the message first.
-          if (byId[msg.id] && (!account.mail_transport || account.mail_transport === 'imap_smtp')
-            && typeof mailActions.fetchMessageBody === 'function') {
-            try {
-              msg._bodyText = await hydrateRequiredImapRuleBody({ messageId: msg.id,
-                accountId: account.id, userId: account.user_id, uid: msg.uid, folder: msg.folder,
-                read: mailActions.fetchMessageBody.bind(mailActions) });
-            } catch (error) {
-              console.warn('inboxRules: required IMAP body unavailable:', toAppError(error).code ?? 'READ_FAILED');
-            }
+        if (typeof body === 'string') { msg._bodyText = body; return; }
+        delete msg._bodyText;
+        // Native accounts already have a durable provider-rule hydration path.
+        // IMAP rules need an explicit read when metadata-first sync did not
+        // cache the body; never depend on a user opening the message first.
+        if (byId[msg.id] && (!account.mail_transport || account.mail_transport === 'imap_smtp')
+          && typeof mailActions.fetchMessageBody === 'function') {
+          try {
+            msg._bodyText = await hydrateRequiredImapRuleBody({ messageId: msg.id,
+              accountId: account.id, userId: account.user_id, uid: msg.uid, folder: msg.folder,
+              read: mailActions.fetchMessageBody.bind(mailActions) });
+          } catch (error) {
+            console.warn('inboxRules: required IMAP body unavailable:', toAppError(error).code ?? 'READ_FAILED');
           }
-          if (msg._bodyText === undefined) console.warn(`inboxRules: body unavailable for message ${msg.id} — body conditions remain unknown`);
         }
-      }
+        if (msg._bodyText === undefined) console.warn(`inboxRules: body unavailable for message ${msg.id} — body conditions remain unknown`);
+      });
     } catch (caught) {
       const err = toAppError(caught);
       console.error('inboxRules: failed to fetch body_text for rules:', err.message);
@@ -287,15 +307,6 @@ export async function applyInboxRules<T extends RuleMessage>(
   // skipped, but results are reused across messages to avoid N+1 DB queries.
   const resolverCache: ResolverCache = {};
 
-  const remaining: T[] = [...messages];
-  const removedIds = new Set<string>();
-  // A failed forward leaves the source in place for an intentional retry or
-  // manual recovery. Keep every destination action blocked so nothing moves,
-  // archives, or deletes that source out from under recovery.
-  const destinationBlockedIds = new Set();
-  // IDs of remaining-in-INBOX messages that had mark_read applied by a rule.
-  // Used by the caller to skip sound/toast/push for mail the user chose to silence.
-  const mutedIds = new Set<string>();
   const lastForwardRuleIndex = rules.reduce(
     (lastIndex, rule, index) =>
       Array.isArray(rule.actions) &&
@@ -305,125 +316,362 @@ export async function applyInboxRules<T extends RuleMessage>(
     -1
   );
 
-  for (const msg of messages) {
-    const deferredDestinations: Array<{ action: RuleAction; ruleId: string; isDest?: boolean }> = [];
-    let forwardBarrierPassed = lastForwardRuleIndex === -1;
-
-    const executeNonForwardAction = async (action: RuleAction, ruleId: string, isDest: boolean): Promise<void> => {
-      try {
-        if (options.beforeAction && !await options.beforeAction({ messageId: msg.id, ruleId, actionType: action.type })) return;
-        const acted = await applyAction(
-          action,
-          msg,
-          account,
-          mailActions,
-          ruleId,
-          resolverCache
-        );
-        if (isDest && acted) removedIds.add(msg.id);
-        // mark_read: add to mutedIds so caller suppresses sound/push.
-        // star: intentionally NOT muted — a star-only rule should still alert.
-        if (action.type === 'mark_read' && acted) mutedIds.add(msg.id);
-      } catch (caught) {
-        const err = toAppError(caught);
-        console.error(`inboxRules: action ${action.type} failed for msg ${msg.id}:`, err.message);
-      }
-    };
-
-    const flushDeferredDestinations = async () => {
-      while (deferredDestinations.length) {
-        const next = deferredDestinations.shift();
-        if (!next) continue;
-        const { action, ruleId } = next;
-        if (removedIds.has(msg.id) || destinationBlockedIds.has(msg.id)) continue;
-        await executeNonForwardAction(action, ruleId, true);
-      }
-    };
-
-    for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
-      const rule = rules[ruleIndex];
-      let matches;
-      try {
-        matches = evaluateRule(rule, msg);
-      } catch (caught) {
-        const err = toAppError(caught);
-        console.error(`inboxRules: rule ${rule.id} evaluation error for msg ${msg.id}:`, err.message);
-        if (!forwardBarrierPassed && ruleIndex === lastForwardRuleIndex) {
-          forwardBarrierPassed = true;
-          await flushDeferredDestinations();
-        }
-        continue;
-      }
-      if (!matches) {
-        if (!forwardBarrierPassed && ruleIndex === lastForwardRuleIndex) {
-          forwardBarrierPassed = true;
-          await flushDeferredDestinations();
-        }
-        continue;
-      }
-
-      const actions = Array.isArray(rule.actions) ? rule.actions : [];
-
-      // Forward first within the matching rule. A failed attempt does not stop
-      // independent forwards or non-destination actions, but it permanently
-      // blocks relocation of this source for the remainder of the batch.
-      for (const action of actions.filter(action => action.type === 'forward')) {
-        try {
-          if (options.beforeAction && !await options.beforeAction({ messageId: msg.id, ruleId: rule.id, actionType: action.type })) continue;
-          await applyAction(
-            action,
-            msg,
-            account,
-            mailActions,
-            rule.id,
-            resolverCache
-          );
-        } catch {
-          destinationBlockedIds.add(msg.id);
-          console.error('inboxRules: forward action failed; destination actions suppressed');
-        }
-      }
-
-      // Once no later rule can run a forward, release destinations queued by
-      // higher-priority rules before continuing this rule's ordinary actions.
-      // A matching stop_processing rule also makes all later rules unreachable.
-      if (
-        !forwardBarrierPassed &&
-        (ruleIndex === lastForwardRuleIndex || rule.stop_processing)
-      ) {
-        forwardBarrierPassed = true;
-        await flushDeferredDestinations();
-      }
-
-      let destSeen = false;
-      for (const action of actions.filter(action => action.type !== 'forward')) {
-        const isDest = action.type === 'move' || action.type === 'archive' || action.type === 'delete';
-        if (isDest && destSeen) continue;
-        // Skip destination actions for already-relocated messages — the source UID no
-        // longer exists in its original folder. Non-destination actions (mark_read, star)
-        // are allowed to continue: they use msg.id for the DB update and msg.folder/uid
-        // is kept current after each move so setFlag and adjustFolderCounts target the
-        // correct destination folder.
-        if (isDest && removedIds.has(msg.id)) continue;
-        if (isDest && destinationBlockedIds.has(msg.id)) continue;
-        if (isDest) destSeen = true;
-        if (isDest && !forwardBarrierPassed) {
-          deferredDestinations.push({ action, ruleId: rule.id });
-          continue;
-        }
-        await executeNonForwardAction(action, rule.id, isDest);
-      }
-
-      if (rule.stop_processing) break;
-    }
-
-    await flushDeferredDestinations();
-  }
+  const { removedIds, mutedIds } = await runRuleBatch({
+    messages, rules, account, mailActions, options, resolverCache, lastForwardRuleIndex,
+  });
 
   return {
-    remaining: remaining.filter(m => !removedIds.has(m.id)),
+    remaining: messages.filter(m => !removedIds.has(m.id)),
     mutedIds,
   };
+}
+
+/**
+ * One provider action a rule batch can coalesce with the same action on other messages.
+ *
+ * The rule walk yields these instead of awaiting them, so a page of 500 matching
+ * messages becomes one MOVE per destination and one flag batch instead of 500 of
+ * each. The runner resumes a message only after its yielded action completed, which
+ * keeps every later rule's view of the message (folder, uid, isRead) identical to the
+ * old one-message-at-a-time loop.
+ */
+type RuleBatchOp =
+  | { kind: 'flag'; msg: RuleMessage; ruleId: string; actionType: 'mark_read' | 'star'; flag: string; value: boolean }
+  | { kind: 'move'; msg: RuleMessage; ruleId: string; actionType: 'move' | 'archive' | 'delete'; sourceFolder: string; sourceUid: number | string; destination: string; allMail: boolean }
+  | { kind: 'expunge'; msg: RuleMessage; ruleId: string; folder: string; uid: number | string };
+
+/** State shared by one message's rule walk and the batch runner executing its actions. */
+interface RuleRunContext {
+  msg: RuleMessage;
+  rules: InboxRuleRow[];
+  account: RuleAccount;
+  mailActions: MailActionPort;
+  options: { beforeAction?: (input: { messageId: string; ruleId: string; actionType: string | undefined }) => Promise<boolean> };
+  resolverCache: ResolverCache;
+  removedIds: Set<string>;
+  destinationBlockedIds: Set<string>;
+  mutedIds: Set<string>;
+  lastForwardRuleIndex: number;
+}
+
+/** One message's rule walk, as a generator yielding the provider actions to batch. */
+async function* runMessageRules(ctx: RuleRunContext): AsyncGenerator<RuleBatchOp> {
+  const { msg, rules, account, mailActions, options, resolverCache, removedIds, destinationBlockedIds, lastForwardRuleIndex } = ctx;
+  const deferredDestinations: Array<{ action: RuleAction; ruleId: string }> = [];
+  let forwardBarrierPassed = lastForwardRuleIndex === -1;
+
+  async function* executeNonForwardAction(action: RuleAction, ruleId: string): AsyncGenerator<RuleBatchOp> {
+    try {
+      if (options.beforeAction && !await options.beforeAction({ messageId: msg.id, ruleId, actionType: action.type })) return;
+      switch (action.type) {
+        case 'mark_read':
+          yield { kind: 'flag', msg, ruleId, actionType: 'mark_read', flag: '\\Seen', value: true };
+          return;
+        case 'star':
+          yield { kind: 'flag', msg, ruleId, actionType: 'star', flag: '\\Flagged', value: true };
+          return;
+        case 'move': {
+          const destination = action.value;
+          if (!destination) return;
+          yield { kind: 'move', msg, ruleId, actionType: 'move', sourceFolder: msg.folder, sourceUid: msg.uid, destination, allMail: false };
+          return;
+        }
+        case 'archive': {
+          if (!resolverCache._archiveResolved) {
+            resolverCache._archiveResolved = true;
+            resolverCache.archiveFolder = await resolveArchiveFolder(account.id, account.folder_mappings);
+            // Gmail's All Mail (special_use '\All') is excluded from sync/backfill and the
+            // relocate guard (actions.js) — see mailUtils.js resolveArchiveFolder/isAllMailFolder.
+            resolverCache.archiveIsAllMail = resolverCache.archiveFolder
+              ? await isAllMailFolder(account.id, resolverCache.archiveFolder)
+              : false;
+          }
+          const destination = resolverCache.archiveFolder;
+          if (!destination) return;
+          yield { kind: 'move', msg, ruleId, actionType: 'archive', sourceFolder: msg.folder, sourceUid: msg.uid, destination, allMail: resolverCache.archiveIsAllMail === true };
+          return;
+        }
+        case 'delete': {
+          if (!resolverCache._trashResolved) {
+            resolverCache._trashResolved = true;
+            [resolverCache.trashFolder, resolverCache.allTrashPaths] = await Promise.all([
+              resolveTrashFolder(account.id, account.folder_mappings),
+              resolveAllTrashPaths(account.id, account.folder_mappings),
+            ]);
+          }
+          const strategy = getDeleteStrategy(msg.folder, resolverCache.trashFolder, resolverCache.allTrashPaths);
+          if (strategy.action === 'no_trash') return;
+          if (strategy.action === 'move' && typeof strategy.destination === 'string') {
+            yield { kind: 'move', msg, ruleId, actionType: 'delete', sourceFolder: msg.folder, sourceUid: msg.uid, destination: strategy.destination, allMail: false };
+          } else if (strategy.action === 'expunge') {
+            yield { kind: 'expunge', msg, ruleId, folder: msg.folder, uid: msg.uid };
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    } catch (caught) {
+      const err = toAppError(caught);
+      console.error(`inboxRules: action ${action.type} failed for msg ${msg.id}:`, err.message);
+    }
+  }
+
+  async function* flushDeferredDestinations(): AsyncGenerator<RuleBatchOp> {
+    while (deferredDestinations.length) {
+      const next = deferredDestinations.shift();
+      if (!next) continue;
+      if (removedIds.has(msg.id) || destinationBlockedIds.has(msg.id)) continue;
+      yield* executeNonForwardAction(next.action, next.ruleId);
+    }
+  }
+
+  for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
+    const rule = rules[ruleIndex]!;
+    let matches;
+    try {
+      matches = evaluateRule(rule, msg);
+    } catch (caught) {
+      const err = toAppError(caught);
+      console.error(`inboxRules: rule ${rule.id} evaluation error for msg ${msg.id}:`, err.message);
+      if (!forwardBarrierPassed && ruleIndex === lastForwardRuleIndex) {
+        forwardBarrierPassed = true;
+        yield* flushDeferredDestinations();
+      }
+      continue;
+    }
+    if (!matches) {
+      if (!forwardBarrierPassed && ruleIndex === lastForwardRuleIndex) {
+        forwardBarrierPassed = true;
+        yield* flushDeferredDestinations();
+      }
+      continue;
+    }
+
+    const actions = Array.isArray(rule.actions) ? rule.actions : [];
+
+    // Forward first within the matching rule. A failed attempt does not stop
+    // independent forwards or non-destination actions, but it permanently
+    // blocks relocation of this source for the remainder of the batch.
+    for (const action of actions.filter(action => action.type === 'forward')) {
+      try {
+        if (options.beforeAction && !await options.beforeAction({ messageId: msg.id, ruleId: rule.id, actionType: action.type })) continue;
+        await applyAction(action, msg, account, mailActions, rule.id);
+      } catch {
+        destinationBlockedIds.add(msg.id);
+        console.error('inboxRules: forward action failed; destination actions suppressed');
+      }
+    }
+
+    // Once no later rule can run a forward, release destinations queued by
+    // higher-priority rules before continuing this rule's ordinary actions.
+    // A matching stop_processing rule also makes all later rules unreachable.
+    if (!forwardBarrierPassed && (ruleIndex === lastForwardRuleIndex || rule.stop_processing)) {
+      forwardBarrierPassed = true;
+      yield* flushDeferredDestinations();
+    }
+
+    let destSeen = false;
+    for (const action of actions.filter(action => action.type !== 'forward')) {
+      const isDest = action.type === 'move' || action.type === 'archive' || action.type === 'delete';
+      if (isDest && destSeen) continue;
+      // Skip destination actions for already-relocated messages — the source UID no
+      // longer exists in its original folder. Non-destination actions (mark_read, star)
+      // are allowed to continue: they use msg.id for the DB update and msg.folder/uid
+      // is kept current after each move so setFlag and adjustFolderCounts target the
+      // correct destination folder.
+      if (isDest && removedIds.has(msg.id)) continue;
+      if (isDest && destinationBlockedIds.has(msg.id)) continue;
+      if (isDest) destSeen = true;
+      if (isDest && !forwardBarrierPassed) {
+        deferredDestinations.push({ action, ruleId: rule.id });
+        continue;
+      }
+      yield* executeNonForwardAction(action, rule.id);
+    }
+
+    if (rule.stop_processing) break;
+  }
+
+  yield* flushDeferredDestinations();
+}
+
+type FlagOp = Extract<RuleBatchOp, { kind: 'flag' }>;
+type MoveOp = Extract<RuleBatchOp, { kind: 'move' }>;
+type ExpungeOp = Extract<RuleBatchOp, { kind: 'expunge' }>;
+
+/** Run a page of messages together, one rule step per message per round. */
+async function runRuleBatch(input: {
+  messages: RuleMessage[];
+  rules: InboxRuleRow[];
+  account: RuleAccount;
+  mailActions: MailActionPort;
+  options: { beforeAction?: (value: { messageId: string; ruleId: string; actionType: string | undefined }) => Promise<boolean> };
+  resolverCache: ResolverCache;
+  lastForwardRuleIndex: number;
+}): Promise<{ removedIds: Set<string>; mutedIds: Set<string> }> {
+  const removedIds = new Set<string>();
+  const destinationBlockedIds = new Set<string>();
+  const mutedIds = new Set<string>();
+  const runs = input.messages.map(msg => runMessageRules({
+    msg, rules: input.rules, account: input.account, mailActions: input.mailActions, options: input.options,
+    resolverCache: input.resolverCache, removedIds, destinationBlockedIds, mutedIds,
+    lastForwardRuleIndex: input.lastForwardRuleIndex,
+  }));
+  const active = new Set(runs.keys());
+  while (active.size) {
+    const ops: RuleBatchOp[] = [];
+    for (const index of [...active]) {
+      const step = await runs[index]!.next();
+      if (step.done) active.delete(index);
+      else ops.push(step.value);
+    }
+    await executeRuleBatch(ops, input.account, input.mailActions, { removedIds, mutedIds });
+  }
+  return { removedIds, mutedIds };
+}
+
+/** Execute one round of yielded actions, coalescing equal provider operations. */
+async function executeRuleBatch(ops: RuleBatchOp[], account: RuleAccount, mailActions: MailActionPort, state: { removedIds: Set<string>; mutedIds: Set<string> }): Promise<void> {
+  if (!ops.length) return;
+  const flagGroups = new Map<string, FlagOp[]>();
+  const moveGroups = new Map<string, MoveOp[]>();
+  const expunges: ExpungeOp[] = [];
+  for (const op of ops) {
+    if (op.kind === 'flag') {
+      const key = `${op.flag}\u0000${op.value}`;
+      const group = flagGroups.get(key);
+      if (group) group.push(op); else flagGroups.set(key, [op]);
+    } else if (op.kind === 'move') {
+      const key = `${op.sourceFolder}\u0000${op.destination}`;
+      const group = moveGroups.get(key);
+      if (group) group.push(op); else moveGroups.set(key, [op]);
+    } else {
+      expunges.push(op);
+    }
+  }
+  const tasks = [
+    ...[...flagGroups.values()].map(group => () => runFlagGroup(group, account, mailActions, state)),
+    ...[...moveGroups.values()].map(group => () => runMoveGroup(group, account, mailActions, state)),
+  ];
+  await mapWithConcurrency(tasks, 3, task => task());
+  for (const op of expunges) await runExpungeOp(op, account, mailActions, state);
+}
+
+async function runFlagGroup(group: FlagOp[], account: RuleAccount, mailActions: MailActionPort, state: { mutedIds: Set<string> }): Promise<void> {
+  const apply = (op: FlagOp, confirmed: boolean) => {
+    if (!confirmed || op.actionType !== 'mark_read') return;
+    // mark_read: add to mutedIds so caller suppresses sound/push.
+    // star: intentionally NOT muted — a star-only rule should still alert.
+    op.msg.isRead = true;
+    op.msg.is_read = true;
+    state.mutedIds.add(op.msg.id);
+  };
+  if (group.length === 1) {
+    const op = group[0]!;
+    try {
+      const result = await pushProviderMessageFlag({ manager: mailActions, userId: account.user_id, accountId: account.id,
+        account, messageId: op.msg.id, uid: op.msg.uid, folder: op.msg.folder, flag: op.flag, value: op.value });
+      apply(op, result.status === 'confirmed');
+    } catch (caught) {
+      console.error(`inboxRules: action ${op.actionType} failed for msg ${op.msg.id}:`, toAppError(caught).message);
+    }
+    return;
+  }
+  try {
+    const outcomes = await pushProviderMessageFlags(
+      group.map(op => ({ userId: account.user_id, accountId: account.id, messageId: op.msg.id, flag: op.flag, value: op.value })),
+      { manager: mailActions },
+    );
+    const byId = new Map(outcomes.map(outcome => [outcome.id, outcome]));
+    for (const op of group) apply(op, byId.get(op.msg.id)?.status === 'confirmed');
+  } catch (caught) {
+    const message = toAppError(caught).message;
+    for (const op of group) console.error(`inboxRules: action ${op.actionType} failed for msg ${op.msg.id}:`, message);
+  }
+}
+
+async function runMoveGroup(group: MoveOp[], account: RuleAccount, mailActions: MailActionPort, state: { removedIds: Set<string> }): Promise<void> {
+  const sourceFolder = group[0]!.sourceFolder;
+  const destination = group[0]!.destination;
+  // The same physical message can appear twice in a page (a legacy alias and its
+  // canonical row). The old sequential loop moved the first and failed the second;
+  // keep that: only the first row adopts the destination UID.
+  const seenUids = new Set<string>();
+  const requested = new Map<string, number | string>();
+  for (const op of group) {
+    const key = String(op.sourceUid);
+    if (seenUids.has(key)) continue;
+    seenUids.add(key);
+    requested.set(key, op.sourceUid);
+  }
+  for (const op of group) mailActions._guardMoveUid(account.id, sourceFolder, op.sourceUid);
+  try {
+    let result: Awaited<ReturnType<MailActionPort['bulkMoveMessages']>>;
+    try {
+      result = await mailActions.bulkMoveMessages(account, [...requested.values()], sourceFolder, destination);
+    } catch (caught) {
+      const message = toAppError(caught).message;
+      for (const op of group) console.error(`inboxRules: action ${op.actionType} failed for msg ${op.msg.id}:`, message);
+      return;
+    }
+    const failed = new Set((result.failed ?? []).map(String));
+    const adopted = new Set<string>();
+    for (const op of group) {
+      const key = String(op.sourceUid);
+      if (failed.has(key) || adopted.has(key)) {
+        console.error(`inboxRules: action ${op.actionType} failed for msg ${op.msg.id}: IMAP move to ${destination} failed for uid ${op.sourceUid}`);
+        continue;
+      }
+      adopted.add(key);
+      try {
+        const newUid = result.uidMap?.get(Number(op.sourceUid));
+        const wasUnread = !(op.msg.isRead ?? op.msg.is_read);
+        if (op.allMail) {
+          // No sync loop maintains a messages row filed under All Mail — the message
+          // vanishes from our view instead of getting re-homed there.
+          await query('DELETE FROM messages WHERE id = $1', [op.msg.id]);
+          adjustFolderCounts(account.id, sourceFolder, -1, wasUnread ? -1 : 0);
+        } else if (newUid) {
+          // Update UID alongside folder: IMAP MOVE assigns a new destination UID, and a
+          // stale source UID would be treated as an orphan by reconcileDeletes.
+          await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [destination, newUid, op.msg.id]);
+          adjustFolderCounts(account.id, sourceFolder, -1, wasUnread ? -1 : 0);
+          adjustFolderCounts(account.id, destination, 1, wasUnread ? 1 : 0);
+          op.msg.folder = destination;
+          op.msg.uid = newUid;
+        } else {
+          // Non-UIDPLUS server: guard the stale source UID in the destination until the
+          // next sync corrects it, exactly as the single-message path did.
+          mailActions._guardMoveUid(account.id, destination, op.sourceUid);
+          await query('UPDATE messages SET folder = $1 WHERE id = $2', [destination, op.msg.id]);
+          setTimeout(() => mailActions._unguardMoveUid(account.id, destination, op.sourceUid), 10_000);
+          adjustFolderCounts(account.id, sourceFolder, -1, wasUnread ? -1 : 0);
+          adjustFolderCounts(account.id, destination, 1, wasUnread ? 1 : 0);
+          op.msg.folder = destination;
+        }
+        state.removedIds.add(op.msg.id);
+      } catch (caught) {
+        // One row's projection failure is that message's failure; the move already
+        // happened for its siblings and a rejected batch would fail the whole ingest.
+        console.error(`inboxRules: action ${op.actionType} failed for msg ${op.msg.id}:`, toAppError(caught).message);
+      }
+    }
+  } finally {
+    for (const op of group) mailActions._unguardMoveUid(account.id, sourceFolder, op.sourceUid);
+  }
+}
+
+async function runExpungeOp(op: ExpungeOp, account: RuleAccount, mailActions: MailActionPort, state: { removedIds: Set<string> }): Promise<void> {
+  try {
+    await mailActions.setFlag(account, op.uid, op.folder, '\\Deleted', true);
+    await query('UPDATE messages SET is_deleted = true WHERE id = $1', [op.msg.id]);
+    const wasUnread = !(op.msg.isRead ?? op.msg.is_read);
+    adjustFolderCounts(account.id, op.folder, -1, wasUnread ? -1 : 0);
+    state.removedIds.add(op.msg.id);
+  } catch (caught) {
+    console.error(`inboxRules: action delete failed for msg ${op.msg.id}:`, toAppError(caught).message);
+  }
 }
 
 // Moves messages from blocked senders to trash before inbox rules run.
@@ -517,177 +765,23 @@ interface ResolverCache {
   allTrashPaths?: Set<string> | null;
 }
 
-async function applyAction(action: RuleAction, msg: RuleMessage, account: RuleAccount, mailActions: MailActionPort, ruleId: string, resolverCache: ResolverCache = {}) {
-  switch (action.type) {
-    case 'forward': {
-      // Load this path only when a forward action actually runs. ruleForwarder
-      // reaches SMTP/OAuth setup, which should not initialize for ordinary rule
-      // evaluation or route validation.
-      const { forwardRuleMessage } = await import('./ruleForwarder.js');
-      const recipient = action.value;
-      if (typeof recipient !== 'string') return false;
-      return forwardRuleMessage({
-        ruleId,
-        message: msg,
-        account,
-        imapManager: mailActions,
-        recipient,
-      });
-    }
-
-    case 'mark_read': {
-      const result = await pushProviderMessageFlag({
-        manager: mailActions, userId: account.user_id, accountId: account.id,
-        account, messageId: msg.id, uid: msg.uid, folder: msg.folder,
-        flag: '\\Seen', value: true,
-      });
-      if (result.status !== 'confirmed') return false;
-      // The durable writer owns local flags and folder recounting. Mirror only a
-      // confirmed result in this rule batch so a later move uses the right counts.
-      msg.isRead = true;
-      msg.is_read = true;
-      return true;
-    }
-
-    case 'star': {
-      const result = await pushProviderMessageFlag({
-        manager: mailActions, userId: account.user_id, accountId: account.id,
-        account, messageId: msg.id, uid: msg.uid, folder: msg.folder,
-        flag: '\\Flagged', value: true,
-      });
-      return result.status === 'confirmed';
-    }
-
-    case 'move': {
-      const destFolder = action.value;
-      if (!destFolder) return false;
-      // Save source coordinates before the move so the finally block can unguard the
-      // correct slot even after we update msg.folder/uid for subsequent rules.
-      const srcFolder = msg.folder;
-      const srcUid = msg.uid;
-      // Guard the source UID before the IMAP move so reconcileDeletes cannot delete
-      // the DB row if an EXPUNGE notification arrives while the move is in flight.
-      mailActions._guardMoveUid(account.id, srcFolder, srcUid);
-      try {
-        // IMAP first — if the server-side move fails (throws or returns failed UIDs),
-        // the error propagates to the caller so the DB is never updated. This prevents
-        // a DB/IMAP split where the DB shows the message in destFolder but IMAP still
-        // has it in INBOX, which caused the next sync to bounce the message back.
-        const moveResult = await mailActions.bulkMoveMessages(account, [srcUid], srcFolder, destFolder);
-        if (moveResult.failed?.length) throw new Error(`IMAP move to ${destFolder} failed for uid ${srcUid}`);
-        // Update UID alongside folder. The IMAP MOVE assigns the message a new UID in
-        // the destination folder. Without this, reconcileDeletes fires ~1.5 s later
-        // (triggered by the EXPUNGE IDLE event), sees the old source UID absent from
-        // the destination's server UID set, and deletes the DB row — silently losing
-        // the message.
-        const newUid = moveResult.uidMap?.get(Number(srcUid));
-        if (newUid) {
-          await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [destFolder, newUid, msg.id]);
-        } else {
-          // Non-UIDPLUS server: DB will hold the stale source UID in the destination
-          // folder until the next sync corrects it. Guard the stale UID in the
-          // destination so reconcileDeletes does not treat it as an orphan in the
-          // meantime. The guard auto-expires after 10 s — well beyond the 1.5 s
-          // EXPUNGE debounce; a regular sync (~60 s) will update the UID before the
-          // next periodic reconcile (every 10 sync ticks, ~10 min).
-          mailActions._guardMoveUid(account.id, destFolder, srcUid);
-          await query('UPDATE messages SET folder = $1 WHERE id = $2', [destFolder, msg.id]);
-          setTimeout(() => mailActions._unguardMoveUid(account.id, destFolder, srcUid), 10_000);
-        }
-        const wasUnread = !(msg.isRead ?? msg.is_read);
-        adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
-        adjustFolderCounts(account.id, destFolder, 1, wasUnread ? 1 : 0);
-        // Update the in-memory msg so subsequent non-destination actions in later rules
-        // (e.g. mark_read) target the correct destination folder and uid rather than
-        // the now-stale INBOX values.
-        msg.folder = destFolder;
-        msg.uid = newUid || srcUid;
-      } finally {
-        mailActions._unguardMoveUid(account.id, srcFolder, srcUid);
-      }
-      return true;
-    }
-
-    case 'archive': {
-      if (!resolverCache._archiveResolved) {
-        resolverCache._archiveResolved = true;
-        resolverCache.archiveFolder = await resolveArchiveFolder(account.id, account.folder_mappings);
-        // Gmail's All Mail (special_use '\All') is excluded from sync/backfill and the
-        // relocate guard (actions.js) — see mailUtils.js resolveArchiveFolder/isAllMailFolder.
-        resolverCache.archiveIsAllMail = resolverCache.archiveFolder
-          ? await isAllMailFolder(account.id, resolverCache.archiveFolder)
-          : false;
-      }
-      const archiveFolder = resolverCache.archiveFolder;
-      if (!archiveFolder) return false;
-      const srcFolder = msg.folder;
-      const srcUid = msg.uid;
-      mailActions._guardMoveUid(account.id, srcFolder, srcUid);
-      try {
-        const archiveResult = await mailActions.bulkMoveMessages(account, [srcUid], srcFolder, archiveFolder);
-        if (archiveResult.failed?.length) throw new Error(`IMAP archive failed for uid ${srcUid}`);
-        const newArchiveUid = archiveResult.uidMap?.get(Number(srcUid));
-        const wasUnread = !(msg.isRead ?? msg.is_read);
-        if (resolverCache.archiveIsAllMail) {
-          // No sync loop maintains a messages row filed under All Mail — the message
-          // vanishes from our view instead of getting re-homed there (see mail.js bulk-archive).
-          await query('DELETE FROM messages WHERE id = $1', [msg.id]);
-        } else if (newArchiveUid) {
-          await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [archiveFolder, newArchiveUid, msg.id]);
-        } else {
-          mailActions._guardMoveUid(account.id, archiveFolder, srcUid);
-          await query('UPDATE messages SET folder = $1 WHERE id = $2', [archiveFolder, msg.id]);
-          setTimeout(() => mailActions._unguardMoveUid(account.id, archiveFolder, srcUid), 10_000);
-        }
-        adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
-        if (!resolverCache.archiveIsAllMail) adjustFolderCounts(account.id, archiveFolder, 1, wasUnread ? 1 : 0);
-        msg.folder = archiveFolder;
-        msg.uid = newArchiveUid || srcUid;
-      } finally {
-        mailActions._unguardMoveUid(account.id, srcFolder, srcUid);
-      }
-      return true;
-    }
-
-    case 'delete': {
-      if (!resolverCache._trashResolved) {
-        resolverCache._trashResolved = true;
-        [resolverCache.trashFolder, resolverCache.allTrashPaths] = await Promise.all([
-          resolveTrashFolder(account.id, account.folder_mappings),
-          resolveAllTrashPaths(account.id, account.folder_mappings),
-        ]);
-      }
-      const trashFolder = resolverCache.trashFolder;
-      const allTrashPaths = resolverCache.allTrashPaths;
-      const strategy = getDeleteStrategy(msg.folder, trashFolder, allTrashPaths);
-      if (strategy.action === 'no_trash') return false;
-      if (strategy.action === 'move' && typeof strategy.destination === 'string') {
-        const destFolder = strategy.destination;
-        mailActions._guardMoveUid(account.id, msg.folder, msg.uid);
-        try {
-          const deleteResult = await mailActions.bulkMoveMessages(account, [msg.uid], msg.folder, destFolder);
-          if (deleteResult.failed?.length) throw new Error(`IMAP delete-move failed for uid ${msg.uid}`);
-          const newDeleteUid = deleteResult.uidMap?.get(Number(msg.uid));
-          if (newDeleteUid) {
-            await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [destFolder, newDeleteUid, msg.id]);
-          } else {
-            mailActions._guardMoveUid(account.id, destFolder, msg.uid);
-            await query('UPDATE messages SET folder = $1 WHERE id = $2', [destFolder, msg.id]);
-            setTimeout(() => mailActions._unguardMoveUid(account.id, destFolder, msg.uid), 10_000);
-          }
-          const wasUnread = !(msg.isRead ?? msg.is_read);
-          adjustFolderCounts(account.id, msg.folder, -1, wasUnread ? -1 : 0);
-          adjustFolderCounts(account.id, destFolder, 1, wasUnread ? 1 : 0);
-        } finally {
-          mailActions._unguardMoveUid(account.id, msg.folder, msg.uid);
-        }
-      } else if (strategy.action === 'expunge') {
-        await mailActions.setFlag(account, msg.uid, msg.folder, '\\Deleted', true);
-        await query('UPDATE messages SET is_deleted = true WHERE id = $1', [msg.id]);
-        const wasUnread = !(msg.isRead ?? msg.is_read);
-        adjustFolderCounts(account.id, msg.folder, -1, wasUnread ? -1 : 0);
-      }
-      return true;
-    }
-  }
+/**
+ * Run a forward action. It stays inline (not batched): it sends mail through
+ * SMTP and its failure has to block later destination actions for this source.
+ */
+async function applyAction(action: RuleAction, msg: RuleMessage, account: RuleAccount, mailActions: MailActionPort, ruleId: string) {
+  if (action.type !== 'forward') return false;
+  // Load this path only when a forward action actually runs. ruleForwarder
+  // reaches SMTP/OAuth setup, which should not initialize for ordinary rule
+  // evaluation or route validation.
+  const { forwardRuleMessage } = await import('./ruleForwarder.js');
+  const recipient = action.value;
+  if (typeof recipient !== 'string') return false;
+  return forwardRuleMessage({
+    ruleId,
+    message: msg,
+    account,
+    imapManager: mailActions,
+    recipient,
+  });
 }

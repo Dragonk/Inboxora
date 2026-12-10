@@ -1,13 +1,27 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, it, expect, vi } from 'vitest';
 
 vi.mock('../services/db.js', () => ({ query: vi.fn() }));
-vi.mock('../middleware/auth.js', () => ({ requireAuth: vi.fn() }));
+vi.mock('../middleware/auth.js', () => ({
+  requireAuth: (req: { session?: { userId?: string } }, _res: unknown, next: () => void) => { req.session = { userId: 'user-1' }; next(); },
+}));
+vi.mock('../services/inboxRules.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/inboxRules.js')>()),
+  applyInboxRules: vi.fn(),
+}));
 
-import {
+import express from 'express';
+import rulesRoutes, {
   normalizeActions,
   validateActions,
   validateConditions,
 } from './rules.js';
+import { query as __mock_query } from '../services/db.js';
+import { applyInboxRules as __mock_applyInboxRules } from '../services/inboxRules.js';
+import type { Server } from 'node:http';
+import { listeningPort } from '../test/net.js';
+
+const query = vi.mocked(__mock_query);
+const applyInboxRules = vi.mocked(__mock_applyInboxRules);
 
 describe('validateConditions', () => {
   it('returns null for a well-formed condition', () => {
@@ -154,5 +168,58 @@ describe('forward actions', () => {
     ])).toEqual([
       { type: 'forward', value: 'first@example.com' },
     ]);
+  });
+});
+
+describe('POST /rules/run', () => {
+  const ACCOUNT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const broadcast = vi.fn();
+  let server: Server;
+  let base = '';
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json());
+    app.set('imapManager', { broadcast });
+    app.use('/api/rules', rulesRoutes);
+    await new Promise<void>(resolve => { server = app.listen(0, () => resolve()); });
+    base = `http://127.0.0.1:${listeningPort(server)}`;
+  });
+  afterAll(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+  beforeEach(() => {
+    query.mockReset();
+    broadcast.mockReset();
+    applyInboxRules.mockReset();
+  });
+
+  it('answers 202 with a job id and reports progress over the socket', async () => {
+    let sentPage = false;
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2')) return { rows: [{ id: ACCOUNT_ID }] };
+      if (sql.includes('SELECT COUNT(*) AS cnt FROM inbox_rules')) return { rows: [{ cnt: '1' }] };
+      if (sql.includes('SELECT * FROM email_accounts WHERE id = $1')) return { rows: [{ id: ACCOUNT_ID, user_id: 'user-1' }] };
+      if (sql.includes('FROM messages')) {
+        if (sentPage) return { rows: [] };
+        sentPage = true;
+        return { rows: [{ id: '11111111-1111-4111-8111-111111111111', uid: 1, folder: 'INBOX', from_email: 'a@example.com', from_name: 'A', to_addresses: [], subject: 's', has_attachments: false, is_read: false }] };
+      }
+      return { rows: [] };
+    });
+    applyInboxRules.mockResolvedValue({ remaining: [], mutedIds: new Set() });
+
+    const response = await fetch(`${base}/api/rules/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accountId: ACCOUNT_ID }),
+    });
+
+    expect(response.status).toBe(202);
+    const body = await response.json() as { jobId: string; accepted: boolean };
+    expect(body.accepted).toBe(true);
+    expect(body.jobId).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(broadcast).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'rules_run_progress', jobId: body.jobId, processed: 1, matched: 1, state: 'completed' }),
+        'user-1',
+      );
+    });
   });
 });

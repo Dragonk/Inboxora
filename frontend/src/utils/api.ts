@@ -390,6 +390,10 @@ export const api = {
   // INBOX. No automatic classification runs here yet.
   markSpam: (id: string) => request('POST', `/mail/messages/${id}/spam`),
   markHam:  (id: string) => request('POST', `/mail/messages/${id}/ham`),
+  // One request for a selection: the server bounds the moves and commits all
+  // training rows in one transaction. `failed` is per message.
+  bulkMarkSpam: (ids: string[]) => request('POST', '/mail/messages/bulk-spam', { ids }),
+  bulkMarkHam:  (ids: string[]) => request('POST', '/mail/messages/bulk-ham', { ids }),
 
   getMessageHeaders: (id: string) => request('GET', `/mail/messages/${id}/headers`),
   snoozeMessage: (id: string, until: unknown) => request('POST', `/mail/messages/${id}/snooze`, { until }),

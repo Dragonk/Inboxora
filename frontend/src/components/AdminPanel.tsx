@@ -6830,6 +6830,12 @@ function RulesTab() {
     setRunError('');
     try {
       const result = await api.runRules();
+      if (result?.jobId) {
+        // The run is a background job: show the counters it will fill in over the
+        // WebSocket instead of pretending the request did the work.
+        setRunResult({ jobId: result.jobId, processed: 0, matched: 0 });
+        return;
+      }
       setRunResult(result);
       // Rules may have moved messages between folders; tell the message list to re-run
       // any active search and refresh the folder view so affected messages leave stale
@@ -6841,6 +6847,19 @@ function RulesTab() {
       setRunningRules(false);
     }
   }
+
+  // The rule run reports its counters over the WebSocket while it works through
+  // the mailbox; the terminal event also refreshes the list (useWebSocket).
+  useEffect(() => {
+    const onProgress = (event: Event) => {
+      const detail = (event as CustomEvent<{ processed?: number; matched?: number; state?: string; error?: string }>).detail;
+      if (!detail) return;
+      setRunResult({ processed: detail.processed ?? 0, matched: detail.matched ?? 0 });
+      if (detail.state === 'failed') setRunError(detail.error || t('admin.rules.runError'));
+    };
+    window.addEventListener('inboxora:rules-run-progress', onProgress);
+    return () => window.removeEventListener('inboxora:rules-run-progress', onProgress);
+  }, [t]);
 
   useEffect(() => {
     api.getRules()

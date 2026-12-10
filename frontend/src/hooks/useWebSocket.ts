@@ -72,6 +72,7 @@ type WsIncomingMessage =
   | { type: 'folder_updated'; accountId: string; folder: string }
   | { type: 'sync_complete'; accountId: string | null }
   | { type: 'folder_emptied'; accountId: string; folder: string; ok: boolean }
+  | { type: 'rules_run_progress'; jobId: string; processed: number; matched: number; state: 'running' | 'completed' | 'failed'; error?: string }
   | { type: 'snooze_wakeup'; accountId: string }
   | { type: 'flags_synced'; accountId: string }
   | { type: 'message_flags'; accountId?: string; changes?: WsMessageFlagChange[] };
@@ -113,6 +114,7 @@ function isCoreMessageType(value: string): value is CoreMessageType {
     || value === 'folders_synced' || value === 'account_error' || value === 'backfill_all_start'
     || value === 'backfill_progress' || value === 'backfill_complete' || value === 'backfill_all_complete'
     || value === 'folder_updated' || value === 'sync_complete' || value === 'folder_emptied'
+    || value === 'rules_run_progress'
     || value === 'snooze_wakeup' || value === 'flags_synced' || value === 'message_flags';
 }
 
@@ -135,6 +137,8 @@ function isWsIncomingMessage(value: unknown): value is WsIncomingMessage {
     case 'folder_updated': return typeof value.accountId === 'string' && typeof value.folder === 'string';
     case 'sync_complete': return typeof value.accountId === 'string' || value.accountId === null;
     case 'folder_emptied': return typeof value.accountId === 'string' && typeof value.folder === 'string' && typeof value.ok === 'boolean';
+    case 'rules_run_progress': return typeof value.jobId === 'string' && typeof value.processed === 'number' && typeof value.matched === 'number'
+      && (value.state === 'running' || value.state === 'completed' || value.state === 'failed') && isOptionalString(value.error);
     case 'message_flags': return isOptionalString(value.accountId) && (value.changes === undefined || (Array.isArray(value.changes) && value.changes.every(isWsMessageFlagChange)));
     default: return false;
   }
@@ -331,6 +335,13 @@ export function useWebSocket() {
       case 'folder_emptied': {
         addNotification({ title: data.ok ? i18n.t('sidebar.emptied') : i18n.t('sidebar.emptyFailed') });
         requestMailRefresh(data.accountId);
+        break;
+      }
+      case 'rules_run_progress': {
+        // The rule run is a background job now; the admin panel listens for the
+        // counters and the message list refreshes once when it ends.
+        window.dispatchEvent(new CustomEvent('inboxora:rules-run-progress', { detail: data }));
+        if (data.state !== 'running') window.dispatchEvent(new Event('inboxora:rules-ran'));
         break;
       }
       case 'snooze_wakeup':

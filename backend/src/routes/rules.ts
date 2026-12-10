@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { randomUUID } from 'node:crypto';
 import type { EmailAccountRow } from '../services/imapManager.js';
 import { query } from '../services/db.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -159,8 +160,129 @@ router.get('/', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * A rule run over a whole INBOX is minutes of provider work, so the request only
+ * starts it. Progress and the terminal state go to the owner over WebSocket; the
+ * job stays queryable for a while afterwards so a client that missed one event
+ * can still read the final counters.
+ */
+interface RulesRunJob {
+  id: string;
+  userId: string;
+  processed: number;
+  matched: number;
+  state: 'running' | 'completed' | 'failed';
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+const rulesRunJobs = new Map<string, RulesRunJob>();
+const activeRulesRunByUser = new Map<string, string>();
+const RULES_RUN_RETENTION_MS = 10 * 60_000;
+
+/** The one WebSocket event a client needs: counters plus whether the run ended. */
+function rulesRunPayload(job: RulesRunJob) {
+  return {
+    type: 'rules_run_progress',
+    jobId: job.id,
+    processed: job.processed,
+    matched: job.matched,
+    state: job.state,
+    ...(job.error ? { error: job.error } : {}),
+  };
+}
+
+async function runRulesJob(job: RulesRunJob, accountIds: string[], imapMgr: import('../services/imapManager.js').ImapManager): Promise<void> {
+  try {
+    for (const acctId of accountIds) {
+      try {
+        const rulesCheck = await query<{ cnt: string }>(
+          'SELECT COUNT(*) AS cnt FROM inbox_rules WHERE user_id = $1 AND enabled = true AND (account_id IS NULL OR account_id = $2)',
+          [job.userId, acctId]
+        );
+        if (parseInt(rulesCheck.rows[0].cnt, 10) === 0) continue;
+
+        const acctResult = await query<EmailAccountRow>(
+          'SELECT * FROM email_accounts WHERE id = $1',
+          [acctId]
+        );
+        const account = acctResult.rows[0];
+        if (!account) continue;
+
+        const BATCH = 500;
+        let lastId: string | null = null;
+        while (true) {
+          const msgResult: { rows: RuleMessageRow[]; rowCount?: number } = await query<RuleMessageRow>(
+            `SELECT id, uid, folder, from_email, from_name, to_addresses, subject, has_attachments, is_read
+             FROM messages
+             WHERE account_id = $1 AND lower(folder) = 'inbox'
+               ${lastId ? 'AND id > $3' : ''}
+             ORDER BY id
+             LIMIT $2`,
+            lastId ? [acctId, BATCH, lastId] : [acctId, BATCH]
+          );
+          if (!msgResult.rows.length) break;
+
+          lastId = msgResult.rows[msgResult.rows.length - 1].id;
+
+          const messages = msgResult.rows.map(row => {
+            let toArr: Array<{ email: string; name: string }> = [];
+            try {
+              const raw: unknown = typeof row.to_addresses === 'string'
+                ? JSON.parse(row.to_addresses)
+                : row.to_addresses;
+              if (Array.isArray(raw)) {
+                toArr = raw.map((value: unknown) => normalizeRecipient(value));
+              }
+            } catch { /* malformed to_addresses — leave toArr empty */ }
+            return {
+              id: row.id,
+              uid: row.uid,
+              folder: row.folder,
+              fromEmail: row.from_email || '',
+              fromName: row.from_name || '',
+              to: toArr,
+              subject: row.subject || '',
+              hasAttachments: !!row.has_attachments,
+              isRead: !!row.is_read,
+              is_read: !!row.is_read,
+              parsedHeaders: {},
+            };
+          });
+
+          const before = messages.length;
+          const { remaining } = await applyInboxRules(messages, account, imapMgr);
+          job.processed += before;
+          job.matched += before - remaining.length;
+          imapMgr.broadcast(rulesRunPayload(job), job.userId);
+
+          if (msgResult.rows.length < BATCH) break;
+        }
+      } catch (caught) {
+        const err = toAppError(caught);
+        console.error(`POST /rules/run error for account ${acctId}:`, err.message);
+      }
+    }
+    job.state = 'completed';
+  } catch (caught) {
+    const err = toAppError(caught);
+    job.state = 'failed';
+    job.error = err.message;
+    console.error(`POST /rules/run job ${job.id} error:`, err.message);
+  } finally {
+    job.finishedAt = new Date().toISOString();
+    if (activeRulesRunByUser.get(job.userId) === job.id) activeRulesRunByUser.delete(job.userId);
+    imapMgr.broadcast(rulesRunPayload(job), job.userId);
+    const timer = setTimeout(() => rulesRunJobs.delete(job.id), RULES_RUN_RETENTION_MS);
+    timer.unref?.();
+  }
+}
+
 router.post('/run', async (req: Request, res: Response) => {
   const imapMgr = req.app.get('imapManager');
+  const userId = req.session.userId;
+  if (!userId) return res.status(401).json({ error: 'Not authenticated' });
   const { accountId } = req.body;
 
   let accountIds;
@@ -168,14 +290,14 @@ router.post('/run', async (req: Request, res: Response) => {
     if (accountId) {
       const owned = await query<{ id: string }>(
         'SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2',
-        [accountId, req.session.userId]
+        [accountId, userId]
       );
       if (!owned.rows.length) return res.status(404).json({ error: 'Account not found' });
       accountIds = [accountId];
     } else {
       const accts = await query<{ id: string }>(
         'SELECT id FROM email_accounts WHERE user_id = $1',
-        [req.session.userId]
+        [userId]
       );
       accountIds = accts.rows.map(r => r.id);
     }
@@ -185,79 +307,25 @@ router.post('/run', async (req: Request, res: Response) => {
     return res.status(500).json({ error: 'Failed to run rules' });
   }
 
-  let processed = 0;
-  let matched = 0;
+  // One run per user: a second click joins the running job instead of scanning
+  // the same INBOX twice (each run would race the other's moves).
+  const running = activeRulesRunByUser.get(userId);
+  if (running) return res.status(202).json({ jobId: running, alreadyRunning: true });
 
-  for (const acctId of accountIds) {
-    try {
-      const rulesCheck = await query<{ cnt: string }>(
-        'SELECT COUNT(*) AS cnt FROM inbox_rules WHERE user_id = $1 AND enabled = true AND (account_id IS NULL OR account_id = $2)',
-        [req.session.userId, acctId]
-      );
-      if (parseInt(rulesCheck.rows[0].cnt, 10) === 0) continue;
+  const job: RulesRunJob = {
+    id: randomUUID(), userId, processed: 0, matched: 0,
+    state: 'running', startedAt: new Date().toISOString(),
+  };
+  rulesRunJobs.set(job.id, job);
+  activeRulesRunByUser.set(userId, job.id);
+  res.status(202).json({ jobId: job.id, accepted: true });
+  void runRulesJob(job, accountIds, imapMgr);
+});
 
-      const acctResult = await query<EmailAccountRow>(
-        'SELECT * FROM email_accounts WHERE id = $1',
-        [acctId]
-      );
-      const account = acctResult.rows[0];
-      if (!account) continue;
-
-      const BATCH = 500;
-      let lastId: string | null = null;
-      while (true) {
-        const msgResult: { rows: RuleMessageRow[]; rowCount?: number } = await query<RuleMessageRow>(
-          `SELECT id, uid, folder, from_email, from_name, to_addresses, subject, has_attachments, is_read
-           FROM messages
-           WHERE account_id = $1 AND lower(folder) = 'inbox'
-             ${lastId ? 'AND id > $3' : ''}
-           ORDER BY id
-           LIMIT $2`,
-          lastId ? [acctId, BATCH, lastId] : [acctId, BATCH]
-        );
-        if (!msgResult.rows.length) break;
-
-        lastId = msgResult.rows[msgResult.rows.length - 1].id;
-
-        const messages = msgResult.rows.map(row => {
-          let toArr: Array<{ email: string; name: string }> = [];
-          try {
-            const raw: unknown = typeof row.to_addresses === 'string'
-              ? JSON.parse(row.to_addresses)
-              : row.to_addresses;
-            if (Array.isArray(raw)) {
-              toArr = raw.map((value: unknown) => normalizeRecipient(value));
-            }
-          } catch { /* malformed to_addresses — leave toArr empty */ }
-          return {
-            id: row.id,
-            uid: row.uid,
-            folder: row.folder,
-            fromEmail: row.from_email || '',
-            fromName: row.from_name || '',
-            to: toArr,
-            subject: row.subject || '',
-            hasAttachments: !!row.has_attachments,
-            isRead: !!row.is_read,
-            is_read: !!row.is_read,
-            parsedHeaders: {},
-          };
-        });
-
-        const before = messages.length;
-        const { remaining } = await applyInboxRules(messages, account, imapMgr);
-        processed += before;
-        matched += before - remaining.length;
-
-        if (msgResult.rows.length < BATCH) break;
-      }
-    } catch (caught) {
-      const err = toAppError(caught);
-      console.error(`POST /rules/run error for account ${acctId}:`, err.message);
-    }
-  }
-
-  res.json({ processed, matched });
+router.get('/run/:jobId', (req: Request, res: Response) => {
+  const job = rulesRunJobs.get(String(req.params.jobId));
+  if (!job || job.userId !== req.session.userId) return res.status(404).json({ error: 'Run not found' });
+  res.json(job);
 });
 
 router.post('/', async (req: Request, res: Response) => {

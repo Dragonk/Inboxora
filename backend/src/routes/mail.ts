@@ -5,6 +5,7 @@ import { listThreadMessages, ThreadAccountNotFoundError } from '../services/mail
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
 import { cachedMailCount, invalidateMailCounts } from '../services/mailCountCache.js';
+import { startEmptyFolderJob } from '../services/folderEmptyJobs.js';
 import { Router } from 'express';
 import type { UnifiedInboxAccount } from '../services/unifiedInbox.js';
 import type { Archiver, ArchiverOptions } from 'archiver';
@@ -114,7 +115,7 @@ import { safeFilename, attachmentDisposition } from '../utils/contentDisposition
 import { toAppError } from '../utils/errors.js';
 import { mapConcurrent } from '../utils/mapConcurrent.js';
 import { tokenize, extractFlagFeatures } from '../services/spamTokenizer.js';
-import { recordManualFeedback } from '../services/spamModelStore.js';
+import { recordManualFeedback, recordManualFeedbackBatch } from '../services/spamModelStore.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -975,43 +976,6 @@ router.get('/messages/:id/attachments/:part', async (req, res) => {
 
 
 
-/**
- * Empty a folder on Microsoft Graph.
- *
- * The IMAP path answers what "empty" means here, so this mirrors it rather than
- * inventing an answer: every message is **removed permanently** (the IMAP call is
- * `emptyFolder`, and the local rows are deleted afterwards), not moved to
- * deleted-items. Graph has no "empty this folder" call, so this is one DELETE per
- * message — bounded by the folder's size, and deliberately not attempted in
- * parallel so a large folder cannot open hundreds of requests at once.
- *
- * A refusal **throws**, which is what the caller's catch expects: the local cleanup
- * is then skipped, so a folder the provider only partly emptied does not appear
- * empty here. The next delta reconciles whatever did go.
- */
-async function emptyGraphFolder(userId: string, account: EmailAccountRow, path: string): Promise<void> {
-  if (!account.provider_connection_id) throw new Error('This account is not linked to a Microsoft connection');
-  const rows = await query<{ id: string; provider_message_id: string | null }>(
-    'SELECT id, provider_message_id FROM messages WHERE account_id = $1 AND folder = $2 AND provider_message_id IS NOT NULL',
-    [account.id, path],
-  );
-  // One connection-metadata read for the whole folder, not one per message.
-  const immutableIds = await immutableIdsEnabled(account.provider_connection_id);
-  let refused = 0;
-  for (const row of rows.rows) {
-    if (!row.provider_message_id) continue;
-    const removed = await deleteGraphMessagePermanently({
-      userId, accountId: account.id, connectionId: account.provider_connection_id,
-      config: microsoftConfigFromEnv(), immutableIds, resourceId: row.id, providerMessageId: row.provider_message_id,
-    });
-    if (!removed.deleted) {
-      refused += 1;
-      console.error(`empty-folder: Graph did not confirm the removal of ${row.id} (${removed.code ?? 'unknown'})`);
-    }
-  }
-  if (refused > 0) throw new Error(`Microsoft Graph did not confirm ${refused} of ${rows.rows.length} removals`);
-}
-
 /** Delete a folder on the provider, then remove Inboxora's copy of it. */
 async function deleteGraphFolder(
   userId: string,
@@ -1186,41 +1150,6 @@ async function deleteGmailLabelFolder(
   }
   await syncGmailMailLabelsForAccount({ userId, connectionId: account.provider_connection_id, accountId: account.id, config: api.config });
   return { ok: true };
-}
-
-/**
- * Empty a Gmail label folder.
- *
- * The IMAP path answers what "empty" means, so this mirrors it rather than
- * inventing one: every message filed under the label is **removed permanently**
- * (Gmail's `messages.delete`, which is what the Graph branch's `DELETE` is too),
- * not moved to Trash. Gmail has no "empty this label" call, so this is one DELETE
- * per message — bounded by the folder's size, and deliberately sequential so a
- * large folder cannot open hundreds of requests at once.
- *
- * A refusal **throws**, which is what the caller's catch expects: the local cleanup
- * is then skipped, so a folder the provider only partly emptied does not appear
- * empty here. The next sync reconciles whatever did go.
- */
-async function emptyGmailFolder(userId: string, account: EmailAccountRow, path: string): Promise<void> {
-  if (!account.provider_connection_id) throw new Error('This account is not linked to a Google connection');
-  const rows = await query<{ id: string; provider_message_id: string | null }>(
-    'SELECT id, provider_message_id FROM messages WHERE account_id = $1 AND folder = $2 AND provider_message_id IS NOT NULL',
-    [account.id, path],
-  );
-  let refused = 0;
-  for (const row of rows.rows) {
-    if (!row.provider_message_id) continue;
-    const removed = await deleteGmailMessagePermanently({
-      userId, accountId: account.id, connectionId: account.provider_connection_id,
-      config: googleConfigFromEnv(), resourceId: row.id, providerMessageId: row.provider_message_id,
-    });
-    if (!removed.deleted) {
-      refused += 1;
-      console.error(`empty-folder: Gmail did not confirm the removal of ${row.id} (${removed.code ?? 'unknown'})`);
-    }
-  }
-  if (refused > 0) throw new Error(`Gmail did not confirm ${refused} of ${rows.rows.length} removals`);
 }
 
 /**
@@ -2047,12 +1976,45 @@ router.post('/sync-folders', async (req, res) => {
   res.json({ ok: true });
 });
 
+// On-demand folder sync is a background sweep, and the client asks for it every
+// time an empty folder opens. Two clicks (or two devices) must not start two
+// sweeps of the same account, and re-opening a folder that just came back empty
+// must not sweep again immediately: the provider syncs whole accounts, so the
+// repeat would repeat the same expensive work for the same empty answer.
+const folderSyncInFlight = new Map<string, Promise<unknown>>();
+const folderSyncRecent = new Map<string, number>();
+const FOLDER_SYNC_NEGATIVE_MS = 60_000;
+const folderSyncKey = (accountId: string, folder: string) => `${accountId}\u0000${folder}`;
+
+function folderSyncRecentlyRan(accountId: string, folder: string): boolean {
+  const key = folderSyncKey(accountId, folder);
+  const at = folderSyncRecent.get(key);
+  if (at === undefined) return false;
+  if (Date.now() - at < FOLDER_SYNC_NEGATIVE_MS) return true;
+  folderSyncRecent.delete(key);
+  return false;
+}
+
+/** Own one background folder sync for its account and remember it for the negative cache. */
+function startFolderSync(accountId: string, folder: string, work: Promise<unknown>): void {
+  folderSyncInFlight.set(accountId, work);
+  void work.finally(() => {
+    if (folderSyncInFlight.get(accountId) === work) folderSyncInFlight.delete(accountId);
+    folderSyncRecent.set(folderSyncKey(accountId, folder), Date.now());
+    const cutoff = Date.now() - FOLDER_SYNC_NEGATIVE_MS;
+    for (const [key, at] of folderSyncRecent) if (at < cutoff) folderSyncRecent.delete(key);
+  }).catch(() => { /* the work logs its own failure */ });
+}
+
 // On-demand folder sync — called when the user navigates to a folder with no local messages
 router.post('/sync-folder', async (req, res) => {
   const { accountId, folder } = req.body;
   if (!accountId || !folder) return res.status(400).json({ error: 'accountId and folder required' });
   if (!UUID_RE.test(accountId)) return res.status(400).json({ error: 'Invalid account id' });
   if (!isValidFolderName(folder)) return res.status(400).json({ error: 'Invalid folder name' });
+
+  if (folderSyncRecentlyRan(accountId, folder)) return res.json({ ok: true, skipped: 'recent' });
+  if (folderSyncInFlight.has(accountId)) return res.json({ ok: true, skipped: 'in_flight' });
 
   // The account's own transport decides what "sync this folder" means. A native account has no IMAP
   // session to open — doing so would be the silent fallback its cutover replaced — so it is refreshed
@@ -2061,7 +2023,7 @@ router.post('/sync-folder', async (req, res) => {
   if (target.kind === 'refused') return res.status(target.status).json({ error: target.error });
   if (target.kind === 'graph' || target.kind === 'gmail') {
     const userId = sessionUserId(req);
-    void (async () => {
+    const work = (async () => {
       try {
         if (target.kind === 'graph') {
           await syncGraphMailFoldersForAccount({ userId, connectionId: target.connectionId, accountId, config: target.config });
@@ -2075,6 +2037,7 @@ router.post('/sync-folder', async (req, res) => {
         console.error('Provider folder sync error:', err instanceof Error ? err.message : err);
       }
     })();
+    startFolderSync(accountId, folder, work);
     return res.json({ ok: true, transport: target.kind === 'graph' ? 'microsoft_graph' : 'gmail_api' });
   }
 
@@ -2085,8 +2048,9 @@ router.post('/sync-folder', async (req, res) => {
   if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
 
   // Fire-and-forget — response returns immediately, WebSocket sync_complete notifies frontend
-  imapManager.syncFolderOnDemand(check.rows[0], folder)
+  const work = imapManager.syncFolderOnDemand(check.rows[0], folder)
     .catch(err => console.error('syncFolderOnDemand error:', err.message));
+  startFolderSync(accountId, folder, work);
 
   res.json({ ok: true });
 });
@@ -2303,6 +2267,20 @@ router.post('/folders/empty', async (req, res) => {
   // refusal left to make here; the transport decides inside the work below.
   const account = check.rows[0];
 
+  // A native folder is emptied by a durable job: the provider has no whole-folder
+  // call, and a restart must resume the sweep rather than forget it.
+  if (account.mail_transport === 'microsoft_graph' || account.mail_transport === 'gmail_api') {
+    try {
+      const started = await startEmptyFolderJob({ userId: account.user_id, account, folder: path, imapManager });
+      if (started.alreadyRunning) return res.status(409).json({ error: 'This folder is already being emptied' });
+      return res.status(202).json({ ok: true, started: true, jobId: started.job.id });
+    } catch (caught) {
+      const err = toAppError(caught);
+      console.error(`Failed to start emptyFolder for ${path}:`, err.message);
+      return res.status(500).json({ error: 'Failed to start emptying the folder' });
+    }
+  }
+
   const inflightKey = `${accountId}:${path}`;
   if (emptyInFlight.has(inflightKey)) return res.status(409).json({ error: 'This folder is already being emptied' });
   emptyInFlight.add(inflightKey);
@@ -2311,13 +2289,7 @@ router.post('/folders/empty', async (req, res) => {
 
   (async () => {
     try {
-      if (account.mail_transport === 'microsoft_graph') {
-        await emptyGraphFolder(sessionUserId(req), account, path);
-      } else if (account.mail_transport === 'gmail_api') {
-        await emptyGmailFolder(sessionUserId(req), account, path);
-      } else {
-        await imapManager.emptyFolder(account, path);
-      }
+      await imapManager.emptyFolder(account, path);
       await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [accountId, path]);
       await query(
         'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
@@ -3106,12 +3078,18 @@ router.post('/messages/bulk-archive', async (req, res) => {
         adjustFolderCounts(accountId, path, totalDelta, unreadDelta);
       }
       // Notify clients viewing each destination folder to refresh silently.
-      const destFolders = [...new Set(archivedIds.map(a => a.folder))].filter(f => !allMailDestFolders.has(f));
-      for (const dest of destFolders) {
-        const accountIds = [...new Set(archivedIds.filter(a => a.folder === dest).map(a => {
-          const msg = owned.find(m => m.id === a.id);
-          return msg?.account_id;
-        }).filter(Boolean))];
+      // One pass over the batch: the old nested filter/find was O(archived × owned).
+      const accountByMessageId = new Map(owned.map(message => [message.id, message.account_id]));
+      const accountsByDestFolder = new Map<string, Set<string>>();
+      for (const entry of archivedIds) {
+        if (allMailDestFolders.has(entry.folder)) continue;
+        const accountId = accountByMessageId.get(entry.id);
+        if (!accountId) continue;
+        const accountIds = accountsByDestFolder.get(entry.folder) ?? new Set<string>();
+        accountIds.add(accountId);
+        accountsByDestFolder.set(entry.folder, accountIds);
+      }
+      for (const [dest, accountIds] of accountsByDestFolder) {
         for (const accountId of accountIds) {
           imapManager.broadcast({ type: 'folder_updated', folder: dest, accountId }, sessionUserId(req));
         }
@@ -3588,7 +3566,14 @@ async function recordSpamFeedback(input: Parameters<typeof recordManualFeedback>
   await recordManualFeedback(input);
 }
 
-async function moveForSpamLabel(messageId: string, userId: string, destinationFolder: string, label: string) {
+/**
+ * Collects training rows instead of writing them one by one. A bulk spam/ham
+ * action passes one so every decision lands in a single training transaction;
+ * the single-message routes leave it undefined and keep their awaited write.
+ */
+type SpamTrainingSink = (input: Parameters<typeof recordManualFeedback>[0]) => void;
+
+async function moveForSpamLabel(messageId: string, userId: string, destinationFolder: string, label: string, trainingSink?: SpamTrainingSink) {
   const result = await query<ReadMessageRow>(`
     SELECT m.*, a.user_id, a.folder_mappings FROM messages m
     JOIN email_accounts a ON m.account_id = a.id
@@ -3603,14 +3588,15 @@ async function moveForSpamLabel(messageId: string, userId: string, destinationFo
     // Still record the full training row (features included) and train the
     // model, so re-confirming a verdict actually reinforces it.
     const features = extractSpamTrainingFeatures(message);
-    await recordSpamFeedback({
+    const feedback = {
       userId, accountId: message.account_id, messageIdHeader: message.message_id,
       messageUid: message.uid, folder: message.folder, label: label as 'spam' | 'ham',
       subject: message.subject ?? null, bodyText: message.body_text ?? null, bodyHtml: message.body_html ?? null,
       tokenCounts: features.tokenCounts, flagFeatures: features.flagFeatures,
       senderDomain: features.senderDomain, attachmentTypes: features.attachmentTypes,
       trainMessage: features.trainMessage,
-    });
+    };
+    if (trainingSink) trainingSink(feedback); else await recordSpamFeedback(feedback);
     await query(
       `UPDATE messages SET spam_user_override = $1, spam_verdict = $1, spam_analyzed_at = NOW() WHERE id = $2`,
       [label, messageId]
@@ -3731,15 +3717,16 @@ async function moveForSpamLabel(messageId: string, userId: string, destinationFo
   // Non-UIDPLUS servers keep the source UID at the destination, so newUid is
   // null there and we fall back to it.
   const trainingFeatures = extractSpamTrainingFeatures(message);
-  const trainingLabel = label === 'spam' ? 'spam' : 'ham';
-  await recordSpamFeedback({
+  const trainingLabel: 'spam' | 'ham' = label === 'spam' ? 'spam' : 'ham';
+  const feedback = {
     userId, accountId: account.id, messageIdHeader: message.message_id,
     messageUid: newUid ?? message.uid, folder: destinationFolder, label: trainingLabel,
     subject: message.subject ?? null, bodyText: message.body_text ?? null, bodyHtml: message.body_html ?? null,
     tokenCounts: trainingFeatures.tokenCounts, flagFeatures: trainingFeatures.flagFeatures,
     senderDomain: trainingFeatures.senderDomain, attachmentTypes: trainingFeatures.attachmentTypes,
     trainMessage: trainingFeatures.trainMessage,
-  });
+  };
+  if (trainingSink) trainingSink(feedback); else await recordSpamFeedback(feedback);
 
   // If folder_mappings.spam is not yet configured, learn from the discovered folder.
   if (label === 'spam' && !account.folder_mappings?.spam) {
@@ -3979,5 +3966,73 @@ router.post('/messages/:id/ham', async (req, res) => {
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   res.json(result.body);
 });
+
+// POST /api/mail/messages/bulk-spam and /bulk-ham
+//
+// One request for a whole selection. The moves keep bounded concurrency, but
+// every training row is collected and committed in ONE transaction: the old
+// fan-out took the per-user model serializer once per message, so a 200-message
+// selection paid 200 serialized transactions after 200 HTTP requests.
+const BULK_SPAM_CONCURRENCY = 3;
+for (const [path, label] of [['/messages/bulk-spam', 'spam'], ['/messages/bulk-ham', 'ham']] as const) {
+  router.post(path, async (req, res) => {
+    const { ids } = req.body as { ids?: unknown };
+    if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !areValidUUIDs(ids)) {
+      return res.status(400).json({ error: '1–500 valid message IDs required' });
+    }
+    const userId = sessionUserId(req);
+    const uniqueIds = [...new Set(ids as string[])];
+    const rows = (await query<{ id: string; account_id: string; folder_mappings?: FolderMappings | null }>(
+      `SELECT m.id, m.account_id, a.folder_mappings FROM messages m
+         JOIN email_accounts a ON a.id = m.account_id
+        WHERE m.id = ANY($1::uuid[]) AND a.user_id = $2`,
+      [uniqueIds, userId],
+    )).rows;
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const failed: Array<{ id: string; error: string }> = [];
+    const destinations = new Map<string, string>();
+    const destinationByAccount = new Map<string, string | null>();
+    for (const id of uniqueIds) {
+      const row = byId.get(id);
+      if (!row) { failed.push({ id, error: 'Message not found' }); continue; }
+      let destination = destinationByAccount.get(row.account_id);
+      if (destination === undefined) {
+        destination = label === 'spam'
+          ? await resolveSpamFolder(row.account_id, row.folder_mappings)
+          : (row.folder_mappings?.inbox || 'INBOX');
+        destinationByAccount.set(row.account_id, destination);
+      }
+      if (!destination) { failed.push({ id, error: 'No spam folder configured for this account' }); continue; }
+      destinations.set(id, destination);
+    }
+
+    const training: Array<Parameters<typeof recordManualFeedback>[0]> = [];
+    const moved: string[] = [];
+    const providerGone: string[] = [];
+    await mapConcurrent([...destinations.entries()], BULK_SPAM_CONCURRENCY, async ([id, destination]) => {
+      const result = await moveForSpamLabel(id, userId, destination, label, input => training.push(input));
+      if (!result.ok) { failed.push({ id, error: result.error ?? 'Failed to move message' }); return; }
+      if ((result.body as { providerGone?: boolean } | undefined)?.providerGone) providerGone.push(id);
+      else moved.push(id);
+    });
+
+    let trainingFailed = false;
+    if (training.length) {
+      try {
+        await recordManualFeedbackBatch(training);
+      } catch (caught) {
+        // The moves succeeded; say so and keep the failure visible rather than
+        // making the client restore rows that are no longer in their folder.
+        trainingFailed = true;
+        console.error('Bulk spam training failed:', toAppError(caught).message);
+      }
+    }
+    res.json({
+      ok: true, moved, providerGone, failed,
+      trained: trainingFailed ? 0 : training.length,
+      ...(trainingFailed ? { trainingFailed: true } : {}),
+    });
+  });
+}
 
 export default router;

@@ -665,3 +665,14 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DELETE\s+FROM\s+users/i);
   });
 });
+  it('adds a durable, resumable native folder-empty job after the current chain', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0185_provider_sync_hint_mail_scopes.sql') + 1]).toBe('0186_mail_folder_empty_jobs.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0186_mail_folder_empty_jobs.sql'), 'utf8');
+    expect(sql).toContain('CREATE TABLE mail_folder_empty_jobs');
+    expect(sql).toContain('UNIQUE (account_id, folder)');
+    expect(sql).toContain("CHECK (state IN ('pending', 'running', 'completed', 'failed'))");
+    expect(sql).toContain('FOREIGN KEY (account_id, user_id) REFERENCES email_accounts(id, user_id) ON DELETE CASCADE');
+    // A job table only: the migration must not touch mail rows.
+    expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM|DROP\s+/i);
+  });
