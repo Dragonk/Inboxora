@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- Attachment previews do bounded work (performance audit F20-F23). A thumbnail chip skips attachments above 8 MB (provider size before the request, real blob size after it) and resizes JPEG/PNG straight to 48 px through `createImageBitmap` with the existing canvas path as fallback, instead of decoding at full resolution; the PDF viewer mounts only the pages around the viewport (geometry placeholders keep scrolling exact), locates the current page by binary search, searches in batches that yield at least every five pages, and yields once per page while printing (rasterization stays main-thread because pdf.js draws through a canvas). DOCX cleaning yields between entries, skips the second archive entirely when nothing was removed, and re-zips in the attachment worker when something was. HTML attachments preview under a 1 MB cap, and network-blocked sanitisation parses each `<style>` block once and only runs postcss on inline styles that carry a resource function or escape. Media previews still play the verified blob: the preview route requires the `X-Requested-With` header and re-spools and re-scans the whole attachment for every Range request, so a media element cannot stream it safely.
+
 ## [4.4.9] - 2026-12-10
 
 ### Changed

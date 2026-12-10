@@ -2,6 +2,43 @@ import { imageDimensions } from './imageDimensions.ts';
 import DOMPurify from 'dompurify';
 import { IMAGE_PIXEL_LIMIT } from './types.ts';
 import { attachmentWork } from './workerClient.ts';
+/** A chip-sized thumbnail is never worth downloading or decoding a large attachment. */
+export const THUMBNAIL_BYTES_LIMIT = 8 * 1024 * 1024;
+export const THUMBNAIL_EDGE = 48;
+/** The 48 px chip keeps the image's aspect ratio instead of stretching it. */
+export function thumbnailSize(width: number, height: number, edge = THUMBNAIL_EDGE): { width: number; height: number } {
+  const factor = Math.min(1, edge / Math.max(1, width, height));
+  return { width: Math.max(1, Math.round(width * factor)), height: Math.max(1, Math.round(height * factor)) };
+}
+/** Paints the chip at its final size. `createImageBitmap` decodes straight to the
+ * requested size where the browser supports it; the full-resolution canvas path
+ * stays as the fallback for SVG/TIFF and for browsers without bitmap resizing. */
+export async function imageThumbnail(blob: Blob, kind: string, signal: AbortSignal, head?: Uint8Array): Promise<Blob> {
+  if (blob.size > THUMBNAIL_BYTES_LIMIT) throw new Error('LIMIT');
+  if (kind === 'svg' || kind === 'tiff') return imagePng(await imageBlob(blob, kind, signal), signal, true);
+  const prefix = head ?? new Uint8Array(await blob.slice(0, 1024 * 1024).arrayBuffer());
+  signal.throwIfAborted();
+  const dimensions = imageDimensions(prefix);
+  if (!dimensions) throw new Error('UNSUPPORTED');
+  const target = thumbnailSize(dimensions.width, dimensions.height);
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | undefined;
+    try {
+      bitmap = await createImageBitmap(blob, { resizeWidth: target.width, resizeHeight: target.height, resizeQuality: 'low' });
+      signal.throwIfAborted();
+      const canvas = document.createElement('canvas'); canvas.width = target.width; canvas.height = target.height;
+      const context = canvas.getContext('2d'); if (!context) throw new Error('UNSUPPORTED');
+      context.drawImage(bitmap, 0, 0, target.width, target.height);
+      const png = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('CORRUPT')), 'image/png'));
+      canvas.width = 0; canvas.height = 0; signal.throwIfAborted(); return png;
+    } catch (error) {
+      // A cancelled thumbnail stays cancelled; any other bitmap failure falls back
+      // to the canvas path, which reports CORRUPT/UNSUPPORTED for bad input.
+      if (signal.aborted) throw error;
+    } finally { bitmap?.close(); }
+  }
+  return imagePng(blob, signal, true);
+}
 /** Images never get an active SVG document or external resource references. */
 export function sanitizeSvg(source: string): string {
   const safe = DOMPurify.sanitize(source, { USE_PROFILES: { svg: true, svgFilters: false, html: false },

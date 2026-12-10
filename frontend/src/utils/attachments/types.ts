@@ -24,4 +24,6 @@ export interface PreviewFile {
 export const PREVIEW_LIMIT = 50 * 1024 * 1024;
 export const EXPANSION_LIMIT = 150 * 1024 * 1024;
 export const TEXT_LIMIT = 2 * 1024 * 1024;
+/** HTML is sanitised into a live DOM, so its passive preview gets a tighter cap than plain text. */
+export const HTML_PREVIEW_LIMIT = 1 * 1024 * 1024;
 export const IMAGE_PIXEL_LIMIT = 24 * 1024 * 1024;

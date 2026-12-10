@@ -277,7 +277,7 @@ export default function MessageDetailContent({
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
         {attachments.map((att, i) => <div key={att.part || i} className="attachment-chip">
           <button type="button" className="attachment-chip-main" data-message-detail-attachment={String(att.part || i)} onClick={() => previewAttachment(att)} disabled={!canAccessCopy}>
-            <AttachmentThumbnail path={canAccessCopy ? pathForAttachment(att) : undefined} filename={att.filename} type={att.type} epoch={authEpoch}><FileIcon type={att.type} /></AttachmentThumbnail>
+            <AttachmentThumbnail path={canAccessCopy ? pathForAttachment(att) : undefined} filename={att.filename} type={att.type} size={att.size} epoch={authEpoch}><FileIcon type={att.type} /></AttachmentThumbnail>
             <span style={{ minWidth: 0, textAlign: 'left' }}><span style={{ display: 'block', fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{att.filename}</span><span style={{ display: 'block', fontSize: 11, color: 'var(--text-tertiary)' }}>{downloadingPart === att.part ? t('message.downloading') : formatBytes(att.size)}</span></span>
           </button>
           <button type="button" className="attachment-chip-download" data-message-detail-download={String(att.part || i)} aria-label={t('attachment.preview.downloadNamed', { filename: att.filename })} onClick={() => requestDownload(att)} disabled={!canAccessCopy || downloadingPart === att.part}>↓</button>

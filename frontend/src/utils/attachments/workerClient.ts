@@ -5,6 +5,7 @@ export interface AttachmentOperations {
   index: { input: { blob: Blob }; output: ArchiveIndex };
   extract: { input: { blob: Blob; name: string; remaining: number }; output: Blob };
   package: { input: { blob: Blob }; output: Array<{ name: string; blob: Blob }> };
+  rezip: { input: { entries: Array<{ name: string; blob: Blob }> }; output: Blob };
   sheet: { input: { blob: Blob; sheet?: string }; output: SheetData };
   text: { input: { blob: Blob; type: string; kind: string; encoding?: string }; output: TextData };
   tiff: { input: { blob: Blob }; output: { rgba: Uint8Array<ArrayBuffer>; width: number; height: number } };

@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { decodeText } from '../../../utils/attachments/decodeText.ts';
-import { TEXT_LIMIT, type PreviewFile } from '../../../utils/attachments/types.ts';
+import { decodeHtmlPreview } from '../../../utils/attachments/htmlPreview.ts';
+import type { PreviewFile } from '../../../utils/attachments/types.ts';
 import MessageBodyRenderer from '../../MessageBodyRenderer.tsx';
 import { usePreviewResource } from '../usePreviewResource.ts';
 import PreviewStatus from '../PreviewStatus.tsx';
@@ -17,9 +17,6 @@ export function SafeAttachmentHtml({ html, text = '', documentLayout = false }: 
     style={{ width: '100%', minHeight: '100%', border: 0 }} /></div>;
 }
 export default function HtmlPreview({ file }: { file: PreviewFile }) {
-  const state = usePreviewResource(async signal => {
-    if (file.blob.size > TEXT_LIMIT) throw new Error('LIMIT');
-    const decoded = decodeText(new Uint8Array(await file.blob.arrayBuffer()), file.type); signal.throwIfAborted(); return decoded.text;
-  }, [file.blob, file.type]);
+  const state = usePreviewResource(async signal => decodeHtmlPreview(file.blob, file.type, signal), [file.blob, file.type]);
   return state.value !== undefined ? <SafeAttachmentHtml html={state.value} /> : <PreviewStatus loading={state.loading} error={state.error} />;
 }

@@ -1,5 +1,7 @@
 import PdfZoom from '../pdf/PdfZoom.tsx';
-import { pdfTextIndex } from '../../../utils/attachments/pdfText.ts';
+import { pageWindow, inPageWindow } from '../../../utils/attachments/pdfWindow.ts';
+import { searchPdfPages } from '../../../utils/attachments/pdfSearch.ts';
+import { yieldToMain } from '../../../utils/yieldToMain.ts';
 import SignatureDetails from '../pdf/SignatureDetails.tsx';
 import PreviewAction from '../PreviewAction.tsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -11,7 +13,7 @@ import type { PreviewFile } from '../../../utils/attachments/types.ts';
 import { Button } from '../../ui.tsx';
 import AttachmentPasswordDialog from '../AttachmentPasswordDialog.tsx';
 import PreviewStatus from '../PreviewStatus.tsx';
-import FindBar, { findMatches, type FindBarHandle } from '../findBar.tsx';
+import FindBar, { type FindBarHandle } from '../findBar.tsx';
 import PdfPage from '../pdf/PdfPage.tsx';
 import OutlinePanel, { outlineItems, type OutlineItem } from '../pdf/OutlinePanel.tsx';
 import { editingTarget } from '../shortcuts.ts';
@@ -85,11 +87,23 @@ export default function PdfPreview({ file }: { file: PreviewFile }) {
   }, [pdf]);
   const updateCurrent = () => {
     const element = scroll.current; if (!element) return; const top = element.getBoundingClientRect().top;
-    let nearest = 1; let distance = Infinity;
-    for (const page of element.querySelectorAll<HTMLElement>('[data-pdf-page]')) {
-      const rect = page.getBoundingClientRect();
-      const delta = rect.top <= top + 20 && rect.bottom > top + 20 ? 0 : Math.abs(rect.top - top);
-      if (delta < distance) { distance = delta; nearest = Number(page.dataset.pdfPage); }
+    // Pages are stacked in order, so a binary search over their tops finds the
+    // page under the viewport in log(n) reads instead of measuring every page.
+    const pages = element.querySelectorAll<HTMLElement>('[data-pdf-page]');
+    let nearest = 1;
+    if (pages.length) {
+      let low = 0; let high = pages.length - 1; let found = 0;
+      while (low <= high) {
+        const middle = (low + high) >> 1;
+        if (pages[middle].getBoundingClientRect().top <= top + 20) { found = middle; low = middle + 1; } else high = middle - 1;
+      }
+      const page = pages[found]; const rect = page.getBoundingClientRect();
+      nearest = Number(page.dataset.pdfPage) || 1;
+      const next = pages[found + 1];
+      if (rect.bottom <= top + 20 && next) {
+        const nextRect = next.getBoundingClientRect();
+        if (Math.abs(nextRect.top - top) < Math.abs(rect.top - top)) nearest = Number(next.dataset.pdfPage) || nearest;
+      }
     }
     if (element.scrollTop <= 1) nearest = 1;
     else if (element.scrollHeight - element.scrollTop - element.clientHeight <= 2) nearest = pdf?.numPages || nearest;
@@ -108,22 +122,14 @@ export default function PdfPreview({ file }: { file: PreviewFile }) {
     if (!query) { setSearching(false); return; }
     setSearching(true);
     const timer = setTimeout(() => {
-      void (async () => {
-        const found: Array<{ page: number; snippet: string; start: number; end: number }> = []; let characters = 0;
-        for (let number = 1; number <= pdf.numPages && active; number++) {
-          const page = await pdf.getPage(number); if (!active) return;
-          const content = await page.getTextContent(); if (!active) return;
-          const { text } = pdfTextIndex(content.items.filter(item => 'str' in item)); characters += text.length;
-          if (characters > 20 * 1024 * 1024) throw new Error('LIMIT');
-          for (const hit of findMatches(text, query)) {
-            found.push({ page: number, start: hit.start, end: hit.end, snippet: text.slice(Math.max(0, hit.start - 35), Math.min(text.length, hit.end + 55)) });
-            if (found.length >= 10000) break;
-          }
-          if (number % 10 === 0) { setMatches([...found]); await new Promise(resolve => setTimeout(resolve, 0)); }
-          if (found.length >= 10000) break;
-        }
-        if (active) { setMatches(found); setSearching(false); if (found[0]) jump(found[0].page); }
-      })().catch(() => { if (active) { setSearching(false); setFailureCode('LIMIT'); } });
+      void searchPdfPages(pdf, query, {
+        isActive: () => active,
+        onProgress: found => { if (active) setMatches(found); },
+        yieldToMain,
+      }).then(found => {
+        if (!active) return;
+        setMatches(found); setSearching(false); if (found[0]) jump(found[0].page);
+      }).catch(() => { if (active) { setSearching(false); setFailureCode('LIMIT'); } });
     }, 250);
     return () => { active = false; clearTimeout(timer); };
   }, [pdf, query, jump]);
@@ -158,12 +164,20 @@ export default function PdfPreview({ file }: { file: PreviewFile }) {
         const image = await new Promise<Blob>((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('CORRUPT')), 'image/png'));
         bytes += image.size; if (bytes > 100 * 1024 * 1024) throw new Error('LIMIT'); images.push(image); canvas.width = 0; canvas.height = 0;
         if (alive.current) setPrinting(number);
+        // Canvas rasterization is main-thread work in pdf.js; one macrotask per
+        // page lets the progress status paint and the Cancel button respond.
+        await yieldToMain(); controller.signal.throwIfAborted();
       }
       await printImages(images, controller.signal);
     } catch { if (alive.current && !controller.signal.aborted) setPrintError(true); }
     finally { controller.signal.removeEventListener('abort', cancel); canvas.width = 0; canvas.height = 0; if (alive.current) setPrinting(0); }
   };
   if (!pdf) return <><PreviewStatus loading={!error} error={error} />{password && <AttachmentPasswordDialog incorrect={password.incorrect} onSubmit={password.submit} onClose={() => { setPassword(undefined); setFailureCode('UNSUPPORTED'); void task.current?.destroy(); }} />}</>;
+  // Only the pages around the viewport mount a PdfPage (and its observer,
+  // canvas and text layer); the rest keep their scroll geometry as placeholders.
+  const pages = pageWindow(current, pdf.numPages);
+  const swapped = rotation % 180 !== 0;
+  const placeholder = (width: number, height: number) => ({ width: (swapped ? height : width) * zoom, height: (swapped ? width : height) * zoom });
   return <section className="attachment-pdf" onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); searchInput.current?.focus(); return; }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'p') { event.preventDefault(); void print(); return; }
@@ -200,7 +214,11 @@ export default function PdfPreview({ file }: { file: PreviewFile }) {
           </button>)}
       </aside>}
       <div ref={scroll} tabIndex={-1} className="attachment-pdf-scroll" onScroll={updateCurrent}>
-        {Array.from({ length: pdf.numPages }, (_, index) => <PdfPage key={index} document={pdf} number={index + 1} scale={zoom} rotation={rotation} base={base} root={scroll} query={query} activeMatch={matches[match]?.page === index + 1 ? matches[match] : undefined} />)}
+        {Array.from({ length: pdf.numPages }, (_, index) => {
+          const number = index + 1;
+          if (!inPageWindow(number, pages)) return <div key={index} className="attachment-pdf-page" data-pdf-page={number} data-pdf-placeholder="true" style={placeholder(base.width, base.height)} />;
+          return <PdfPage key={index} document={pdf} number={number} scale={zoom} rotation={rotation} base={base} root={scroll} query={query} activeMatch={matches[match]?.page === number ? matches[match] : undefined} />;
+        })}
       </div>
     </div>
   </section>;

@@ -1,4 +1,5 @@
 import { SaxesParser } from 'saxes';
+import { BlobReader, BlobWriter, ZipWriter } from '@zip.js/zip.js/index-native.js';
 import { archiveIndex, archiveExtract, officeEntries } from './zip.ts';
 import { decodeText } from './decodeText.ts';
 import { IMAGE_PIXEL_LIMIT, TEXT_LIMIT } from './types.ts';
@@ -31,12 +32,18 @@ async function checkWorkbookXml(entries: Array<{ name: string; blob: Blob }>): P
 
 type WorkRequest = { [K in keyof AttachmentOperations]: { kind: K; input: AttachmentOperations[K]['input'] } }[keyof AttachmentOperations];
 export async function processWork(request: WorkRequest): Promise<unknown> {
-  const { input } = request;
-  if (request.kind === 'index') return archiveIndex(input.blob);
-  if (request.kind === 'package') return officeEntries(input.blob);
+  if (request.kind === 'index') return archiveIndex(request.input.blob);
+  if (request.kind === 'package') return officeEntries(request.input.blob);
+  if (request.kind === 'rezip') {
+    // The DOCX cleaner has to stay on the main thread (DOMParser is a Window
+    // API); the archive writer does not, so only the cleaned entries cross back.
+    const writer = new ZipWriter(new BlobWriter('application/zip'), { useWebWorkers: false, useCompressionStream: true, level: 0 });
+    for (const entry of request.input.entries) await writer.add(entry.name, new BlobReader(entry.blob));
+    return writer.close();
+  }
   if (request.kind === 'extract') return archiveExtract(request.input.blob, request.input.name, request.input.remaining);
   if (request.kind === 'tiff') {
-    const { default: UTIF } = await import('utif'); const buffer = await input.blob.arrayBuffer();
+    const { default: UTIF } = await import('utif'); const buffer = await request.input.blob.arrayBuffer();
     const pages = UTIF.decode(buffer); const page = pages[0];
     if (!page) throw new Error('CORRUPT');
     const width = Number(Array.isArray(page.t256) ? page.t256[0] : page.t256); const height = Number(Array.isArray(page.t257) ? page.t257[0] : page.t257);
@@ -45,8 +52,8 @@ export async function processWork(request: WorkRequest): Promise<unknown> {
     return { rgba: new Uint8Array(UTIF.toRGBA8(page)), width, height };
   }
   if (request.kind === 'sheet') {
-    const bytes = new Uint8Array(await input.blob.arrayBuffer());
-    if (isZip(bytes)) await checkWorkbookXml(await officeEntries(input.blob));
+    const bytes = new Uint8Array(await request.input.blob.arrayBuffer());
+    if (isZip(bytes)) await checkWorkbookXml(await officeEntries(request.input.blob));
     const XLSX = await import('xlsx');
     const header = XLSX.read(bytes, { type: 'array', bookSheets: true });
     if (header.SheetNames.length > 100) throw new Error('LIMIT');
@@ -76,8 +83,8 @@ export async function processWork(request: WorkRequest): Promise<unknown> {
     return { names: workbook.SheetNames, sheet: name, rows, limited: outputLimited || range.e.r > end || range.e.c >= columns || Boolean(sheet['!fullref']) } satisfies SheetData;
   }
   if (request.kind === 'text') {
-    if (input.blob.size > TEXT_LIMIT) throw new Error('LIMIT');
-    const decoded = decodeText(new Uint8Array(await input.blob.arrayBuffer()), request.input.encoding ? `text/plain; charset=${request.input.encoding}` : request.input.type);
+    if (request.input.blob.size > TEXT_LIMIT) throw new Error('LIMIT');
+    const decoded = decodeText(new Uint8Array(await request.input.blob.arrayBuffer()), request.input.encoding ? `text/plain; charset=${request.input.encoding}` : request.input.type);
     const result: TextData = { text: decoded.text, raw: decoded.text, encoding: decoded.encoding, failed: false };
     try {
       if (request.input.kind === 'json') {
