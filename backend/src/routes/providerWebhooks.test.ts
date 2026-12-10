@@ -330,8 +330,12 @@ describe('Gmail Pub/Sub notifications', () => {
     const response = await post('/gmail', envelope(), authHeaders);
 
     expect(response.status).toBe(200);
+    // The mailbox notification queues the two independent Gmail scopes.
     expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledWith({
-      userId: 'user-1', connectionId: 'connection-1', provider: 'google', resourceType: 'mail',
+      userId: 'user-1', connectionId: 'connection-1', provider: 'google', resourceType: 'mail_labels',
+    });
+    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledWith({
+      userId: 'user-1', connectionId: 'connection-1', provider: 'google', resourceType: 'mail_messages',
     });
     // The history sync owns its cursor: no cursor is written from the notification.
     expect(mocks.query.mock.calls.some(([sql]) => /UPDATE .*history/i.test(String(sql)))).toBe(false);
@@ -353,7 +357,7 @@ describe('Gmail Pub/Sub notifications', () => {
     ];
 
     expect(responses.map(response => response.status)).toEqual([200, 200, 200, 200]);
-    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(4);
+    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(8);
   });
 
   it('never leaves the token in a loggable URL or in console output, whichever way it is presented', async () => {
@@ -378,7 +382,7 @@ describe('Gmail Pub/Sub notifications', () => {
     // The URL a logger sees at the end of the request and everything written to the console.
     expect([...finishedRequests, ...logged].join('\n')).not.toContain('pubsub-token-value-1234567890');
     // The legacy form still authenticates, so the scrubbing happened after the token was read.
-    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(3);
+    expect(mocks.enqueueProviderSyncHint).toHaveBeenCalledTimes(6);
   });
 
   it('rejects a wrong or missing Pub/Sub token', async () => {

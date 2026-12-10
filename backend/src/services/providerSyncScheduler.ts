@@ -286,6 +286,40 @@ export async function runProviderSyncs(): Promise<ProviderSyncRunSummary> {
   return { connections: targets.length, ran, failed };
 }
 
+/**
+ * Run Gmail's mail work for one connection.
+ *
+ * Labels come before messages (a message's folder is only resolvable once the
+ * label paths exist). The scopes are separately dispatchable because a Gmail push
+ * notification only says the mailbox changed: the label snapshot is a cheap
+ * comparison when nothing did, and a message hint never needs it. Both adapters
+ * serialize per account, so the two scopes cannot overlap for one mailbox.
+ */
+async function runGmailMailSync(
+  target: ProviderSyncTarget,
+  google: ReturnType<typeof googleConfigFromEnv>,
+  scope: 'both' | 'labels' | 'messages',
+): Promise<{ labels: unknown; messages: unknown[] } | { skipped: string; connectionId: string }> {
+  const accounts = await withTransaction(client => listGmailMailAccounts(client, { userId: target.userId, connectionId: target.connectionId }));
+  if (accounts.length === 0) {
+    // A connection with no mailbox under it has nothing to synchronise. Falling back to the connection id
+    // as the account id — which is a different kind of identifier — would call the Gmail sync with a value
+    // that cannot address a mailbox, and the failure would surface later and less clearly than this.
+    console.warn(`Skipping Gmail mail sync for connection ${target.connectionId}: NO_ACCOUNT_FOR_CONNECTION`);
+    return { skipped: 'NO_ACCOUNT_FOR_CONNECTION', connectionId: target.connectionId };
+  }
+  const labels = scope === 'messages'
+    ? null
+    : await syncGmailMailLabelsForAccount({ userId: target.userId, connectionId: target.connectionId, accountId: accounts[0], config: google });
+  const messages = [];
+  if (scope !== 'labels') {
+    for (const accountId of accounts) {
+      messages.push(await syncGmailMailMessagesForAccount({ userId: target.userId, connectionId: target.connectionId, accountId, config: google }));
+    }
+  }
+  return { labels, messages };
+}
+
 /** The adapter for a provider/collection pair, or null when there is none yet. */
 function syncFor(provider: string, kind: string): ((target: ProviderSyncTarget, google: ReturnType<typeof googleConfigFromEnv>, microsoft: ReturnType<typeof microsoftConfigFromEnv>) => Promise<unknown>) | null {
   if (provider === 'google') {
@@ -296,29 +330,11 @@ function syncFor(provider: string, kind: string): ((target: ProviderSyncTarget, 
     // connection had no scheduled message sync at all: its only collection kind was unknown to this
     // dispatcher, so new mail arrived only on a manual sync or a push notification, which is exactly the
     // "mail does not appear by itself" the live round reported.
-    if (kind === 'mail_folder' || kind === 'mail_label') {
-      // Labels first (a message's folder is only resolvable once the label paths exist), then the messages of
-      // every account this connection owns. This is also Gmail's polling fallback: with push enabled it
-      // simply runs less often, and with push unavailable it is the only thing keeping the mailbox fresh.
-      return async (target, google) => {
-        const accounts = await withTransaction(client => listGmailMailAccounts(client, { userId: target.userId, connectionId: target.connectionId }));
-        if (accounts.length === 0) {
-          // A connection with no mailbox under it has nothing to synchronise. Falling back to the connection id
-          // as the account id — which is a different kind of identifier — would call the Gmail sync with a value
-          // that cannot address a mailbox, and the failure would surface later and less clearly than this.
-          console.warn(`Skipping Gmail mail sync for connection ${target.connectionId}: NO_ACCOUNT_FOR_CONNECTION`);
-          return { skipped: 'NO_ACCOUNT_FOR_CONNECTION', connectionId: target.connectionId };
-        }
-        // Labels first, then every account the connection owns; the label sync needs a real mailbox to write
-        // its label paths against, and there is at least one by the check above.
-        const labels = await syncGmailMailLabelsForAccount({ userId: target.userId, connectionId: target.connectionId, accountId: accounts[0], config: google });
-        const messages = [];
-        for (const accountId of accounts) {
-          messages.push(await syncGmailMailMessagesForAccount({ userId: target.userId, connectionId: target.connectionId, accountId, config: google }));
-        }
-        return { labels, messages };
-      };
-    }
+    if (kind === 'mail_folder' || kind === 'mail_label') return (target, google) => runGmailMailSync(target, google, 'both');
+    // Separate push-hint scopes: the label snapshot and the history delta have their own leases and
+    // checkpoints, and a mailbox notification does not always mean both changed.
+    if (kind === 'mail_labels') return (target, google) => runGmailMailSync(target, google, 'labels');
+    if (kind === 'mail_messages') return (target, google) => runGmailMailSync(target, google, 'messages');
     return null;
   }
   if (provider === 'microsoft') {
@@ -372,10 +388,13 @@ export async function runProviderSyncForHint(input: {
   })) return { ran: false, reason: 'FEATURE_DISABLED' };
   // Push uses the provider-agnostic resource name `mail`, while the polling
   // scheduler dispatches through provider-specific collection kinds:
-  // Gmail -> mail_label, Microsoft Graph -> mail_folder.
+  // Gmail -> mail_label, Microsoft Graph -> mail_folder. Gmail's push hints are
+  // split into label and message scopes; Graph has one mail delta that covers both.
   const dispatchKind = input.resourceType === 'mail'
     ? (input.provider === 'google' ? 'mail_label' : 'mail_folder')
-    : input.resourceType;
+    : input.resourceType === 'mail_labels' || input.resourceType === 'mail_messages'
+      ? (input.provider === 'google' ? input.resourceType : 'mail_folder')
+      : input.resourceType;
 
   const sync = syncFor(input.provider, dispatchKind);
   if (!sync) return { ran: false, reason: 'NO_SYNC_FOR_RESOURCE' };

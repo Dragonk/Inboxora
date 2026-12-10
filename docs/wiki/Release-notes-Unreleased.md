@@ -7,6 +7,51 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Gmail synchronization: bounded fetches and fewer redundant writes
+
+A Gmail baseline or history page used to read its threads one at a time and
+apply each thread in its own fenced transaction, and every message paid for a
+pre-read, an unconditional header update and a delete+insert of its label
+membership. The conversation projection then opened one transaction per
+message, and every message run (plus every label snapshot) recomputed the full
+folder-count aggregate and reconciled visibility twice.
+
+Thread reads now run with bounded concurrency (6 at a time), and one listing
+page is applied in a single fenced transaction with a SAVEPOINT per thread: a
+thread that fails is rolled back alone, the rest of the page commits, and its id
+stays in the page checkpoint so the next run retries only it. The message
+upsert no longer pre-reads the row; its conflict target already locks it, and
+the "a stale thread must not unhide locally archived/deleted mail" guard is a
+`WHERE` on the update. Headers are rewritten only when they differ, label
+membership is diffed in one statement, and a page's conversation projection
+runs in one SERIALIZABLE transaction with a SAVEPOINT per row.
+
+Folder counts now run only when a run actually inserted, moved or deleted rows,
+and otherwise at most every 15 minutes. A label snapshot whose `labels.list`
+matches the local projection is skipped entirely. Visibility reconciliation runs
+once per run, after the delta, and reads its candidates concurrently. Gmail
+push hints are queued as separate `mail_labels` and `mail_messages` hints, and
+label and message work for one account is serialized in-process, so the two
+different leases can no longer overlap.
+
+### Upgrade and migration
+
+`0185_provider_sync_hint_mail_scopes.sql` (after `0183`) widens the
+`provider_sync_hints.resource_type` check to the two new values. It is
+additive: existing `mail` hints remain valid and are still dispatched as both
+scopes. Apply migrations before rolling out this backend.
+
+### Known safe limitations
+
+- The per-account serialization is in-process. Two backend instances can still
+  run a label snapshot and a history delta for one mailbox at the same time;
+  their leases still prevent two runs of the same kind.
+- The 15-minute maintenance gate is per process and resets on restart, so a
+  restart may run one extra count aggregate or visibility reconciliation.
+- A thread that fails in a baseline is retried on the next run from the same
+  page; the run reports `incomplete` and records its error code in the sync
+  state rather than advancing the cursor.
+
 ## Gmail history deltas resume in bounded pages
 
 A Gmail incremental sync used to read the whole history feed before applying

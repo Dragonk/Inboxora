@@ -261,7 +261,8 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
     const first = await storedFolders();
 
     const second = await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
-    expect(second[0]).toMatchObject({ created: 0, updated: 6 });
+    // The listing is identical, so the snapshot is compared and not applied again.
+    expect(second[0]).toMatchObject({ created: 0, updated: 0, changed: false });
     expect(await storedFolders()).toEqual(first);
 
     // A rename is a display-name change on the same immutable id: the folder keeps
@@ -1317,5 +1318,257 @@ describeOrSkip('Gmail API label and message ingest (PostgreSQL)', () => {
       `SELECT last_error_code FROM sync_states WHERE user_id = $1 AND feature = 'mail' AND coverage = 'labels'`, [USER_ID],
     ));
     expect(state.rows[0]?.last_error_code).toBe('INSUFFICIENT_SCOPES');
+  });
+
+  it('applies a baseline page with savepoint isolation: one bad thread does not lose the page', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    // A real database error for one provider id only: the SAVEPOINT around its
+    // thread must roll it back while the page's other thread commits.
+    await autocommit(async client => {
+      await client.query(`CREATE OR REPLACE FUNCTION gmail_test_fail_boom() RETURNS trigger LANGUAGE plpgsql AS $fn$
+        BEGIN
+          IF NEW.provider_message_id = 'boom-gmail' THEN RAISE EXCEPTION 'boom'; END IF;
+          RETURN NEW;
+        END $fn$`);
+      await client.query('DROP TRIGGER IF EXISTS gmail_test_fail_boom ON messages');
+      await client.query('CREATE TRIGGER gmail_test_fail_boom BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION gmail_test_fail_boom()');
+    });
+    try {
+      const provider = fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => {
+          const label = url.searchParams.get('labelIds');
+          return json(label === 'INBOX' || label === null
+            ? { messages: [{ id: 'ok-1', threadId: 't-ok' }, { id: 'boom-gmail', threadId: 't-boom' }] }
+            : { messages: [] });
+        } },
+        { match: /\/threads\/t-ok$/, handle: () => json({ id: 't-ok', messages: [message('ok-1', 't-ok', ['INBOX'])] }) },
+        { match: /\/threads\/t-boom$/, handle: () => json({ id: 't-boom', messages: [message('boom-gmail', 't-boom', ['INBOX'])] }) },
+      ]);
+      expect(await syncGmailMailMessagesForAccount({
+        userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl,
+      })).toMatchObject({ mode: 'baseline', incomplete: true, cursor: null });
+    } finally {
+      await autocommit(client => client.query('DROP TRIGGER IF EXISTS gmail_test_fail_boom ON messages; DROP FUNCTION IF EXISTS gmail_test_fail_boom()'));
+    }
+
+    // The good thread of the page committed; the failed one is not marked processed.
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['ok-1']);
+    const state = await autocommit(client => client.query<{ cursor: string | null; page_checkpoint: string | null; last_error_code: string | null }>(
+      `SELECT cursor, page_checkpoint, last_error_code FROM sync_states
+        WHERE user_id = $1 AND account_id = $2 AND feature = 'mail' AND coverage = 'history'`,
+      [USER_ID, ACCOUNT_ID],
+    ));
+    expect(state.rows[0]?.cursor).toBeNull();
+    expect(state.rows[0]?.last_error_code).toBe('P0001');
+    expect(JSON.parse(state.rows[0]?.page_checkpoint ?? '{}')).toMatchObject({
+      targetId: 'label:INBOX', processedThreadIds: ['t-ok'],
+    });
+
+    // The resume re-reads the page, skips the committed thread and retries only the bad one.
+    const retry = fakeGmail([
+      { match: /\/messages$/, handle: url => {
+        const label = url.searchParams.get('labelIds');
+        return json(label === 'INBOX' || label === null
+          ? { messages: [{ id: 'ok-1', threadId: 't-ok' }, { id: 'boom-gmail', threadId: 't-boom' }] }
+          : { messages: [] });
+      } },
+      { match: /\/threads\/t-boom$/, handle: () => json({ id: 't-boom', messages: [message('boom-gmail', 't-boom', ['INBOX'])] }) },
+    ]);
+    expect(await syncGmailMailMessagesForAccount({ userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: retry.fetchImpl }))
+      .toMatchObject({ mode: 'baseline', incomplete: false, cursor: '1000' });
+    expect((await storedMessages()).map(row => row.provider_message_id)).toEqual(['boom-gmail', 'ok-1']);
+  });
+
+  it('does not rewrite headers or label membership when a thread re-applies unchanged', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await autocommit(async client => {
+      await client.query(`CREATE TABLE IF NOT EXISTS gmail_test_header_writes (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, message_id UUID NOT NULL)`);
+      await client.query(`CREATE OR REPLACE FUNCTION gmail_test_count_header_write() RETURNS trigger LANGUAGE plpgsql AS $fn$
+        BEGIN
+          IF NEW.account_id = '${ACCOUNT_ID}'::uuid AND NEW.parsed_headers IS DISTINCT FROM OLD.parsed_headers THEN
+            INSERT INTO gmail_test_header_writes (message_id) VALUES (NEW.id);
+          END IF;
+          RETURN NEW;
+        END $fn$`);
+      await client.query('DROP TRIGGER IF EXISTS gmail_test_count_header_write ON messages');
+      await client.query('CREATE TRIGGER gmail_test_count_header_write AFTER UPDATE ON messages FOR EACH ROW EXECUTE FUNCTION gmail_test_count_header_write()');
+    });
+    try {
+      const context = { accountId: ACCOUNT_ID, pathByLabelId: new Map([['INBOX', 'INBOX']]) };
+      const changedMessage = (id: string) => message(id, 't1', ['INBOX', 'UNREAD'], {
+        payload: { mimeType: 'text/plain', headers: [
+          { name: 'From', value: `${id}@example.test` },
+          { name: 'To', value: 'me@example.test' },
+          { name: 'Subject', value: `Changed ${id}` },
+          { name: 'Message-ID', value: `<${id}@example.test>` },
+        ] },
+      });
+      // The first apply inserts; the second carries different headers, which
+      // both proves the trigger observes a header rewrite and leaves the row
+      // with exactly the header set the third apply repeats.
+      const changedThread = { id: 't1', messages: [changedMessage('m1'), changedMessage('m2')] };
+      await inTransaction(client => applyGmailThread(client, context, { id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD']), message('m2', 't1', ['INBOX', 'UNREAD'])] }));
+      await inTransaction(client => applyGmailThread(client, context, changedThread));
+      expect((await pool.query('SELECT COUNT(*)::int AS count FROM gmail_test_header_writes')).rows).toEqual([{ count: 2 }]);
+
+      const labelsBefore = await autocommit(client => client.query(
+        'SELECT message_id, label_id, folder_path, xmin::text AS xmin FROM message_labels WHERE account_id = $1 ORDER BY label_id', [ACCOUNT_ID],
+      ));
+      await pool.query('TRUNCATE gmail_test_header_writes');
+      await inTransaction(client => applyGmailThread(client, context, changedThread));
+
+      // No header UPDATE fired, and every membership row kept its row version.
+      expect((await pool.query('SELECT COUNT(*)::int AS count FROM gmail_test_header_writes')).rows).toEqual([{ count: 0 }]);
+      const labelsAfter = await autocommit(client => client.query(
+        'SELECT message_id, label_id, folder_path, xmin::text AS xmin FROM message_labels WHERE account_id = $1 ORDER BY label_id', [ACCOUNT_ID],
+      ));
+      expect(labelsAfter.rows).toEqual(labelsBefore.rows);
+    } finally {
+      await autocommit(async client => {
+        await client.query('DROP TRIGGER IF EXISTS gmail_test_count_header_write ON messages');
+        await client.query('DROP FUNCTION IF EXISTS gmail_test_count_header_write()');
+        await client.query('DROP TABLE IF EXISTS gmail_test_header_writes');
+      });
+    }
+  });
+
+  it('projects a whole page into conversations in one transaction', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    // Record the top-level transaction of every message write: SAVEPOINTs get
+    // their own subtransaction ids, so `xmin` cannot prove a shared transaction.
+    await autocommit(async client => {
+      await client.query(`CREATE TABLE IF NOT EXISTS gmail_test_message_txids (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, message_id UUID NOT NULL, txid BIGINT NOT NULL)`);
+      await client.query(`CREATE OR REPLACE FUNCTION gmail_test_record_message_txid() RETURNS trigger LANGUAGE plpgsql AS $fn$
+        BEGIN
+          IF NEW.account_id = '${ACCOUNT_ID}'::uuid THEN
+            INSERT INTO gmail_test_message_txids (message_id, txid) VALUES (NEW.id, txid_current());
+          END IF;
+          RETURN NEW;
+        END $fn$`);
+      await client.query('DROP TRIGGER IF EXISTS gmail_test_record_message_txid ON messages');
+      await client.query('CREATE TRIGGER gmail_test_record_message_txid AFTER UPDATE ON messages FOR EACH ROW EXECUTE FUNCTION gmail_test_record_message_txid()');
+    });
+    try {
+      const provider = fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => {
+          const label = url.searchParams.get('labelIds');
+          return json(label === 'INBOX' || label === null
+            ? { messages: [{ id: 'm1', threadId: 't1' }, { id: 'm2', threadId: 't1' }, { id: 'm3', threadId: 't2' }] }
+            : { messages: [] });
+        } },
+        { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX']), message('m2', 't1', ['INBOX'])] }) },
+        { match: /\/threads\/t2$/, handle: () => json({ id: 't2', messages: [message('m3', 't2', ['INBOX'])] }) },
+      ]);
+      await syncGmailMailMessagesForAccount({ userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl });
+
+      // The page's rows are all updated by the one conversation projection
+      // transaction: a per-message projection would show one txid per message.
+      expect((await pool.query('SELECT COUNT(DISTINCT txid)::int AS count FROM gmail_test_message_txids')).rows).toEqual([{ count: 1 }]);
+      const perMessage = await pool.query<{ txids: number }>(
+        'SELECT COUNT(DISTINCT txid)::int AS txids FROM gmail_test_message_txids GROUP BY message_id',
+      );
+      expect(perMessage.rows).toHaveLength(3);
+      expect(perMessage.rows.every(row => row.txids === 1)).toBe(true);
+      expect((await pool.query('SELECT COUNT(*)::int AS count FROM messages WHERE account_id = $1 AND conversation_id IS NOT NULL', [ACCOUNT_ID])).rows)
+        .toEqual([{ count: 3 }]);
+    } finally {
+      await autocommit(async client => {
+        await client.query('DROP TRIGGER IF EXISTS gmail_test_record_message_txid ON messages');
+        await client.query('DROP FUNCTION IF EXISTS gmail_test_record_message_txid()');
+        await client.query('DROP TABLE IF EXISTS gmail_test_message_txids');
+      });
+    }
+  });
+
+  it('does not recount folders on a no-op run, and recounts when the delta changed something', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeGmail([
+        { match: /\/profile$/, handle: () => json({ historyId: '1000' }) },
+        { match: /\/messages$/, handle: url => json(url.searchParams.get('labelIds') === 'INBOX'
+          ? { messages: [{ id: 'm1', threadId: 't1' }] }
+          : { messages: [] }) },
+        { match: /\/threads\/t1$/, handle: () => json({ id: 't1', messages: [message('m1', 't1', ['INBOX', 'UNREAD'])] }) },
+      ]).fetchImpl,
+    });
+    // A sentinel no real aggregate can produce: a no-op run must leave it alone.
+    await pool.query("UPDATE folders SET total_count = 999, unread_count = 999 WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID]);
+
+    const noop = await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, maintenanceIntervalMs: Number.POSITIVE_INFINITY,
+      fetchImpl: fakeGmail([{ match: /\/history$/, handle: () => json({ historyId: '1001', history: [] }) }]).fetchImpl,
+    });
+    expect(noop).toMatchObject({ mode: 'incremental', incomplete: false, created: 0, updated: 0, deleted: 0 });
+    expect((await pool.query("SELECT total_count, unread_count FROM folders WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID])).rows)
+      .toEqual([{ total_count: 999, unread_count: 999 }]);
+
+    // A real change bypasses the time gate even with the same interval.
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, maintenanceIntervalMs: Number.POSITIVE_INFINITY,
+      fetchImpl: fakeGmail([
+        { match: /\/history$/, handle: () => json({ historyId: '1002', history: [
+          { id: '1002', messagesAdded: [{ message: { id: 'm2', threadId: 't2' } }] },
+        ] }) },
+        { match: /\/threads\/t2$/, handle: () => json({ id: 't2', messages: [message('m2', 't2', ['INBOX'])] }) },
+      ]).fetchImpl,
+    });
+    expect((await pool.query("SELECT total_count, unread_count FROM folders WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID])).rows)
+      .toEqual([{ total_count: 2, unread_count: 1 }]);
+  });
+
+  it('reconciles hidden Gmail rows once, after the history delta', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    await inTransaction(async client => {
+      const syncStateId = await ensureSyncState(client, { userId: USER_ID, connectionId, accountId: ACCOUNT_ID, feature: 'mail', coverage: 'history' });
+      await client.query("UPDATE sync_states SET cursor = '1000' WHERE id = $1", [syncStateId]);
+      await applyGmailThread(client, { accountId: ACCOUNT_ID, pathByLabelId: new Map([['INBOX', 'INBOX']]) }, {
+        id: 't1', messages: [message('hidden-1', 't1', ['INBOX'])],
+      });
+    });
+    await pool.query('UPDATE messages SET is_deleted = true, provider_visibility_checked_at = NULL WHERE account_id = $1', [ACCOUNT_ID]);
+
+    const provider = fakeGmail([
+      { match: /\/history$/, handle: () => json({ historyId: '1001', history: [] }) },
+      { match: /\/messages\/hidden-1$/, handle: () => json(message('hidden-1', 't1', ['INBOX'])) },
+    ]);
+    await syncGmailMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl,
+      maintenanceIntervalMs: 0,
+    });
+
+    const historyIndex = provider.urls.findIndex(raw => new URL(raw).pathname.endsWith('/history'));
+    const reads = provider.urls
+      .map((raw, index) => ({ path: new URL(raw).pathname, index }))
+      .filter(entry => entry.path.endsWith('/messages/hidden-1'));
+    // Exactly one provider read, and only after the delta: the former pre-lease
+    // reconciliation ran the same candidates a second time before the lease.
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.index).toBeGreaterThan(historyIndex);
+  });
+
+  it('skips the label snapshot when labels.list is unchanged', async () => {
+    const connectionId = await seedConnection();
+    await syncGmailMailLabels({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl });
+    // If the snapshot were applied again it would overwrite this with the
+    // provider's (absent) counters, then the aggregate would recompute them.
+    await pool.query("UPDATE folders SET unread_count = 42 WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID]);
+
+    const again = await syncGmailMailLabelsForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeGmail([{ match: /\/labels$/, handle: () => json(LABELS) }]).fetchImpl,
+    });
+    expect(again).toMatchObject({ changed: false, created: 0, updated: 0, renamed: 0, deleted: 0 });
+    expect((await pool.query("SELECT unread_count FROM folders WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID])).rows)
+      .toEqual([{ unread_count: 42 }]);
   });
 });

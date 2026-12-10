@@ -76,6 +76,9 @@ afterEach(() => {
   mocks.syncGraphCalendar.mockReset();
   mocks.syncGraphMailFolders.mockReset();
   mocks.syncGraphMailMessagesForAccount.mockReset().mockResolvedValue({ accountId: 'account-1' });
+  mocks.syncGmailMailLabelsForAccount.mockReset();
+  mocks.syncGmailMailMessagesForAccount.mockReset();
+  mocks.listGmailMailAccounts.mockReset();
   mocks.googleConfigured.value = true;
   mocks.microsoftConfigured.value = true;
   mocks.featureEnabled.value = true;
@@ -452,6 +455,30 @@ describe('push hint mail dispatch', () => {
 
     expect(mocks.syncGmailMailLabelsForAccount).toHaveBeenCalled();
     expect(mocks.syncGmailMailMessagesForAccount).toHaveBeenCalled();
+  });
+
+  it('runs only the label snapshot for a Gmail label hint', async () => {
+    mocks.listGmailMailAccounts.mockResolvedValueOnce(['account-1']);
+    mocks.syncGmailMailLabelsForAccount.mockResolvedValueOnce({ labels: 1, changed: false });
+
+    await expect(runProviderSyncForHint({
+      userId: 'user-1', connectionId: 'connection-1', provider: 'google', resourceType: 'mail_labels',
+    })).resolves.toMatchObject({ ran: true });
+
+    expect(mocks.syncGmailMailLabelsForAccount).toHaveBeenCalled();
+    expect(mocks.syncGmailMailMessagesForAccount).not.toHaveBeenCalled();
+  });
+
+  it('runs only the history delta for a Gmail message hint', async () => {
+    mocks.listGmailMailAccounts.mockResolvedValueOnce(['account-1']);
+    mocks.syncGmailMailMessagesForAccount.mockResolvedValueOnce({ messages: 1 });
+
+    await expect(runProviderSyncForHint({
+      userId: 'user-1', connectionId: 'connection-1', provider: 'google', resourceType: 'mail_messages',
+    })).resolves.toMatchObject({ ran: true });
+
+    expect(mocks.syncGmailMailMessagesForAccount).toHaveBeenCalled();
+    expect(mocks.syncGmailMailLabelsForAccount).not.toHaveBeenCalled();
   });
 });
 
