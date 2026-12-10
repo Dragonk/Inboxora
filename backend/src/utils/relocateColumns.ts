@@ -28,7 +28,7 @@ export const RELOCATE_COPY_COLS = [
   'sender_name', 'sender_email',
   'snippet_attempted_at', 'provider_labels', 'is_archived', 'parsed_headers',
   'graph_reader_body_complete', 'body_cache_refreshed_at',
-  'body_last_opened_at', 'body_cache_evicted_at', 'provider_visibility_checked_at',
+  'body_last_opened_at', 'body_cache_evicted_at', 'body_cid_unresolved_at', 'provider_visibility_checked_at',
   'body_prefetch_after',
   // Conversation Engine v2 columns — preserved on relocate so identity (LogicalMessage,
   // conversation, canonical Message-ID, provider IDs, threading evidence) survives

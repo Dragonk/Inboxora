@@ -6,6 +6,7 @@ import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/mess
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
 import { cachedMailCount, invalidateMailCounts } from '../services/mailCountCache.js';
 import { startEmptyFolderJob } from '../services/folderEmptyJobs.js';
+import { createHash } from 'node:crypto';
 import { Router } from 'express';
 import type { UnifiedInboxAccount } from '../services/unifiedInbox.js';
 import type { Archiver, ArchiverOptions } from 'archiver';
@@ -402,14 +403,208 @@ function fetchWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+// ── Body serve path ───────────────────────────────────────────────────────
+// Every body open used to run a dozen full passes over the HTML (five cid/http
+// regexes, head stripping, snippet regeneration, remote-image detection and the
+// default blocking pass) and write body_last_opened_at unconditionally. The
+// served format is now versioned and memoized: the blocked-image variant is
+// computed once per body and image policy, conditional requests are answered
+// from an ETag before any transformation, and access is recorded at most once
+// per debounce window. Neither the sanitization policy nor the cached canonical
+// body changes; the blocked variant is still a response-time projection that is
+// never written back.
+const BODY_SERVE_VERSION = 'body-serve-v2';
+const BODY_ACCESS_DEBOUNCE_SQL = "(m.body_last_opened_at IS NULL OR m.body_last_opened_at < clock_timestamp() - INTERVAL '1 hour')";
+// An unresolved-cid marker suppresses provider retries only for this long: a
+// body that could not resolve once still gets another attempt eventually.
+const CID_UNRESOLVED_RETRY_MS = 24 * 60 * 60 * 1000;
+
+interface BodyLoadOutcome {
+  status: number;
+  payload: Record<string, unknown>;
+}
+
+interface ServedBodyVariant {
+  /** The blocked HTML, or null when the body has no remote images. */
+  blockedHtml: string | null;
+}
+
+// Versioned fingerprint of everything that determines a served response. It is
+// the ETag and the memo key, so a change to the body, the attachments, the
+// sender or the image policy can never reuse an older variant.
+function servedBodyEtag(parts: readonly unknown[]): string {
+  const hash = createHash('sha1').update(BODY_SERVE_VERSION);
+  for (const part of parts) {
+    hash.update('\u0000');
+    hash.update(typeof part === 'string' ? part : JSON.stringify(part ?? null));
+  }
+  return `"${hash.digest('base64url')}"`;
+}
+
+function cidMarkerBlocksRefetch(value: unknown): boolean {
+  if (!value) return false;
+  const at = value instanceof Date ? value.getTime() : Date.parse(String(value));
+  return Number.isFinite(at) && Date.now() - at < CID_UNRESOLVED_RETRY_MS;
+}
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  return header.split(',').some(candidate => {
+    const value = candidate.trim();
+    return value === '*' || value === etag || value === `W/${etag}`;
+  });
+}
+
+const SERVED_BODY_VARIANTS_MAX_ENTRIES = 128;
+const SERVED_BODY_VARIANTS_MAX_CHARS = 32 * 1024 * 1024;
+const servedBodyVariants = new Map<string, ServedBodyVariant>();
+let servedBodyVariantChars = 0;
+
+function readServedBodyVariant(key: string): ServedBodyVariant | undefined {
+  const hit = servedBodyVariants.get(key);
+  if (!hit) return undefined;
+  // Map iteration order is the LRU order: refresh the entry on every hit.
+  servedBodyVariants.delete(key);
+  servedBodyVariants.set(key, hit);
+  return hit;
+}
+
+function rememberServedBodyVariant(key: string, variant: ServedBodyVariant): void {
+  const size = variant.blockedHtml?.length ?? 0;
+  if (size > SERVED_BODY_VARIANTS_MAX_CHARS) return; // one huge body never fills the budget
+  const previous = servedBodyVariants.get(key);
+  if (previous) {
+    servedBodyVariantChars -= previous.blockedHtml?.length ?? 0;
+    servedBodyVariants.delete(key);
+  }
+  servedBodyVariants.set(key, variant);
+  servedBodyVariantChars += size;
+  while (servedBodyVariants.size > SERVED_BODY_VARIANTS_MAX_ENTRIES || servedBodyVariantChars > SERVED_BODY_VARIANTS_MAX_CHARS) {
+    const oldest = servedBodyVariants.keys().next();
+    if (oldest.done) break;
+    const evicted = servedBodyVariants.get(oldest.value);
+    servedBodyVariants.delete(oldest.value);
+    servedBodyVariantChars -= evicted?.blockedHtml?.length ?? 0;
+  }
+}
+
+// Per-process single flight: two tabs (or a prefetch plus an open) that miss at
+// the same time share one provider fetch, sanitize and cache write.
+const bodyLoadFlights = new Map<string, { promise: Promise<BodyLoadOutcome> }>();
+
+function loadMessageBodyOnce(id: string, load: () => Promise<BodyLoadOutcome>): Promise<BodyLoadOutcome> {
+  const existing = bodyLoadFlights.get(id);
+  if (existing) return existing.promise;
+  const entry = { promise: Promise.resolve<BodyLoadOutcome>({ status: 500, payload: {} }) };
+  entry.promise = load().finally(() => {
+    if (bodyLoadFlights.get(id) === entry) bodyLoadFlights.delete(id);
+  });
+  bodyLoadFlights.set(id, entry);
+  return entry.promise;
+}
+
+/** Test helper: forget memoized serve variants and in-flight body loads. */
+export function resetBodyServeCachesForTests(): void {
+  servedBodyVariants.clear();
+  servedBodyVariantChars = 0;
+  bodyLoadFlights.clear();
+}
+
+interface BodyServePolicy {
+  skipBlocking: boolean;
+  blocks: boolean;
+  /** The client explicitly asked for the plain-text alternative as well. */
+  includeText: boolean;
+}
+
+function bodyServePolicy(req: ExpressRequest, message: ReadMessageRow): BodyServePolicy {
+  // Exactly the legacy opt-in of this route: a bare `remoteImages=1` loosens
+  // blocking. The stored preference/whitelist decides the default policy.
+  const skipBlocking = req.query.remoteImages === '1';
+  return {
+    skipBlocking,
+    blocks: !skipBlocking && shouldBlockRemoteImages(message.preferences, message),
+    includeText: req.query.includeText === '1',
+  };
+}
+
+// Every response variant input: the image policy AND whether the text
+// alternative is part of the payload. A 304 may only answer the exact variant.
+function bodyPolicyKey(policy: BodyServePolicy): string {
+  const images = policy.skipBlocking ? 'raw' : policy.blocks ? 'blocked' : 'allowed';
+  return `${images}:${policy.includeText ? 'text' : 'html'}`;
+}
+
+function payloadEtag(payload: Record<string, unknown>, policy: BodyServePolicy): string {
+  return servedBodyEtag([
+    payload.html, payload.text, payload.attachments, payload.attachmentsIncomplete,
+    payload.attachmentError ?? null, payload.senderEmail, payload.senderName,
+    payload.calendarInvitation === true, bodyPolicyKey(policy),
+  ]);
+}
+
+function sendBodyPayload(
+  req: ExpressRequest,
+  res: ExpressResponse,
+  policy: BodyServePolicy,
+  etag: string,
+  payload: Record<string, unknown>,
+  status = 200,
+): void {
+  if (status === 200) {
+    res.set('ETag', etag);
+    res.set('Cache-Control', 'private, no-cache');
+  }
+  const html = typeof payload.html === 'string' ? payload.html : null;
+  let responseHtml = html;
+  if (policy.blocks && html) {
+    const key = `${etag}\u0000${bodyPolicyKey(policy)}`;
+    let variant = readServedBodyVariant(key);
+    if (!variant) {
+      variant = { blockedHtml: hasRemoteImages(html) ? blockRemoteImages(html) : null };
+      rememberServedBodyVariant(key, variant);
+    }
+    if (variant.blockedHtml !== null) responseHtml = variant.blockedHtml;
+  }
+  const body: Record<string, unknown> = { ...payload };
+  if (status === 200 || 'html' in payload) {
+    body.html = responseHtml;
+    body.hasBlockedRemoteImages = responseHtml !== html;
+  }
+  // The plain-text alternative doubles the payload of HTML mail. Keep it for
+  // text-only bodies and for clients that explicitly ask (search, MCP readers).
+  if (responseHtml && !policy.includeText) delete body.text;
+  res.status(status).json(body);
+}
+
+async function markCidUnresolved(id: string): Promise<void> {
+  try {
+    await query('UPDATE messages SET body_cid_unresolved_at = clock_timestamp() WHERE id = $1', [id]);
+  } catch (caught) {
+    console.warn('Could not record unresolved cid marker:', toAppError(caught).message);
+  }
+}
+
 // A UI cache hit is still an opening; Seen and sync timestamps are independent.
+// The write is debounced in the same statement, so a burst of opens (or a
+// browser-memory touch) costs one row update per window, not one per request.
 router.post('/messages/:id/body-access', async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid message id' });
-  const touched = await query(`UPDATE messages m SET body_last_opened_at=clock_timestamp()
-    FROM email_accounts a WHERE m.id=$1 AND m.account_id=a.id AND a.user_id=$2
-    RETURNING m.id`, [id,sessionUserId(req)]);
-  if (!touched.rows.length) return res.status(404).json({ error: 'Message not found' });
+  const result = await query<{ found: number; touched: number }>(`
+    WITH target AS (
+      SELECT m.id FROM messages m
+      JOIN email_accounts a ON a.id = m.account_id
+      WHERE m.id = $1 AND a.user_id = $2
+    ), touched AS (
+      UPDATE messages m SET body_last_opened_at = clock_timestamp()
+      WHERE m.id = (SELECT id FROM target)
+        AND ${BODY_ACCESS_DEBOUNCE_SQL}
+      RETURNING m.id
+    )
+    SELECT (SELECT count(*) FROM target)::int AS found, (SELECT count(*) FROM touched)::int AS touched
+  `, [id, sessionUserId(req)]);
+  if (!result.rows[0]?.found) return res.status(404).json({ error: 'Message not found' });
   res.json({ ok: true });
 });
 
@@ -443,31 +638,21 @@ export function hasHttpImgSources(html: string): boolean {
   return false;
 }
 
-// Get full message body + attachments list
-router.get('/messages/:id/body', async (req, res) => {
-  const { id } = req.params;
-  if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid message id' });
-
-  const result = await query<ReadMessageRow>(`
-    WITH accessed AS (
-      UPDATE messages m SET body_last_opened_at=clock_timestamp()
-      FROM email_accounts owner WHERE m.id=$1 AND m.account_id=owner.id AND owner.user_id=$2
-      RETURNING m.*
-    )
-    SELECT m.*, a.user_id, a.mail_transport, u.preferences, ci.message_id AS calendar_invitation_id FROM accessed m
-    JOIN email_accounts a ON m.account_id = a.id
-    JOIN users u ON u.id = a.user_id
-    LEFT JOIN inbound_calendar_invitations ci ON ci.message_id = m.id
-    WHERE m.id = $1 AND a.user_id = $2
-  `, [id, sessionUserId(req)]);
-
-  if (!result.rows.length) return res.status(404).json({ error: 'Message not found' });
-  const message = result.rows[0];
-
-  // Return cached body if available — but re-fetch when the cached HTML still
-  // contains unresolved cid: references, or http:// image URLs that were cached
-  // before the http→https upgrade was added (would be blocked as mixed content).
-  const hasCidRefs  = message.body_html && /\bcid:/i.test(message.body_html);
+// Serve one message body from the local cache when it is complete enough.
+// Returns false when the provider must be consulted. The ETag covers the
+// canonical body and every policy input, so a conditional request is answered
+// before the strip/rewrite/block passes run.
+async function serveCachedMessageBody(
+  req: ExpressRequest,
+  res: ExpressResponse,
+  message: ReadMessageRow,
+  options: { ignoreCidUnresolved?: boolean } = {},
+): Promise<boolean> {
+  // Re-fetch when the cached HTML still contains unresolved cid: references
+  // (unless a recent failed resolution was recorded), or http:// image URLs
+  // cached before the http→https upgrade (they would be blocked as mixed content).
+  const hasCidRefs = Boolean(message.body_html && /\bcid:/i.test(message.body_html)
+    && !cidMarkerBlocksRefetch(message.body_cid_unresolved_at) && !options.ignoreCidUnresolved);
   const hasHttpImgs = message.body_html && (
     // <img src="http://"> cached before the http→https upgrade
     hasHttpImgSources(message.body_html) ||
@@ -482,77 +667,91 @@ router.get('/messages/:id/body', async (req, res) => {
     || (message.gmail_reader_body_complete === true && message.gmail_attachment_metadata_complete === true);
   const graphReaderComplete = message.mail_transport !== 'microsoft_graph'
     || message.graph_attachment_metadata_complete === true;
+  // Parsed once: the same value decides completeness and is sent to the client.
   const attachmentList = typeof message.attachments === 'string' ? JSON.parse(message.attachments) : message.attachments;
   const attachmentMetadataMissing = message.has_attachments && (!Array.isArray(attachmentList) || attachmentList.length === 0);
-  if ((message.body_html || message.body_text) && !hasCidRefs && !hasHttpImgs && !attachmentMetadataMissing && gmailReaderComplete && graphReaderComplete) {
-    const attachments = message.attachments
-      ? (typeof message.attachments === 'string' ? JSON.parse(message.attachments) : message.attachments)
-      : [];
-    // Apply head-stripping to already-cached HTML so emails stored before this
-    // fix was deployed are cleaned up immediately on first view.
-    let html = message.body_html ? stripEmailHead(message.body_html) : null;
-    if (html !== message.body_html) {
-      // Update cache so subsequent views don't need to re-strip
-      query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), id]).catch(() => {});
-    }
-    // Rewrite eBay imageser URLs to direct image URLs for emails cached before this fix.
-    // imageser requires eBay session cookies (never sent cross-site) and returns 1 byte
-    // without them; the real image is always in the `imageUrl` query parameter.
-    if (html && html.includes('svcs.ebay.com/imageser')) {
-      const rewritten = rewriteEbayImageserUrls(html);
-      if (rewritten !== html) {
-        html = rewritten;
-        query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), id]).catch(() => {});
-      }
-    }
-    // Normalise bare-domain hrefs (e.g. href="benchmade.com") cached before href
-    // normalisation was added to sanitizeEmail().  Without this, clicking such links
-    // in the sandboxed iframe resolves them against the mailflow origin and opens a
-    // new mailflow tab instead of the sender's website.
-    // The prefilter is deliberately coarse (a superset of the old lookahead): it is
-    // linear on hostile HTML, and rewriteAnchorHrefs is now linear too and returns
-    // the input unchanged when no href needs rewriting.
-    if (html && /<a\b/i.test(html) && /href=/i.test(html)) {
-      const rewritten = rewriteAnchorHrefs(html);
-      if (rewritten !== html) {
-        html = rewritten;
-        query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), id]).catch(() => {});
-      }
-    }
-    // Backfill snippet when absent, or regenerate if garbled (undecoded HTML entities
-    // from before the entity-stripping fix — e.g. "&zwnj;" in preview text).
-    if (!message.snippet || snippetIsGarbled(message.snippet)) {
-      const snip = message.body_text === null || message.body_text === undefined
-        ? (html === null ? '' : buildSnippetFromHtml(html))
-        : snippetFromBody(message.body_text, html);
-      if (snip) {
-        query('UPDATE messages SET snippet = $1 WHERE id = $2', [sanitizeDbText(snip), id]).catch(() => {});
-      }
-    }
-
-    // Apply remote-image blocking at response time — never write the blocked variant
-    // back to the DB so the canonical cached HTML always has images intact.
-    const skipBlocking = req.query.remoteImages === '1';
-    let responseHtml = html;
-    let hasBlockedRemoteImages = false;
-    if (!skipBlocking && html && shouldBlockRemoteImages(message.preferences, message) && hasRemoteImages(html)) {
-      responseHtml = blockRemoteImages(html);
-      hasBlockedRemoteImages = true;
-    }
-    return res.json({ html: responseHtml, text: message.body_text, attachments, hasBlockedRemoteImages, senderEmail: message.sender_email, senderName: message.sender_name, ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}) });
+  if (!(message.body_html || message.body_text) || hasCidRefs || hasHttpImgs || attachmentMetadataMissing || !gmailReaderComplete || !graphReaderComplete) {
+    return false;
   }
 
-  // Fetch from the account's transport — signal user activity so background jobs
-  // back off during this request. A native account has no IMAP session to read.
+  const policy = bodyServePolicy(req, message);
+  const etag = servedBodyEtag([
+    message.id, message.body_html, message.body_text, JSON.stringify(attachmentList ?? []),
+    message.sender_email, message.sender_name, message.calendar_invitation_id ?? null, bodyPolicyKey(policy),
+  ]);
+  res.set('ETag', etag);
+  res.set('Cache-Control', 'private, no-cache');
+  if (etagMatches(req.get('If-None-Match'), etag)) {
+    res.status(304).end();
+    return true;
+  }
+
+  // Apply head-stripping to already-cached HTML so emails stored before this
+  // fix was deployed are cleaned up immediately on first view.
+  let html = message.body_html ? stripEmailHead(message.body_html) : null;
+  if (html !== message.body_html) {
+    // Update cache so subsequent views don't need to re-strip
+    query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), message.id]).catch(() => {});
+  }
+  // Rewrite eBay imageser URLs to direct image URLs for emails cached before this fix.
+  // imageser requires eBay session cookies (never sent cross-site) and returns 1 byte
+  // without them; the real image is always in the `imageUrl` query parameter.
+  if (html && html.includes('svcs.ebay.com/imageser')) {
+    const rewritten = rewriteEbayImageserUrls(html);
+    if (rewritten !== html) {
+      html = rewritten;
+      query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), message.id]).catch(() => {});
+    }
+  }
+  // Normalise bare-domain hrefs (e.g. href="benchmade.com") cached before href
+  // normalisation was added to sanitizeEmail().  Without this, clicking such links
+  // in the sandboxed iframe resolves them against the mailflow origin and opens a
+  // new mailflow tab instead of the sender's website.
+  // The prefilter is deliberately coarse (a superset of the old lookahead): it is
+  // linear on hostile HTML, and rewriteAnchorHrefs is now linear too and returns
+  // the input unchanged when no href needs rewriting.
+  if (html && /<a\b/i.test(html) && /href=/i.test(html)) {
+    const rewritten = rewriteAnchorHrefs(html);
+    if (rewritten !== html) {
+      html = rewritten;
+      query('UPDATE messages SET body_html = $1 WHERE id = $2', [sanitizeDbText(html), message.id]).catch(() => {});
+    }
+  }
+  // Backfill snippet when absent, or regenerate if garbled (undecoded HTML entities
+  // from before the entity-stripping fix — e.g. "&zwnj;" in preview text).
+  if (!message.snippet || snippetIsGarbled(message.snippet)) {
+    const snip = message.body_text === null || message.body_text === undefined
+      ? (html === null ? '' : buildSnippetFromHtml(html))
+      : snippetFromBody(message.body_text, html);
+    if (snip) {
+      query('UPDATE messages SET snippet = $1 WHERE id = $2', [sanitizeDbText(snip), message.id]).catch(() => {});
+    }
+  }
+
+  sendBodyPayload(req, res, policy, etag, {
+    html,
+    text: message.body_text,
+    attachments: attachmentList ?? [],
+    senderEmail: message.sender_email,
+    senderName: message.sender_name,
+    ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
+  });
+  return true;
+}
+
+// Fetch and cache one body from the account's transport. Shared by every
+// concurrent open of the same message through loadMessageBodyOnce().
+async function loadProviderBody(message: ReadMessageRow): Promise<BodyLoadOutcome> {
+  const accountResult = await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [message.account_id]);
+  const account = accountResult.rows[0];
+  if (account?.mail_transport === 'microsoft_graph') return loadGraphBody(message, account);
+  if (account?.mail_transport === 'gmail_api') return loadGmailBody(message, account);
+  return loadImapBody(message, account);
+}
+
+async function loadImapBody(message: ReadMessageRow, account: EmailAccountRow): Promise<BodyLoadOutcome> {
   try {
-    const accountResult = await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [message.account_id]);
-    const account = accountResult.rows[0];
-    if (account?.mail_transport === 'microsoft_graph') {
-      return await respondWithGraphBody(req, res, message, account);
-    }
-    if (account?.mail_transport === 'gmail_api') {
-      return await respondWithGmailBody(req, res, message, account);
-    }
+    // Signal user activity so background jobs back off during this request.
     imapManager.noteUserActivity(account.id);
 
     const { html, text, attachments } = await fetchWithTimeout(
@@ -572,40 +771,92 @@ router.get('/messages/:id/body', async (req, res) => {
          SET body_html = $1, body_text = $2, attachments = $3,
              snippet = CASE WHEN $5 != '' THEN $5 ELSE snippet END
          WHERE id = $4`,
-        [safeHtml, safeText, JSON.stringify(attachments || []), id, snip]
+        [safeHtml, safeText, JSON.stringify(attachments || []), message.id, snip]
       );
+      if (safeHtml && /\bcid:/i.test(safeHtml)) await markCidUnresolved(message.id);
     }
 
-    // Apply remote-image blocking at response time — safeHtml (unblocked) is what
-    // was written to the DB cache above, preserving the canonical body.
-    const skipBlocking = req.query.remoteImages === '1';
-    let responseHtml = safeHtml;
-    let hasBlockedRemoteImages = false;
-    if (!skipBlocking && safeHtml && shouldBlockRemoteImages(message.preferences, message) && hasRemoteImages(safeHtml)) {
-      responseHtml = blockRemoteImages(safeHtml);
-      hasBlockedRemoteImages = true;
-    }
-    res.json({ html: responseHtml, text: safeText, attachments: attachments || [], hasBlockedRemoteImages, senderEmail: message.sender_email, senderName: message.sender_name, ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}) });
+    return {
+      status: 200,
+      payload: {
+        html: safeHtml,
+        text: safeText,
+        attachments: attachments || [],
+        senderEmail: message.sender_email,
+        senderName: message.sender_name,
+        ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
+      },
+    };
   } catch (caught) {
     const err = toAppError(caught);
     const msg = err.message || 'Unknown error';
     console.error('Body fetch error:', msg);
     // Detect Gmail/IMAP throttling and surface a helpful message
-    const isThrottle = /THROTTL/i.test(msg);
-    if (isThrottle) {
-      return res.status(503).json({
-        error: 'The mail server is temporarily throttling access. Please wait a few minutes and try again.',
-        throttled: true,
-      });
+    if (/THROTTL/i.test(msg)) {
+      return {
+        status: 503,
+        payload: { error: 'The mail server is temporarily throttling access. Please wait a few minutes and try again.', throttled: true },
+      };
     }
     if (msg === 'BODY_FETCH_TIMEOUT') {
-      return res.status(504).json({
-        error: 'This message is taking too long to load — the mail server may be temporarily unreachable. Please try again.',
-        timeout: true,
-      });
+      return {
+        status: 504,
+        payload: { error: 'This message is taking too long to load — the mail server may be temporarily unreachable. Please try again.', timeout: true },
+      };
     }
-    res.status(500).json({ error: msg });
+    return { status: 500, payload: { error: msg } };
   }
+}
+
+// Get full message body + attachments list
+router.get('/messages/:id/body', async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) return res.status(400).json({ error: 'Invalid message id' });
+
+  // Record this opening only when the last one is outside the debounce window.
+  // The data-modifying CTE still runs when the outer SELECT doesn't read it, so
+  // the access timestamp and the message read stay one round trip.
+  const result = await query<ReadMessageRow>(`
+    WITH touched AS (
+      UPDATE messages m SET body_last_opened_at=clock_timestamp()
+      FROM email_accounts owner
+      WHERE m.id=$1 AND m.account_id=owner.id AND owner.user_id=$2
+        AND ${BODY_ACCESS_DEBOUNCE_SQL}
+      RETURNING m.id
+    )
+    SELECT m.*, a.user_id, a.mail_transport, u.preferences, ci.message_id AS calendar_invitation_id FROM messages m
+    JOIN email_accounts a ON m.account_id = a.id
+    JOIN users u ON u.id = a.user_id
+    LEFT JOIN inbound_calendar_invitations ci ON ci.message_id = m.id
+    WHERE m.id = $1 AND a.user_id = $2
+  `, [id, sessionUserId(req)]);
+
+  if (!result.rows.length) return res.status(404).json({ error: 'Message not found' });
+  const message = result.rows[0];
+
+  if (await serveCachedMessageBody(req, res, message)) return;
+
+  // A cached body that still has cid: references is the only reason to retry
+  // the provider on every open. After one failed attempt the marker is
+  // persisted and the cache is served from then on.
+  const cidForcedFetch = Boolean(message.body_html && /\bcid:/i.test(message.body_html) && !message.body_cid_unresolved_at);
+
+  let outcome: BodyLoadOutcome;
+  try {
+    outcome = await loadMessageBodyOnce(id, () => loadProviderBody(message));
+  } catch (caught) {
+    const err = toAppError(caught);
+    console.error('Body fetch error:', err.message || 'Unknown error');
+    return res.status(500).json({ error: err.message || 'Unknown error' });
+  }
+  // A failed cid resolution must not turn a readable cached body into an error
+  // page on every open: record the failure and serve the cache from now on.
+  if (cidForcedFetch && outcome.status >= 500 && (message.body_html || message.body_text)) {
+    await markCidUnresolved(id);
+    if (await serveCachedMessageBody(req, res, message, { ignoreCidUnresolved: true })) return;
+  }
+  const policy = bodyServePolicy(req, message);
+  sendBodyPayload(req, res, policy, payloadEtag(outcome.payload, policy), outcome.payload, outcome.status);
 });
 
 // Get full raw headers
@@ -1640,20 +1891,19 @@ async function archiveMessagesOverGmail(input: {
 }
 
 /**
- * Serve and cache the body of a Microsoft Graph message.
+ * Load and cache the body of a Microsoft Graph message.
  *
  * The result lands in the same `body_html`/`body_text`/`attachments` columns the
  * IMAP path uses, so the reading interface needs no branch and every later view is
  * served from the cache. Inline images are embedded as data URIs, which is also
  * what keeps the cached HTML out of the "unresolved `cid:`" rule that forces a
  * re-fetch on every view.
+ *
+ * Returns the outcome instead of writing the response: concurrent opens share
+ * this work through loadMessageBodyOnce(), and the caller applies the remote
+ * image policy per request.
  */
-async function respondWithGraphBody(
-  req: ExpressRequest,
-  res: ExpressResponse,
-  message: ReadMessageRow,
-  account: EmailAccountRow,
-): Promise<void> {
+async function loadGraphBody(message: ReadMessageRow, account: EmailAccountRow): Promise<BodyLoadOutcome> {
   const identity = await resolveGraphMessageIdentity({ query }, {
     messageId: message.id,
     accountId: account.id,
@@ -1666,8 +1916,7 @@ async function respondWithGraphBody(
       : identity.kind === 'binding_ambiguous'
         ? { error: 'This message has more than one possible Microsoft Graph binding', code: 'MESSAGE_BINDING_AMBIGUOUS' }
         : { error: 'This message has no Microsoft Graph identity', code: 'MESSAGE_PROVIDER_IDENTITY_MISSING' };
-    res.status(409).json(details);
-    return;
+    return { status: 409, payload: details };
   }
   const api = {
     userId: account.user_id,
@@ -1720,6 +1969,7 @@ async function respondWithGraphBody(
           WHERE id = $4`,
         [html, text, visibleAttachments ? JSON.stringify(visibleAttachments) : null, message.id, snip, attachmentProblem === null, body !== null]
       );
+      if (html && /\bcid:/i.test(html)) await markCidUnresolved(message.id);
     }
 
     // A failed refresh must not present previously known files as an empty list.
@@ -1728,24 +1978,19 @@ async function respondWithGraphBody(
       ? (typeof message.attachments === 'string' ? JSON.parse(message.attachments) : message.attachments)
       : [];
     const responseAttachments = visibleAttachments ?? cachedAttachments;
-    const skipBlocking = req.query.remoteImages === '1';
-    let responseHtml = html;
-    let hasBlockedRemoteImages = false;
-    if (!skipBlocking && html && shouldBlockRemoteImages(message.preferences, message) && hasRemoteImages(html)) {
-      responseHtml = blockRemoteImages(html);
-      hasBlockedRemoteImages = true;
-    }
-    res.json({
-      html: responseHtml,
-      text,
-      attachments: responseAttachments,
-      attachmentsIncomplete: attachmentProblem !== null,
-      ...(attachmentProblem ? { attachmentError: { code: attachmentProblem.code, retryable: attachmentProblem.retryable } } : {}),
-      hasBlockedRemoteImages,
-      senderEmail: message.sender_email,
-      senderName: message.sender_name,
-      ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
-    });
+    return {
+      status: 200,
+      payload: {
+        html,
+        text,
+        attachments: responseAttachments,
+        attachmentsIncomplete: attachmentProblem !== null,
+        ...(attachmentProblem ? { attachmentError: { code: attachmentProblem.code, retryable: attachmentProblem.retryable } } : {}),
+        senderEmail: message.sender_email,
+        senderName: message.sender_name,
+        ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
+      },
+    };
   } catch (caught) {
     const problem = caught instanceof GraphApiError ? caught : null;
     console.error('Graph body fetch error:', problem?.message ?? (caught instanceof Error ? caught.message : caught));
@@ -1762,13 +2007,13 @@ async function respondWithGraphBody(
           folderPath: message.folder,
         });
       }
-      return void res.status(404).json({ error: 'This message no longer exists in the mailbox', code: problem.code });
+      return { status: 404, payload: { error: 'This message no longer exists in the mailbox', code: problem.code } };
     }
-    if (problem?.code === 'RATE_LIMITED') return void res.status(503).json({ error: 'Microsoft Graph is throttling this mailbox. Please try again shortly.', code: problem.code, retryable: true });
+    if (problem?.code === 'RATE_LIMITED') return { status: 503, payload: { error: 'Microsoft Graph is throttling this mailbox. Please try again shortly.', code: problem.code, retryable: true } };
     if (problem && (problem.code === 'PROVIDER_AUTH_REQUIRED' || problem.code === 'INSUFFICIENT_SCOPES')) {
-      return void res.status(403).json({ error: 'Microsoft Graph refused this request. Reconnect the account or check its permissions.', code: problem.code });
+      return { status: 403, payload: { error: 'Microsoft Graph refused this request. Reconnect the account or check its permissions.', code: problem.code } };
     }
-    res.status(502).json({ error: 'Could not load the message body from Microsoft Graph' });
+    return { status: 502, payload: { error: 'Could not load the message body from Microsoft Graph' } };
   }
 }
 
@@ -1785,15 +2030,9 @@ async function respondWithGraphBody(
  * the cache columns are the same ones the IMAP path writes, so the interface needs
  * no branch. A transient empty answer never overwrites a previously good cache.
  */
-async function respondWithGmailBody(
-  req: ExpressRequest,
-  res: ExpressResponse,
-  message: ReadMessageRow,
-  account: EmailAccountRow,
-): Promise<void> {
+async function loadGmailBody(message: ReadMessageRow, account: EmailAccountRow): Promise<BodyLoadOutcome> {
   if (!account.provider_connection_id) {
-    res.status(409).json({ error: 'This Gmail account has no provider connection', code: 'ACCOUNT_PROVIDER_CONNECTION_MISSING' });
-    return;
+    return { status: 409, payload: { error: 'This Gmail account has no provider connection', code: 'ACCOUNT_PROVIDER_CONNECTION_MISSING' } };
   }
   const api = { userId: account.user_id, connectionId: account.provider_connection_id, config: googleConfigFromEnv() };
 
@@ -1804,14 +2043,12 @@ async function respondWithGmailBody(
     });
     if (identity.kind !== 'resolved') {
       const code = identity.kind === 'ambiguous' ? 'MESSAGE_BINDING_AMBIGUOUS' : 'MESSAGE_PROVIDER_IDENTITY_MISSING';
-      res.status(409).json({ error: 'This legacy Gmail message could not be matched safely to a Gmail API message', code });
-      return;
+      return { status: 409, payload: { error: 'This legacy Gmail message could not be matched safely to a Gmail API message', code } };
     }
     const providerMessageId = identity.providerMessageId;
     const content = await fetchGmailMessageContent(api, providerMessageId);
     if (content.complete === false) {
-      res.status(404).json({ error: 'This message no longer exists in the mailbox', code: 'RESOURCE_NOT_FOUND' });
-      return;
+      return { status: 404, payload: { error: 'This message no longer exists in the mailbox', code: 'RESOURCE_NOT_FOUND' } };
     }
 
     let html: string | null = null;
@@ -1838,32 +2075,28 @@ async function respondWithGmailBody(
         WHERE id = $4`,
       [html, text, JSON.stringify(visibleAttachments), message.id, snip]
     );
+    if (html && /\bcid:/i.test(html)) await markCidUnresolved(message.id);
 
-    const skipBlocking = req.query.remoteImages === '1';
-    let responseHtml = html;
-    let hasBlockedRemoteImages = false;
-    if (!skipBlocking && html && shouldBlockRemoteImages(message.preferences, message) && hasRemoteImages(html)) {
-      responseHtml = blockRemoteImages(html);
-      hasBlockedRemoteImages = true;
-    }
-    res.json({
-      html: responseHtml,
-      text,
-      attachments: visibleAttachments,
-      hasBlockedRemoteImages,
-      senderEmail: message.sender_email,
-      senderName: message.sender_name,
-      ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
-    });
+    return {
+      status: 200,
+      payload: {
+        html,
+        text,
+        attachments: visibleAttachments,
+        senderEmail: message.sender_email,
+        senderName: message.sender_name,
+        ...(message.calendar_invitation_id ? { calendarInvitation: true } : {}),
+      },
+    };
   } catch (caught) {
     const problem = caught instanceof GoogleApiError ? caught : null;
     console.error('Gmail body fetch error:', problem?.message ?? (caught instanceof Error ? caught.message : caught));
-    if (problem?.code === 'RESOURCE_NOT_FOUND') return void res.status(404).json({ error: 'This message no longer exists in the mailbox', code: problem.code });
-    if (problem?.code === 'RATE_LIMITED') return void res.status(503).json({ error: 'Gmail is throttling this mailbox. Please try again shortly.', code: problem.code, retryable: true });
+    if (problem?.code === 'RESOURCE_NOT_FOUND') return { status: 404, payload: { error: 'This message no longer exists in the mailbox', code: problem.code } };
+    if (problem?.code === 'RATE_LIMITED') return { status: 503, payload: { error: 'Gmail is throttling this mailbox. Please try again shortly.', code: problem.code, retryable: true } };
     if (problem && (problem.code === 'PROVIDER_AUTH_REQUIRED' || problem.code === 'INSUFFICIENT_SCOPES')) {
-      return void res.status(403).json({ error: 'Gmail refused this request. Reconnect the account or check its permissions.', code: problem.code });
+      return { status: 403, payload: { error: 'Gmail refused this request. Reconnect the account or check its permissions.', code: problem.code } };
     }
-    res.status(502).json({ error: 'Could not load the message body from Gmail' });
+    return { status: 502, payload: { error: 'Could not load the message body from Gmail' } };
   }
 }
 

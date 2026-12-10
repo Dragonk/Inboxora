@@ -102,6 +102,10 @@ export interface MessageBodyStatus { loading?: boolean; unavailable?: boolean; [
 const EMPTY_ACCOUNTS: StoreState['accounts'] = [];
 const UNAVAILABLE_STATUS: MessageBodyStatus = { unavailable: true };
 const REFRESH_COALESCE_MS = 250;
+// A data refresh re-creates loadBody and re-runs the expanded effect, but it is
+// not a new opening. Record browser-memory access at most once per copy per
+// window; the backend debounces the write as well.
+const BODY_ACCESS_TOUCH_DEBOUNCE_MS = 60_000;
 
 /** Keep a callback's identity stable while always invoking the latest closure. */
 function useLatestCallback<Args extends unknown[], Result>(callback: (...args: Args) => Result): (...args: Args) => Result {
@@ -125,6 +129,7 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   const bodiesRef = useRef(new ByteLruCache<MessageBody>(MESSAGE_BODY_CACHE_BUDGET_BYTES));
   const statusRef = useRef<Record<string, MessageBodyStatus>>({});
   const aborters = useRef<Map<string, AbortController>>(new Map());
+  const lastTouchedAt = useRef<Map<string, number>>(new Map());
   const readerRef = useRef<HTMLDivElement | null>(null);
   const autoReadStarted = useRef<Set<string>>(new Set());
   const completedNavigationRef = useRef<Set<string>>(new Set());
@@ -151,7 +156,7 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
   useEffect(() => {
     let active = true;
     const isCurrentScope = captureReaderScope();
-    bodiesRef.current.clear(); statusRef.current = {}; autoReadStarted.current = new Set(); completedNavigationRef.current = new Set(); navigationStateRef.current = new Map();
+    bodiesRef.current.clear(); statusRef.current = {}; autoReadStarted.current = new Set(); completedNavigationRef.current = new Set(); navigationStateRef.current = new Map(); lastTouchedAt.current = new Map();
     setActiveTargetLogicalId(null);
     setData(null); setError(null); setBodiesByCopy({}); setBodyStatusByCopy({}); setExpanded(new Set());
     // P1-B: Load the native thread (primary) and CE detail (enrichment) in parallel.
@@ -387,8 +392,13 @@ export default function ConversationReader({ conversationId, targetLogicalMessag
     if (!physicalCopyId) return Promise.resolve();
     const currentStatus = statusRef.current[physicalCopyId];
     if (!force && bodiesRef.current.get(physicalCopyId)) {
+      // Re-expanding or a live refresh is not a new opening: one touch per copy
+      // per window is enough for cache retention.
+      const now = Date.now();
+      if (now - (lastTouchedAt.current.get(physicalCopyId) ?? 0) < BODY_ACCESS_TOUCH_DEBOUNCE_MS) return Promise.resolve();
+      lastTouchedAt.current.set(physicalCopyId, now);
       return api.touchMessageBody(physicalCopyId).then(() => undefined)
-        .catch(() => { console.warn('Could not record conversation cache access'); });
+        .catch(() => { lastTouchedAt.current.delete(physicalCopyId); console.warn('Could not record conversation cache access'); });
     }
     if (!force && (currentStatus?.loading || currentStatus?.error)) return Promise.resolve();
     aborters.current.get(physicalCopyId)?.abort();
