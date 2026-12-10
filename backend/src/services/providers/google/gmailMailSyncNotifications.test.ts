@@ -19,7 +19,7 @@ describe('Gmail new-mail notification parity', () => {
     assert.match(source, /scheduleProviderMailNotifications\(\{ userId: input\.userId, rowIds: notifyRowIds \}\);/);
     // The incremental feed forwards the created rows...
     assert.match(source, /await afterIngest\(applied\.rowIds, 'INBOX', applied\.insertedRowIds\);/);
-    assert.match(source, /\(rowIds, _labelPath, notifyRowIds\) => afterIngest\(rowIds, 'INBOX', notifyRowIds\)\);/);
+    assert.match(source, /\(rowIds, _labelPath, notifyRowIds\) => afterIngest\(rowIds, 'INBOX', notifyRowIds\)/);
     // ...and the baseline, which enumerates history, does not.
     const baselineCall = /await afterIngest\(applied\.rowIds, target\.folderPath\);/;
     assert.match(source, baselineCall);
