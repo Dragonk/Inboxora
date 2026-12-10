@@ -130,7 +130,11 @@ describe('GET /api/mail/conversations list contract', () => {
     expect(sql).toContain('COUNT(m.id)::int AS copy_count');
     expect(sql).toContain('EXISTS (SELECT 1 FROM messages m_entry');
     expect(sql).toContain('m_entry.folder = $3');
-    expect(sql).toContain('JOIN messages m ON m.conversation_id = c.id AND m.account_id = c.account_id');
+    // A8: the canonical-copy projection is materialized once for the page and
+    // every aggregate/lateral reads that CTE instead of repeating the anti-join.
+    expect(sql).toContain('visible AS MATERIALIZED');
+    expect(sql).toContain('JOIN visible m ON m.conversation_id = c.id AND m.account_id = c.account_id');
+    expect(sql.match(/graph_legacy_message_bindings vb/g)).toHaveLength(2);
     expect(sql).toContain('WHERE lm.conversation_id = c.id AND lm.account_id = c.account_id');
     expect(sql).not.toContain('COUNT(DISTINCT m.message_id)');
     // Page isolation: the CTE that touches conversations is limited, and the

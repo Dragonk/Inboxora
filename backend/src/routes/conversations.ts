@@ -115,6 +115,18 @@ router.get('/conversations', async (req: Request, res: Response) => {
          ${cursorFilter}
        ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id DESC
        LIMIT $${limitParam}
+    ),
+    visible AS MATERIALIZED (
+      -- One evaluation of the canonical-copy projection for the whole page.
+      -- The aggregate and every lateral below read this set instead of
+      -- repeating the anti-join, which is the audit's A8 fix.
+      SELECT m.id, m.conversation_id, m.account_id, m.logical_message_id, m.folder,
+             m.date, m.subject, m.snippet, m.from_name, m.from_email,
+             m.is_read, m.is_starred, m.has_attachments
+        FROM messages m
+        JOIN page p ON p.conversation_id = m.conversation_id
+       WHERE m.is_deleted = false
+         AND (${visiblePhysicalMessageSql})
     )
     SELECT c.id AS conversation_id, c.account_id, c.kind, c.canonical_subject,
            MIN(m.date) AS first_message_at, MAX(m.date) AS last_message_at,
@@ -137,15 +149,14 @@ router.get('/conversations', async (req: Request, res: Response) => {
            top_latest.has_attachments AS latest_copy_has_attachments
       FROM page p
       JOIN conversations c ON c.id = p.conversation_id AND c.user_id = $1
-      JOIN messages m ON m.conversation_id = c.id AND m.account_id = c.account_id AND m.is_deleted = false AND (${visiblePhysicalMessageSql})
+      JOIN visible m ON m.conversation_id = c.id AND m.account_id = c.account_id
       LEFT JOIN LATERAL (
         SELECT m_copy.id, m_copy.folder, m_copy.date, m_copy.subject, m_copy.snippet,
                m_copy.from_name, m_copy.from_email, m_copy.is_read, m_copy.is_starred,
                m_copy.has_attachments, lm.direction
           FROM logical_messages lm
-          JOIN messages m_copy ON m_copy.logical_message_id = lm.id
+          JOIN visible m_copy ON m_copy.logical_message_id = lm.id
             AND m_copy.conversation_id = c.id AND m_copy.account_id = c.account_id
-            AND m_copy.is_deleted = false AND (${visiblePhysicalMessageForAlias('m_copy')})
          WHERE lm.conversation_id = c.id AND lm.account_id = c.account_id
          ORDER BY lm.message_date DESC NULLS LAST, m_copy.date DESC NULLS LAST, m_copy.id DESC
          LIMIT 1
@@ -167,16 +178,15 @@ router.get('/conversations', async (req: Request, res: Response) => {
                  preferred_copy.id AS copy_id, preferred_copy.folder, preferred_copy.snippet,
                  preferred_copy.from_name, preferred_copy.from_email, preferred_copy.account_id,
                  COALESCE(preferred_copy.has_attachments, false) AS has_attachments,
-                 EXISTS (SELECT 1 FROM messages m_unread WHERE m_unread.logical_message_id = lm.id AND m_unread.conversation_id = c.id AND m_unread.account_id = c.account_id AND NOT m_unread.is_deleted AND NOT m_unread.is_read AND (${visiblePhysicalMessageForAlias('m_unread')})) AS unread
+                 EXISTS (SELECT 1 FROM visible m_unread WHERE m_unread.logical_message_id = lm.id AND m_unread.conversation_id = c.id AND m_unread.account_id = c.account_id AND NOT m_unread.is_read) AS unread
             FROM logical_messages lm
             JOIN LATERAL (
               SELECT m_copy.id, m_copy.folder, m_copy.snippet, m_copy.from_name,
                      m_copy.from_email, m_copy.account_id, m_copy.has_attachments, m_copy.is_read
-                FROM messages m_copy
+                FROM visible m_copy
                WHERE m_copy.logical_message_id = lm.id
                  AND m_copy.conversation_id = c.id
                  AND m_copy.account_id = c.account_id
-                 AND m_copy.is_deleted = false AND (${visiblePhysicalMessageForAlias('m_copy')})
                ORDER BY ${preferredCopyOrder} m_copy.date DESC NULLS LAST, m_copy.id DESC
                LIMIT 1
             ) preferred_copy ON true
@@ -186,9 +196,8 @@ router.get('/conversations', async (req: Request, res: Response) => {
           SELECT lm_latest.id
             FROM logical_messages lm_latest
            WHERE lm_latest.conversation_id = c.id AND lm_latest.account_id = c.account_id
-             AND EXISTS (SELECT 1 FROM messages m_latest WHERE m_latest.logical_message_id = lm_latest.id
-               AND m_latest.conversation_id = c.id AND m_latest.account_id = c.account_id
-               AND m_latest.is_deleted = false AND (${visiblePhysicalMessageForAlias('m_latest')}))
+             AND EXISTS (SELECT 1 FROM visible m_latest WHERE m_latest.logical_message_id = lm_latest.id
+               AND m_latest.conversation_id = c.id AND m_latest.account_id = c.account_id)
            ORDER BY lm_latest.message_date DESC NULLS LAST, lm_latest.id DESC
            LIMIT 1
         ) top_latest_logical ON true

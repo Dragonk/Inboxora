@@ -182,6 +182,19 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('indexes the graph legacy binding anti-join in 0184 after 0183 without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0183_contact_list_and_lookup_indexes.sql') + 1]).toBe('0184_graph_binding_legacy_lookup.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0184_graph_binding_legacy_lookup.sql'), 'utf8');
+    expect(sql).toMatch(/^--\s*no-transaction/m);
+    // The anti-join enters on (legacy_message_id, account_id) with status 'bound';
+    // the partial predicate must match what visiblePhysicalMessageSql requires.
+    expect(sql).toContain(`CREATE INDEX CONCURRENTLY IF NOT EXISTS graph_legacy_message_bindings_legacy_lookup_idx
+  ON graph_legacy_message_bindings (legacy_message_id, account_id)
+  WHERE status = 'bound';`);
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');

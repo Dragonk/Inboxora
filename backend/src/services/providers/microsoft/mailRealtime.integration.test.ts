@@ -5,6 +5,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { query, withTransaction } from '../../db.js';
 import { setupWebSocket } from '../../websocket.js';
 import { readUnreadInboxCounts } from '../../unreadInboxCounts.js';
+import { resetMailCountCache } from '../../mailCountCache.js';
 import { MICROSOFT_GRANT_AUDIENCE, MICROSOFT_ISSUER, storeOAuthGrant, upsertProviderConnection } from '../../providerAuthService.js';
 import { syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './graphMailSync.js';
 
@@ -94,6 +95,7 @@ suite('PR14 committed Graph changes reach an authenticated real WebSocket', () =
   beforeEach(async () => {
     await query('DELETE FROM provider_connections WHERE user_id=$1', [USER]);
     await query('DELETE FROM email_accounts WHERE user_id=$1', [USER]);
+    resetMailCountCache();
     connectionId = await withTransaction(async client => {
       const id = await upsertProviderConnection(client, { userId: USER, provider: 'microsoft', issuer: MICROSOFT_ISSUER, subject: 'pr14-fixture' });
       await storeOAuthGrant(client, { connectionId: id, audience: MICROSOFT_GRANT_AUDIENCE,
