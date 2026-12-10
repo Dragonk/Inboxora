@@ -190,6 +190,8 @@ describe('migration integrity', () => {
     // and old `mail` hints keep working after the deploy.
     expect(sql).toContain("CHECK (resource_type IN ('mail', 'calendar', 'contacts', 'mail_labels', 'mail_messages'))");
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('indexes the graph legacy binding anti-join in 0184 after 0183 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0183_contact_list_and_lookup_indexes.sql') + 1]).toBe('0184_graph_binding_legacy_lookup.sql');
