@@ -392,7 +392,7 @@ async function loadForwardContent({ row, account, imapManager }: {
       const providerMessageId = row.provider_message_id;
       const content = await fetchGmailMessageContent(api, providerMessageId);
       if (content.html) {
-        const inline = await collectGmailInlineImages(api, providerMessageId, content.attachments);
+        const inline = await collectGmailInlineImages(api, providerMessageId, content.attachments, { payload: content.payload });
         html = embedGmailInlineImages(content.html, inline);
       } else if (content.text) {
         text = content.text;

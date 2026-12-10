@@ -1,14 +1,18 @@
 import { readMailPrefetchLimit } from './mailPrefetchSettings.js';
 import { pool } from './db.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
-import { fetchGmailMessageContent, collectGmailInlineImages, embedGmailInlineImages, localAttachmentsForGmail } from './providers/google/gmailMailBody.js';
+import { fetchGmailMessageContent, localAttachmentsForGmail } from './providers/google/gmailMailBody.js';
 import { fetchGraphMessageBody } from './providers/microsoft/graphMailBody.js';
 import { immutableIdsEnabled } from './providers/microsoft/graphMessageIdType.js';
 import { sanitizeEmail } from './emailSanitizer.js';
 import { snippetFromBody } from './messageParser.js';
 import { toAppError } from '../utils/errors.js';
+import { mapConcurrent } from '../utils/mapConcurrent.js';
 
 export const MAX_PREFETCH_CACHE_BYTES = 2 * 1024 * 1024;
+// A speculative warm must never compete with foreground reads or a sync:
+// at most this many provider reads run at once for one prefetch pass.
+export const MAIL_BODY_PREFETCH_CONCURRENCY = 3;
 const active = new Set<string>();
 
 export interface PrefetchAccount {
@@ -46,12 +50,11 @@ export async function readNativePrefetchBody(
     const content = await fetchGmailMessageContent(api, message.provider_message_id);
     if (content.complete === false) return null;
     if (Buffer.byteLength(content.html ?? '') + Buffer.byteLength(content.text ?? '') > MAX_PREFETCH_CACHE_BYTES) return null;
-    let html = content.html;
-    if (html && /\bcid:/i.test(html)) {
-      const inline = await collectGmailInlineImages(api, message.provider_message_id, content.attachments, { maxImages: 3, maxBytes: 512 * 1024 });
-      html = embedGmailInlineImages(html, inline);
-    }
-    return { html, text: content.text, attachments: localAttachmentsForGmail(content.attachments), gmailComplete: true };
+    // Inline images are deliberately NOT downloaded here: a speculative warm
+    // should not turn one message into a full MIME tree plus N image calls.
+    // The reader path resolves them (bounded, from the MIME tree it already
+    // fetched) and rewrites the cache when the message is actually opened.
+    return { html: content.html, text: content.text, attachments: localAttachmentsForGmail(content.attachments), gmailComplete: true };
   }
   if (account.mail_transport === 'microsoft_graph') {
     const body = await fetchGraphMessageBody({ userId: account.user_id, connectionId,
@@ -66,10 +69,20 @@ export async function readNativePrefetchBody(
 
 /** Best-effort warming of the admin-configured visible window, at most two accounts
  * per process, one request stream per account across replicas. There is no
- * durable mailbox-wide queue: switching folders cannot enqueue the whole inbox. */
-export async function prefetchVisibleBodies(account: PrefetchAccount, ids: string[], read: BodyPrefetchReader): Promise<void> {
+ * durable mailbox-wide queue: switching folders cannot enqueue the whole inbox.
+ * `isSyncRunning` pauses the speculative pass while that account's mail sync is
+ * running, so provider work stays with the sync. */
+export async function prefetchVisibleBodies(
+  account: PrefetchAccount,
+  ids: string[],
+  read: BodyPrefetchReader,
+  options: { isSyncRunning?: () => boolean } = {},
+): Promise<void> {
   if (!bodyPrefetchEnabled() || active.has(account.id) || active.size >= 2) return;
   if (!ids.length) return;
+  // Do not even claim rows while a sync owns the mailbox; the claim would
+  // otherwise delay the next speculative pass by five minutes.
+  if (options.isSyncRunning?.()) return;
   active.add(account.id);
   const client = await pool.connect().catch(error => { active.delete(account.id); throw error; });
   const transport = account.mail_transport || 'imap_smtp';
@@ -132,16 +145,23 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
       console.warn('Visible body prefetch paused:', toAppError(error).code ?? 'READ_FAILED');
       return;
     }
-    for (const message of claimed) {
+    // Bounded concurrency: a few speculative reads overlap instead of one
+    // provider round trip after another, but never enough to compete with a
+    // foreground open. The first failure pauses the rest exactly like the
+    // sequential loop used to break.
+    let paused = false;
+    await mapConcurrent(claimed, MAIL_BODY_PREFETCH_CONCURRENCY, async (message) => {
+      if (paused) return;
+      if (options.isSyncRunning?.()) { paused = true; return; }
       try {
         const body = await read(message, immutableIds);
-        if (!body) continue;
+        if (!body) return;
         const clean = (s: string | null) => s === null ? null : s.replace(/\0/g,'');
         const html = body.html ? clean(sanitizeEmail(body.html)) : null;
         const text = clean(body.text);
         const attachments = body.attachments ? JSON.stringify(body.attachments) : null;
-        if (Buffer.byteLength(html ?? '')+Buffer.byteLength(text ?? '')+Buffer.byteLength(attachments ?? '') > MAX_PREFETCH_CACHE_BYTES) continue;
-        if (!html && !text && !body.gmailComplete) continue;
+        if (Buffer.byteLength(html ?? '')+Buffer.byteLength(text ?? '')+Buffer.byteLength(attachments ?? '') > MAX_PREFETCH_CACHE_BYTES) return;
+        if (!html && !text && !body.gmailComplete) return;
         // Fence late completion by tenant, provider binding and row version;
         // never overwrite a body a foreground reader has already populated.
         await pool.query(`UPDATE messages m SET body_html=$1,body_text=$2,
@@ -160,12 +180,12 @@ export async function prefetchVisibleBodies(account: PrefetchAccount, ids: strin
         [html,text,attachments,body.gmailComplete===true,snippetFromBody(text ?? '',html),message.id,account.id,account.user_id,
           transport,account.provider_connection_id ?? null,message.provider_message_id,message.row_version,native,body.graphComplete===true]);
       } catch (error) {
+        paused = true;
         await pool.query('UPDATE email_accounts SET body_prefetch_after=NOW()+$3*INTERVAL \'1 second\' WHERE id=$1 AND user_id=$2',
           [account.id,account.user_id,prefetchRetrySeconds(error)]);
         console.warn('Visible body prefetch paused:', toAppError(error).code ?? 'READ_FAILED');
-        break;
       }
-    }
+    });
   } finally {
     active.delete(account.id);
   }

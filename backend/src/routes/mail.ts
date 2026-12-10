@@ -2110,7 +2110,9 @@ async function loadGmailBody(message: ReadMessageRow, account: EmailAccountRow):
     let html: string | null = null;
     let text: string | null = null;
     if (content.html !== null) {
-      const inline = await collectGmailInlineImages(api, providerMessageId, content.attachments);
+      // Reuse the MIME tree this read already fetched: inline parts referenced as
+      // `gmail-part:` resolve from it instead of re-reading the whole message per image.
+      const inline = await collectGmailInlineImages(api, providerMessageId, content.attachments, { payload: content.payload });
       html = sanitizeDbText(sanitizeEmail(embedGmailInlineImages(content.html, inline)));
     }
     if (content.text !== null) text = sanitizeDbText(content.text);
