@@ -1,4 +1,4 @@
-import { eventMatchesSearch } from './eventSearch.js';
+import { eventMatchesSearch } from '../utils/eventSearch.js';
 import { z } from 'zod';
 import { query } from '../services/db.js';
 import { collectionIsWritable } from '../services/providerAccess.js';
@@ -29,14 +29,20 @@ async function requireEvent(grant: Grant, eventId: string, expectedEtag?: string
   return event;
 }
 const rangeShape = { from: instant, to: instant, calendarIds: z.array(id).min(1).max(100).optional() };
-async function calendarRange(grant: Grant, args: z.infer<z.ZodObject<typeof rangeShape>>) {
+async function calendarRange(grant: Grant, args: z.infer<z.ZodObject<typeof rangeShape>>,
+  read: { limit?: number; offset?: number; search?: string } = {}) {
   const duration = new Date(args.to).getTime() - new Date(args.from).getTime();
   if (duration <= 0 || duration > 366 * 86400000) throw new McpError('INVALID_RANGE', 'Choose a positive range of at most 366 days.', 400);
   const permitted = await permittedCalendars(grant);
   const ids = args.calendarIds ?? permitted.map(calendar => String(calendar.id));
   if (ids.some(value => !permitted.some(calendar => calendar.id === value))) throw new McpError('RESOURCE_FORBIDDEN', 'A selected calendar is outside the integration permissions.');
   if (!ids.length) return { events: [] as Record<string, unknown>[], truncated: false, incompleteSeries: [] as unknown[], calendarIds: ids };
-  const response = await domainRead(grant.user_id, queryPath('/calendar/events', { from: args.from, to: args.to, calendarIds: ids.join(',') }));
+  // Paging and the search prefilter belong to the domain read: materialising
+  // the whole 366-day range here only to discard all but one page repeats the
+  // query, projection and sort on every page request.
+  const response = await domainRead(grant.user_id, queryPath('/calendar/events', {
+    from: args.from, to: args.to, calendarIds: ids.join(','), limit: read.limit, offset: read.offset, q: read.search,
+  }));
   return { events: records(response.events).filter(event => ids.includes(String(event.calendar_id))).map(event => selectedFields(event, eventFields)),
     truncated: response.truncated === true || (Array.isArray(response.incompleteSeries) && response.incompleteSeries.length > 0), incompleteSeries: Array.isArray(response.incompleteSeries) ? response.incompleteSeries : [], calendarIds: ids };
 }
@@ -85,12 +91,18 @@ const reminderSettingsShape = { enabled: z.boolean().optional(), minutes: z.numb
 export const calendarTools = [
   readTool('list_calendars', 'List every permitted calendar, including hidden, local, CalDAV, subscribed ICS/webcal, imported and native provider calendars. Read-only sources remain read-only.', 'calendar.read', {}, async grant => ({ calendars: await permittedCalendars(grant) })),
   readTool('list_events', 'List calendar occurrences in a bounded time range, across all permitted calendars by default, including hidden calendars. Recurrences are expanded by Inboxora. Check truncated before treating the result as complete.', 'calendar.read', { ...rangeShape, ...page }, async (grant, args) => {
-    const result = await calendarRange(grant, args);
-    return { ...result, events: result.events.slice(args.offset, args.offset + args.limit), nextOffset: args.offset + args.limit < result.events.length ? args.offset + args.limit : null };
+    // One row beyond the page makes nextOffset exact without reading the rest
+    // of the range into this process.
+    const result = await calendarRange(grant, args, { limit: args.limit + 1, offset: args.offset });
+    const events = result.events.slice(0, args.limit);
+    return { ...result, events, nextOffset: result.events.length > args.limit ? args.offset + args.limit : null };
   }),
   readTool('search_events', 'Search event titles, descriptions, locations, organizers and attendees inside a bounded date range. This includes expanded recurring occurrences.', 'calendar.read',
     { ...rangeShape, query: z.string().trim().min(1).max(500), ...page }, async (grant, args) => {
-      const result = await calendarRange(grant, args); const term = args.query.toLocaleLowerCase();
+      // The domain read prefilters the materialised rows in SQL; the exact
+      // value-only match (and the page) stay here because a page boundary
+      // cannot be trusted before that filter has run.
+      const result = await calendarRange(grant, args, { search: args.query }); const term = args.query.toLocaleLowerCase();
       const matches = result.events.filter(event => eventMatchesSearch(event, term));
       return { ...result, events: matches.slice(args.offset, args.offset + args.limit), nextOffset: args.offset + args.limit < matches.length ? args.offset + args.limit : null };
     }),

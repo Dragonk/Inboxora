@@ -1134,6 +1134,57 @@ selection sets are memoized instead of being recomputed on every render.
 - `npx tsc --noEmit`, ESLint on the touched files and the full frontend suite
   (4064 tests) pass; the production build succeeds.
 
+## MCP calendar paging and grant reuse
+
+`list_events` used to fetch every occurrence in the requested range (up to 366
+days) through `GET /api/calendar/events`, then discard all but 50 in the MCP
+process; `search_events` filtered the same fully materialised array in memory.
+The tool now asks the events endpoint for one row beyond the page, and the
+endpoint applies `LIMIT`/`OFFSET` to the indexed materialised-occurrence read.
+It reads `offset + limit` rows rather than only the page, because the live
+fallback and contact dates are merged before the page is cut: the first
+`offset + limit` merged rows can contain at most that many materialised rows,
+so the merge stays exact. `search_events` sends its term as a SQL prefilter
+over the same fields the tool matches (summary, description, location,
+organizer and attendee values); the exact value-only filter stays in the MCP
+layer. The MCP response shape and the 366-day cap are unchanged.
+
+Each MCP POST also resolved its live grant twice (once in the HTTP handler and
+again inside the protocol server or the read-tool registry), re-running the
+`mcp_grants` query and the restrictions parse for every tool call. The grant
+resolved for the request is now passed into the tool invocation and reused for
+the tool list and the entry authorization check; every later re-check of a
+write operation (after preparation, before dispatch and on the receipt) still
+reads the grant fresh, so revocation and scope changes keep their semantics.
+
+### Known safe limitations
+
+- The search push-down runs only for ASCII terms. PostgreSQL `lower()` follows
+  the database locale, so a non-ASCII term stays an in-memory filter to keep
+  the JavaScript case-folding behaviour exactly.
+- A searched read is still not paged in SQL: the SQL predicate is a prefilter,
+  not the exact match, so the page is cut after the exact filter. Broad terms
+  therefore still read every prefiltered occurrence in the range.
+- Reusing the grant removes only the duplicate read at request entry. A write
+  that enters an approval or dispatch state still re-reads the grant at each
+  deliberate authorization boundary.
+
+### Validation
+
+- `calendarTools.test.ts`: a page request sends `limit = limit + 1` and its
+  offset and returns `nextOffset` from the extra row; the search term is sent
+  as `q` while a non-matching prefiltered event is still dropped; availability
+  stays unpaged; the 366-day cap rejects before any domain read.
+- `calendar.test.ts`: the materialised read carries
+  `ORDER BY ... LIMIT $n OFFSET $m` with `offset + limit` rows, an ASCII search
+  adds the value-only SQL predicate, a non-ASCII term stays in memory, and an
+  invalid page is rejected before querying.
+- `server.test.ts`: listing and calling a tool make no `mcp_grants` query when
+  the request grant is supplied, the grant reaches read and write invocations,
+  and a tool invoked without one still re-reads it.
+- `mcp.integration.test.ts` on PostgreSQL 16: `list_events` paging and
+  `search_events` over the real SQL pass, as do the existing calendar CRUD
+  flows.
 ## Bulk provider moves resolve once and stay bounded
 
 Moving or trashing many messages on a Microsoft Graph or Gmail account used to
