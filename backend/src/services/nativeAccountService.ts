@@ -1,9 +1,9 @@
 import { query, withTransaction } from './db.js';
 import type { PoolClient } from 'pg';
-import { syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './providers/microsoft/graphMailSync.js';
-import { listGmailMailAccounts, syncGmailMailLabelsForAccount, syncGmailMailMessagesForAccount } from './providers/google/gmailMailSync.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
+import { listGmailMailAccounts } from './providers/google/gmailMailSync.js';
 import { providerIntegrationsEnabled } from './providerSwitches.js';
+import { triggerProviderSyncPass } from './providerSyncScheduler.js';
 import type { FetchLike } from './providerAuthService.js';
 
 /**
@@ -52,7 +52,7 @@ export interface NativeAccountRow {
 }
 
 export type NativeAccountResult =
-  | { status: 'created'; account: NativeAccountRow; connectionId: string; discovered: boolean; folders: number }
+  | { status: 'created'; account: NativeAccountRow; connectionId: string; discovered: boolean; folders: number; sync?: 'scheduled' }
   | { status: 'exists_native'; account: NativeAccountRow; connectionId: string }
   | {
       status: 'exists_other_transport';
@@ -208,48 +208,13 @@ export async function createNativeMailAccount(input: NativeAccountInput): Promis
 
   if (outcome.status !== 'created' || input.discover === false) return outcome;
 
-  // After the row exists: give the refresh schedule its first collection, exactly as the cutover does. A
-  // provider failure here does not un-create the account — the transport is native and the next sync retries.
-  try {
-    if (input.provider === 'microsoft') {
-      const discovery = await syncGraphMailFoldersForAccount({
-        userId: input.userId,
-        connectionId: outcome.connectionId,
-        accountId: outcome.account.id,
-        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-      });
-      await syncGraphMailMessagesForAccount({
-        userId: input.userId,
-        connectionId: outcome.connectionId,
-        accountId: outcome.account.id,
-        config: microsoftConfigFromEnv(),
-        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-      });
-      return { ...outcome, discovered: true, folders: discovery.folders };
-    }
-    // Gmail labels are per mailbox; the account was just created, so its id is the only one to discover.
-    const discovery = await syncGmailMailLabelsForAccount({
-      userId: input.userId,
-      connectionId: outcome.connectionId,
-      accountId: outcome.account.id,
-      config: googleConfigFromEnv(),
-      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-    });
-    await syncGmailMailMessagesForAccount({
-      userId: input.userId,
-      connectionId: outcome.connectionId,
-      accountId: outcome.account.id,
-      config: googleConfigFromEnv(),
-      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-    });
-    return { ...outcome, discovered: true, folders: discovery.labels ?? 0 };
-  } catch (caught) {
-    console.warn(
-      `Mail discovery after adding account ${outcome.account.id} failed:`,
-      caught instanceof Error ? caught.message : caught,
-    );
-    return { ...outcome, discovered: false, folders: 0 };
-  }
+  // After the row exists: hand the first folder discovery and baseline to the scheduler instead of
+  // running them in the request. The account is already usable, the work is discoverable from the
+  // database (a native mailbox with no mail collection), and its progress and failures are recorded
+  // in `sync_states` and published over the existing mail-state WebSocket events. A provider failure
+  // here therefore cannot un-create the account or fail the HTTP request.
+  triggerProviderSyncPass();
+  return { ...outcome, discovered: false, folders: 0, sync: 'scheduled' };
 }
 
 /**

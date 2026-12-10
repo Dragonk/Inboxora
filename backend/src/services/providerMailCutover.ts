@@ -8,7 +8,7 @@ import {
   microsoftConfigFromEnv,
 } from './providerAuthService.js';
 import type { FetchLike } from './providerAuthService.js';
-import { syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './providers/microsoft/graphMailSync.js';
+import { triggerProviderSyncPass } from './providerSyncScheduler.js';
 import type { GraphApiOptions } from './providers/microsoft/graphApiClient.js';
 
 /**
@@ -120,6 +120,8 @@ export type MicrosoftMailCutoverResult =
       /** Whether folder discovery ran and created the collections the schedule needs. */
       foldersDiscovered: boolean;
       folders: number;
+      /** Set when discovery and the baseline were handed to the scheduler instead of run inline. */
+      sync?: 'scheduled';
     };
 
 export interface CutOverMicrosoftMailInput {
@@ -498,30 +500,10 @@ export async function cutOverMicrosoftMailAccount(
 
   if (outcome.status !== 'migrated' || input.discoverFolders === false) return outcome;
 
-  // After the switch has committed: give the refresh schedule the first `mail_folder` collection it
-  // needs, because it only ever visits collections that already exist. A provider failure here does
-  // not un-migrate anything — the transport is native, and the next sync retries the discovery.
-  try {
-    const discovery = await syncGraphMailFoldersForAccount({
-      userId: input.userId,
-      connectionId: outcome.connectionId,
-      accountId: outcome.account.id,
-      ...(input.config ? { config: input.config } : {}),
-      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-    });
-    await syncGraphMailMessagesForAccount({
-      userId: input.userId,
-      connectionId: outcome.connectionId,
-      accountId: outcome.account.id,
-      ...(input.config ? { config: input.config } : {}),
-      ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
-    });
-    return { ...outcome, foldersDiscovered: true, folders: discovery.folders };
-  } catch (caught) {
-    console.warn(
-      `Graph mail folder discovery after cutover failed for account ${outcome.account.id}:`,
-      caught instanceof Error ? caught.message : caught,
-    );
-    return { ...outcome, foldersDiscovered: false, folders: 0 };
-  }
+  // After the switch has committed: hand folder discovery and the baseline to the scheduler. It
+  // finds the connection because a native mailbox with no mail collection is a discovery target,
+  // and it keeps retrying after a restart. A provider failure therefore cannot un-migrate anything
+  // or fail the HTTP request; the account stays usable on the native transport.
+  triggerProviderSyncPass();
+  return { ...outcome, foldersDiscovered: false, folders: 0, sync: 'scheduled' };
 }

@@ -348,6 +348,69 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
     expect(message.rows[0]?.folder).toBe('INBOX/Work/Programmes');
   });
 
+  it('applies a large snapshot in chunks, commits each chunk independently and keeps a rename correct', async () => {
+    const connectionId = await seedConnection();
+    const tree = (workName: string, extra: Array<Record<string, unknown>> = []) => ({
+      value: [
+        { id: 'graph-inbox', displayName: 'Inbox', wellKnownName: 'inbox', childFolderCount: 0 },
+        { id: 'graph-sent', displayName: 'Sent Items', wellKnownName: 'sentitems', childFolderCount: 0 },
+        { id: 'graph-work', displayName: workName, childFolderCount: 0 },
+        ...Array.from({ length: 120 }, (_, index) => ({
+          id: `graph-extra-${index}`, displayName: `Extra ${String(index).padStart(3, '0')}`, childFolderCount: 0,
+        })),
+        ...extra,
+      ],
+    });
+    await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([tree('Work')]).fetchImpl });
+    await autocommit(client => client.query(
+      `INSERT INTO messages (account_id, uid, folder, subject) VALUES ($1, 1, 'Work', 'Quarterly plan')`,
+      [ACCOUNT_ID],
+    ));
+    const before = await autocommit(client => client.query<{ cursor: string | null }>(
+      `SELECT cursor FROM sync_states WHERE user_id = $1 AND feature = 'mail' AND coverage = 'folders'`, [USER_ID],
+    ));
+
+    // A trigger fails the folder that sorts last, so the chunks before it have already committed.
+    // It is scoped to this test's account so concurrent suites on the shared database are untouched.
+    await autocommit(client => client.query(
+      `CREATE FUNCTION graph_chunk_fail() RETURNS trigger AS $$
+       BEGIN IF NEW.account_id = '${ACCOUNT_ID}' AND NEW.path = 'zz-Fail' THEN RAISE EXCEPTION 'chunk failure'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+    ));
+    await autocommit(client => client.query(
+      'CREATE TRIGGER graph_chunk_fail BEFORE INSERT OR UPDATE ON folders FOR EACH ROW EXECUTE FUNCTION graph_chunk_fail()',
+    ));
+    try {
+      await expect(syncGraphMailFolders({
+        userId: USER_ID, connectionId, config: CONFIG, folderApplyChunk: 40,
+        fetchImpl: fakeFolders([tree('Work Renamed', [
+          { id: 'graph-early', displayName: 'AAA Early', childFolderCount: 0 },
+          { id: 'graph-fail', displayName: 'zz-Fail', childFolderCount: 0 },
+        ])]).fetchImpl,
+      })).rejects.toThrow();
+    } finally {
+      await autocommit(client => client.query('DROP TRIGGER IF EXISTS graph_chunk_fail ON folders'));
+      await autocommit(client => client.query('DROP FUNCTION IF EXISTS graph_chunk_fail()'));
+    }
+
+    // The committed chunks survive; the cursor is only stored after the last one.
+    const partial = await autocommit(client => client.query<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM folders WHERE account_id = $1', [ACCOUNT_ID],
+    ));
+    expect(Number(partial.rows[0]?.count)).toBeGreaterThan(123);
+    expect(Number(partial.rows[0]?.count)).toBeLessThan(125);
+    const afterFailure = await autocommit(client => client.query<{ cursor: string | null; last_error_code: string | null }>(
+      `SELECT cursor, last_error_code FROM sync_states WHERE user_id = $1 AND feature = 'mail' AND coverage = 'folders'`, [USER_ID],
+    ));
+    expect(afterFailure.rows[0]?.cursor).toBe(before.rows[0]?.cursor ?? null);
+    expect(afterFailure.rows[0]?.last_error_code).toBeTruthy();
+
+    // A retry finishes the snapshot, and the rename moved the message with its folder.
+    await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, folderApplyChunk: 40, fetchImpl: fakeFolders([tree('Work Renamed')]).fetchImpl });
+    expect((await storedFolders()).some(row => row.path === 'Work Renamed')).toBe(true);
+    const message = await autocommit(client => client.query<{ folder: string }>('SELECT folder FROM messages WHERE account_id = $1', [ACCOUNT_ID]));
+    expect(message.rows[0]?.folder).toBe('Work Renamed');
+  });
+
   it('keeps a renamed well-known folder on its canonical path', async () => {
     const connectionId = await seedConnection();
     await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([TREE, CHILDREN, WORK_CHILDREN]).fetchImpl });
@@ -464,8 +527,32 @@ function fakeMailProvider(script: {
     return candidates.find(key => script.lookup?.[key] !== null && (script.lookup?.[key] !== undefined || current.has(key)))
       ?? candidates[0] ?? (id.startsWith('I::') ? id.slice(3) : `R::${id}`);
   };
+  const messageResult = (rawId: string, prefer: string): { status: number; body: unknown } => {
+    const id = decodeURIComponent(rawId);
+    const isStable = id.startsWith('I::') || Object.values(script.idTranslations ?? {}).includes(id);
+    const key = isStable ? rest(id) : id;
+    let value: unknown = Object.prototype.hasOwnProperty.call(script.lookup ?? {}, key)
+      ? script.lookup?.[key] : current.get(key) ?? graphMessage(key, { parentFolderId: 'graph-inbox' });
+    if (value === null) return { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'Message not found' } } };
+    if (value && typeof value === 'object') {
+      // The input stable ID is already the identity validated by conversion.
+      value = { ...value, id: prefer.includes('ImmutableId') ? (isStable ? id : key) : key };
+    }
+    return { status: 200, body: value };
+  };
   const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
     const target = String(url); urls.push(target);
+    if (target.endsWith('/$batch') && String(init?.method ?? '').toUpperCase() === 'POST') {
+      const body = JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string; headers?: Record<string, string> }> };
+      // Record the sub-request targets too: tests assert on which Graph resources were addressed.
+      for (const request of body.requests) urls.push(request.url);
+      return json({ responses: body.requests.map(request => {
+        const match = /^\/me\/messages\/([^?]+)/.exec(request.url);
+        if (!match) return { id: request.id, status: 501, headers: {}, body: { error: { code: 'NotSupported' } } };
+        const result = messageResult(match[1]!, request.headers?.Prefer ?? '');
+        return { id: request.id, status: result.status, headers: {}, body: result.body };
+      }) });
+    }
     if (target.includes('/translateExchangeIds')) {
       if (script.conversionError) return json({ error: { code: script.conversionError.code, message: 'cannot convert' } }, script.conversionError.status);
       const body = JSON.parse(String(init?.body)) as { inputIds: string[]; sourceIdType: string; targetIdType: string };
@@ -486,18 +573,9 @@ function fakeMailProvider(script: {
       ) });
     }
     if (target.includes('/me/messages/')) {
-      const id = decodeURIComponent(new URL(target).pathname.split('/me/messages/')[1] ?? '');
-      const isStable = id.startsWith('I::') || Object.values(script.idTranslations ?? {}).includes(id);
-      const key = isStable ? rest(id) : id;
-      let value: unknown = Object.prototype.hasOwnProperty.call(script.lookup ?? {}, key)
-        ? script.lookup?.[key] : current.get(key) ?? graphMessage(key, { parentFolderId: 'graph-inbox' });
-      if (value === null) return json({ error: { code: 'ErrorItemNotFound', message: 'Message not found' } }, 404);
-      if (value && typeof value === 'object') {
-        const prefer = new Headers(init?.headers).get('prefer') ?? '';
-        // The input stable ID is already the identity validated by conversion.
-        value = { ...value, id: prefer.includes('ImmutableId') ? (isStable ? id : key) : key };
-      }
-      return json(value);
+      const rawId = new URL(target).pathname.split('/me/messages/')[1] ?? '';
+      const result = messageResult(rawId, new Headers(init?.headers).get('prefer') ?? '');
+      return json(result.body, result.status);
     }
     return json(FLAT_TREE);
   };
@@ -838,6 +916,48 @@ describeOrSkip('Microsoft Graph mail message sync (PostgreSQL)', () => {
     expect((await storedMessages()).map(row => row.provider_message_id))
       .toEqual(['immutable-m1']);
     expect(await pendingRemovals()).toEqual([]);
+  });
+
+  it('reconciles more than ten pending removals with one conversion round and batched GETs', async () => {
+    const connectionId = await seedConnection();
+    await discoverFolders(connectionId);
+    const ids = Array.from({ length: 25 }, (_, index) => `bulk-${index}`);
+
+    await syncGraphMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeMailProvider({
+        inbox: [{ value: ids.map(id => graphMessage(id)), '@odata.deltaLink': DELTA_INBOX }],
+      }).fetchImpl,
+    });
+
+    await syncGraphMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG,
+      fetchImpl: fakeMailProvider({
+        inbox: [{
+          value: ids.map(id => ({ id, '@removed': { reason: 'deleted' } })),
+          '@odata.deltaLink': `${DELTA_INBOX}-bulk-deleted`,
+        }],
+      }).fetchImpl,
+    });
+    expect(await pendingRemovals()).toHaveLength(25);
+
+    await forcePendingRemovalsDue();
+
+    const verifier = fakeMailProvider({
+      inbox: [{ value: [], '@odata.deltaLink': `${DELTA_INBOX}-bulk-verified` }],
+      lookup: Object.fromEntries(ids.map(id => [id, null])),
+    });
+    const result = await syncGraphMailMessagesForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: verifier.fetchImpl,
+    });
+
+    // The old ten-row cap would have left fifteen candidates for a later run.
+    expect(result.deleted).toBe(25);
+    expect(await storedMessages()).toEqual([]);
+    expect(await pendingRemovals()).toEqual([]);
+    // One batch conversion for every stored id, then batched GETs (20 + 5), not 25 round trips.
+    expect(verifier.urls.filter(url => url.includes('/translateExchangeIds'))).toHaveLength(1);
+    expect(verifier.urls.filter(url => url.endsWith('/$batch'))).toHaveLength(2);
   });
 
   it('keeps synchronising the other folders when one folder answers 404', async () => {

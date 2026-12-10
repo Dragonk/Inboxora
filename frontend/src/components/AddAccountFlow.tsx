@@ -67,9 +67,12 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
   const [deviceFlow, setDeviceFlow] = useState<{ flowId?: string; userCode?: string; verificationUri?: string } | null>(null);
   // The poll must stop when the dialog closes, not only when an answer arrives.
   const devicePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const syncPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (devicePollRef.current) clearInterval(devicePollRef.current);
     devicePollRef.current = null;
+    if (syncPollRef.current) clearTimeout(syncPollRef.current);
+    syncPollRef.current = null;
   }, []);
 
   const microsoft = status?.microsoft;
@@ -88,17 +91,58 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
     document.body.removeChild(anchor);
   }, []);
 
+  /**
+   * Follow a background mailbox sync through the provider status endpoint.
+   *
+   * Account creation answers as soon as the row exists; discovery and the first baseline run in
+   * the scheduler. Polling here is only a progress display, bounded in time, and every poll is
+   * scoped to the account this dialog just created.
+   */
+  const followBackgroundSync = useCallback((accountId: string | undefined) => {
+    if (!accountId) return;
+    if (syncPollRef.current) clearTimeout(syncPollRef.current);
+    let attempts = 0;
+    const poll = async () => {
+      attempts += 1;
+      try {
+        const status = await api.accountProviderStatus(accountId) as {
+          mail?: { synchronized?: boolean; syncPending?: boolean; syncErrorCode?: string | null };
+        };
+        const mail = status?.mail;
+        if (mail?.syncErrorCode) {
+          setNotice(t('admin.accounts.addAccountFlow.syncFailed', { code: mail.syncErrorCode }));
+          return;
+        }
+        if (mail?.synchronized && !mail.syncPending) {
+          setNotice(t('admin.accounts.addAccountFlow.syncFinished'));
+          return;
+        }
+      } catch {
+        // A transient status failure is retried by the next poll; the mailbox keeps syncing.
+      }
+      if (attempts < 40) syncPollRef.current = setTimeout(() => { void poll(); }, 3000);
+    };
+    syncPollRef.current = setTimeout(() => { void poll(); }, 1500);
+  }, [t]);
+
   /** Turn the authorized connection into an account, and surface the "already added" answer. */
   const finishAdd = useCallback(async (provider: 'microsoft' | 'google') => {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.addNativeAccount({ provider }) as { account?: { email_address?: string | null }; created?: boolean };
+      const result = await api.addNativeAccount({ provider }) as {
+        account?: { email_address?: string | null; id?: string };
+        created?: boolean;
+        sync?: string;
+      };
       setNotice(result.created === false
         ? t('admin.accounts.addAccountFlow.alreadyNative', { address: result.account?.email_address ?? '' })
-        : t('admin.accounts.addAccountFlow.created', { address: result.account?.email_address ?? '' }));
+        : result.sync === 'scheduled'
+          ? t('admin.accounts.addAccountFlow.syncStarted')
+          : t('admin.accounts.addAccountFlow.created', { address: result.account?.email_address ?? '' }));
       reloadAccounts();
       setKind(null);
+      if (result.created !== false && result.sync === 'scheduled') followBackgroundSync(result.account?.id);
     } catch (caught) {
       const failure = caught as { code?: string; existingAccountId?: string; existingTransport?: string; message?: string };
       if (failure.code === 'ACCOUNT_EXISTS' && failure.existingAccountId) {
@@ -115,7 +159,7 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
     } finally {
       setBusy(false);
     }
-  }, [reloadAccounts, t]);
+  }, [followBackgroundSync, reloadAccounts, t]);
 
   const startMicrosoft = useCallback(async (method: 'browser' | 'device') => {
     setError(null);
@@ -164,8 +208,11 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
     setBusy(true);
     setError(null);
     try {
-      await api.migrateAccount(duplicate.accountId, {});
-      setNotice(t('admin.accounts.addAccountFlow.migrated'));
+      const result = await api.migrateAccount(duplicate.accountId, {}) as { sync?: string };
+      setNotice(result.sync === 'scheduled'
+        ? t('admin.accounts.addAccountFlow.syncStarted')
+        : t('admin.accounts.addAccountFlow.migrated'));
+      if (result.sync === 'scheduled') followBackgroundSync(duplicate.accountId);
       setDuplicate(null);
       reloadAccounts();
     } catch (caught) {
@@ -173,7 +220,7 @@ export default function AddAccountFlow({ status, reloadAccounts, goToIntegration
     } finally {
       setBusy(false);
     }
-  }, [duplicate, reloadAccounts, t]);
+  }, [duplicate, followBackgroundSync, reloadAccounts, t]);
 
   const setupHint = (provider: 'microsoft' | 'google') => (
     <div data-testid={`add-account-setup-hint-${provider}`} style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>

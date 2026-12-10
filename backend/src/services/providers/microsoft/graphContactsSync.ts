@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import type { PoolClient } from 'pg';
 import { withSavepoint, withTransaction } from '../../db.js';
 import { toAppError } from '../../../utils/errors.js';
-import { generateVCard, parseVCard } from '../../../utils/vcard.js';
+import { generateVCard } from '../../../utils/vcard.js';
 import {
   acquireSyncLease,
   commitSyncCheckpoint,
@@ -188,130 +188,184 @@ export async function ensureGraphAddressBook(client: PoolClient, input: {
   throw new Error('Could not create the Microsoft address book');
 }
 
-async function upsertLink(client: PoolClient, context: ApplyContext, remoteId: string, input: {
-  localId: string | null;
-  changeKey: string | null;
-  status: 'active' | 'deleted';
-}): Promise<void> {
-  await client.query(
-    `INSERT INTO remote_object_links
-       (user_id, connection_id, collection_id, object_type, local_id, collection_remote_id, object_remote_id, remote_href, remote_version, status)
-     VALUES ($1,$2,$3,'contact',$4,$5,$6,$7,$8,$9)
-     ON CONFLICT (collection_id, object_remote_id) DO UPDATE SET
-       local_id = EXCLUDED.local_id, remote_version = EXCLUDED.remote_version,
-       status = EXCLUDED.status, updated_at = NOW()`,
-    [
-      context.userId, context.connectionId, context.collectionId, input.localId,
-      context.collectionRemoteId, remoteId, context.collectionRemoteId, input.changeKey, input.status,
-    ],
-  );
+/**
+ * One contact projected onto the local `contacts` columns.
+ *
+ * Built from the Graph contact directly: the vCard text is still stored (and hashed for the etag),
+ * but its fields are no longer regenerated and parsed back just to recover what the mapping
+ * already knew.
+ */
+interface ContactProjection {
+  remoteId: string;
+  uid: string;
+  vcard: string;
+  etag: string;
+  displayName: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  primaryEmail: string | null;
+  emails: Array<{ value: string; type: string; primary?: boolean }>;
+  phones: Array<{ value: string; type: string }>;
+  organization: string | null;
+  notes: string | null;
+  birthday: string | null;
+  anniversary: string | null;
+  contactDates: Array<{ label: string; value: string }>;
+  photoData: string | null;
+  title: string | null;
+  role: string | null;
+  nickname: string | null;
+  urls: Array<{ value: string; type: string }>;
+  instantMessages: Array<{ value: string; type: string }>;
+  categories: string[];
+  addresses: Array<Record<string, string>>;
 }
 
-/** Insert or update one local contact and its remote link. */
-async function applyContact(client: PoolClient, context: ApplyContext, contact: GraphContact): Promise<'created' | 'updated' | 'skipped'> {
-  if (!contact.id) return 'skipped';
+function projectGraphContact(contact: GraphContact): ContactProjection {
   const uid = contactUidForGraphContact(contact.id);
   const card = graphContactToVCard(contact, uid);
   const vcard = generateVCard(card);
-  const parsed = parseVCard(vcard);
-  const etag = crypto.createHash('sha256').update(vcard).digest('hex');
-  const primaryEmail = (parsed.emails.find(email => email.primary) || parsed.emails[0])?.value?.toLowerCase() || null;
-
-  const link = await client.query<{ id: string; local_id: string | null }>(
-    `SELECT id, local_id FROM remote_object_links WHERE collection_id = $1 AND object_remote_id = $2`,
-    [context.collectionId, contact.id],
-  );
-  let localId = link.rows[0]?.local_id ?? null;
-
-  if (localId) {
-    const updated = await client.query(
-      `UPDATE contacts SET
-         vcard = $1, etag = $2, display_name = $3, first_name = $4, last_name = $5,
-         primary_email = $6, emails = $7::jsonb, phones = $8::jsonb, organization = $9, notes = $10,
-         birthday = $11, anniversary = COALESCE($12, anniversary), contact_dates = $13::jsonb, photo_data = $14,
-         title = $15, role = $16, nickname = $17, urls = $18::jsonb, instant_messages = $19::jsonb,
-         categories = $20::jsonb, addresses = $21::jsonb, is_auto = false, updated_at = NOW()
-       WHERE id = $22 AND user_id = $23
-       AND (contacts.vcard, contacts.etag, contacts.display_name, contacts.first_name, contacts.last_name, contacts.primary_email, contacts.emails, contacts.phones, contacts.organization, contacts.notes, contacts.birthday, contacts.contact_dates, contacts.photo_data, contacts.title, contacts.role, contacts.nickname, contacts.urls, contacts.instant_messages, contacts.categories, contacts.addresses, contacts.is_auto)
-          IS DISTINCT FROM ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $13::jsonb, $14, $15, $16, $17, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb, false)
-        RETURNING id`,
-      [
-        vcard, etag, parsed.displayName, parsed.firstName, parsed.lastName, primaryEmail,
-        JSON.stringify(parsed.emails), JSON.stringify(parsed.phones), parsed.organization, parsed.notes,
-        parsed.birthday, parsed.anniversary, JSON.stringify(parsed.contactDates), parsed.photoData,
-        parsed.title, parsed.role, parsed.nickname, JSON.stringify(parsed.urls), JSON.stringify(parsed.instantMessages),
-        JSON.stringify(parsed.categories), JSON.stringify(parsed.addresses), localId, context.userId,
-      ],
-    );
-    // A contact deleted locally is recreated from the source on the next sync.
-    if (!updated.rows.length) {
-      const unchanged = await client.query<{ id: string }>('SELECT id FROM contacts WHERE id = $1 AND user_id = $2', [localId, context.userId]);
-      localId = unchanged.rows[0]?.id ?? null;
-    }
-  }
-
-  let outcome: 'created' | 'updated' = 'updated';
-  if (!localId) {
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO contacts (
-         address_book_id, user_id, uid, vcard, etag, display_name, first_name, last_name, primary_email,
-         emails, phones, organization, notes, birthday, anniversary, contact_dates, photo_data,
-         title, role, nickname, urls, instant_messages, categories, addresses, is_auto
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21::jsonb,$22::jsonb,$23::jsonb,$24::jsonb,false)
-       ON CONFLICT (address_book_id, uid) DO UPDATE SET
-         vcard = EXCLUDED.vcard, etag = EXCLUDED.etag, display_name = EXCLUDED.display_name,
-         first_name = EXCLUDED.first_name, last_name = EXCLUDED.last_name, primary_email = EXCLUDED.primary_email,
-         emails = EXCLUDED.emails, phones = EXCLUDED.phones, organization = EXCLUDED.organization,
-         notes = EXCLUDED.notes, birthday = EXCLUDED.birthday,
-         -- Graph v1.0 has no anniversary property, so the sync has nothing to say about it; a value the user
-         -- or another source stored must survive the upsert rather than being cleared (GRAPH-03).
-         anniversary = COALESCE(EXCLUDED.anniversary, contacts.anniversary),
-         contact_dates = EXCLUDED.contact_dates, photo_data = EXCLUDED.photo_data, title = EXCLUDED.title,
-         role = EXCLUDED.role, nickname = EXCLUDED.nickname, urls = EXCLUDED.urls,
-         instant_messages = EXCLUDED.instant_messages, categories = EXCLUDED.categories,
-         addresses = EXCLUDED.addresses, is_auto = false, updated_at = NOW()
-       WHERE (contacts.vcard, contacts.etag, contacts.display_name, contacts.first_name, contacts.last_name, contacts.primary_email, contacts.emails, contacts.phones, contacts.organization, contacts.notes, contacts.birthday, contacts.contact_dates, contacts.photo_data, contacts.title, contacts.role, contacts.nickname, contacts.urls, contacts.instant_messages, contacts.categories, contacts.addresses, contacts.is_auto)
-         IS DISTINCT FROM (EXCLUDED.vcard, EXCLUDED.etag, EXCLUDED.display_name, EXCLUDED.first_name, EXCLUDED.last_name, EXCLUDED.primary_email, EXCLUDED.emails, EXCLUDED.phones, EXCLUDED.organization, EXCLUDED.notes, EXCLUDED.birthday, EXCLUDED.contact_dates, EXCLUDED.photo_data, EXCLUDED.title, EXCLUDED.role, EXCLUDED.nickname, EXCLUDED.urls, EXCLUDED.instant_messages, EXCLUDED.categories, EXCLUDED.addresses, false)
-       RETURNING id`,
-      [
-        context.addressBookId, context.userId, uid, vcard, etag, parsed.displayName, parsed.firstName, parsed.lastName, primaryEmail,
-        JSON.stringify(parsed.emails), JSON.stringify(parsed.phones), parsed.organization, parsed.notes,
-        parsed.birthday, parsed.anniversary, JSON.stringify(parsed.contactDates), parsed.photoData,
-        parsed.title, parsed.role, parsed.nickname, JSON.stringify(parsed.urls), JSON.stringify(parsed.instantMessages),
-        JSON.stringify(parsed.categories), JSON.stringify(parsed.addresses),
-      ],
-    );
-    localId = inserted.rows[0]?.id ?? null;
-    if (!localId) {
-      const unchanged = await client.query<{ id: string }>(
-        "SELECT id FROM contacts WHERE address_book_id = $1 AND user_id = $2 AND uid = $3",
-        [context.addressBookId, context.userId, uid]);
-      localId = unchanged.rows[0]?.id ?? null;
-    }
-    if (!localId) return 'skipped';
-    outcome = link.rows[0] ? 'updated' : 'created';
-  }
-
-  await upsertLink(client, context, contact.id, { localId, changeKey: null, status: 'active' });
-  return outcome;
+  const emails = (card.emails ?? [])
+    .filter(email => email.value)
+    .map(email => ({ value: email.value!, type: email.type ?? 'other', ...(email.primary ? { primary: true } : {}) }));
+  return {
+    remoteId: contact.id,
+    uid,
+    vcard,
+    etag: crypto.createHash('sha256').update(vcard).digest('hex'),
+    displayName: card.displayName ?? null,
+    firstName: card.firstName ?? null,
+    lastName: card.lastName ?? null,
+    primaryEmail: ((emails.find(email => email.primary) || emails[0])?.value ?? null)?.toLowerCase() || null,
+    emails,
+    phones: (card.phones ?? []).filter(phone => phone.value).map(phone => ({ value: phone.value!, type: phone.type ?? 'other' })),
+    organization: card.organization ?? null,
+    notes: card.notes ?? null,
+    birthday: card.birthday ?? null,
+    anniversary: card.anniversary ?? null,
+    contactDates: (card.contactDates ?? []).filter(date => date.value).map(date => ({ label: date.label ?? '', value: date.value! })),
+    photoData: null,
+    title: card.title ?? null,
+    role: card.role ?? null,
+    nickname: card.nickname ?? null,
+    urls: (card.urls ?? []).filter(url => url.value).map(url => ({ value: url.value!, type: url.type ?? 'other' })),
+    instantMessages: (card.instantMessages ?? []).filter(im => im.value).map(im => ({ value: im.value!, type: im.type ?? 'other' })),
+    categories: card.categories ?? [],
+    addresses: (card.addresses ?? []) as Array<Record<string, string>>,
+  };
 }
 
-/** Remove the local contact a deleted contact is linked to. */
-async function deleteContact(client: PoolClient, context: ApplyContext, remoteId: string): Promise<boolean> {
-  const link = await client.query<{ id: string; local_id: string | null }>(
-    `SELECT id, local_id FROM remote_object_links WHERE collection_id = $1 AND object_remote_id = $2`,
-    [context.collectionId, remoteId],
+/**
+ * Upsert a whole page of contacts and their links with a bounded number of statements.
+ *
+ * The former loop did a link SELECT, an UPDATE, a second SELECT, an INSERT and a link upsert per
+ * contact. Here the page reads its links once, writes all contacts in one multi-row upsert, resolves
+ * every id in one read and writes all links in one statement.
+ */
+async function applyContactsBatch(client: PoolClient, context: ApplyContext, contacts: readonly GraphContact[]): Promise<{ created: number; updated: number }> {
+  const projections = contacts.map(projectGraphContact);
+  const remoteIds = projections.map(projection => projection.remoteId);
+
+  const links = await client.query<{ object_remote_id: string; local_id: string | null }>(
+    `SELECT object_remote_id, local_id FROM remote_object_links
+      WHERE collection_id = $1 AND object_type = 'contact' AND object_remote_id = ANY($2::text[])`,
+    [context.collectionId, remoteIds],
   );
-  const row = link.rows[0];
-  if (!row) return false;
-  if (row.local_id) {
-    await client.query('DELETE FROM contacts WHERE id = $1 AND user_id = $2', [row.local_id, context.userId]);
+  const linked = new Map(links.rows.map(row => [row.object_remote_id, row.local_id]));
+
+  const values: unknown[] = [];
+  const rowsSql: string[] = [];
+  for (const projection of projections) {
+    const base = values.length;
+    values.push(
+      context.addressBookId, context.userId, projection.uid, projection.vcard, projection.etag,
+      projection.displayName, projection.firstName, projection.lastName, projection.primaryEmail,
+      JSON.stringify(projection.emails), JSON.stringify(projection.phones), projection.organization,
+      projection.notes, projection.birthday, projection.anniversary, JSON.stringify(projection.contactDates),
+      projection.photoData, projection.title, projection.role, projection.nickname,
+      JSON.stringify(projection.urls), JSON.stringify(projection.instantMessages),
+      JSON.stringify(projection.categories), JSON.stringify(projection.addresses),
+    );
+    rowsSql.push(`(${Array.from({ length: 24 }, (_, index) => `$${base + index + 1}`).join(',')},false)`);
   }
-  await client.query(
-    `UPDATE remote_object_links SET status = 'deleted', local_id = NULL, updated_at = NOW() WHERE id = $1`,
-    [row.id],
+  const upserted = await client.query<{ id: string; uid: string }>(
+    `INSERT INTO contacts (
+       address_book_id, user_id, uid, vcard, etag, display_name, first_name, last_name, primary_email,
+       emails, phones, organization, notes, birthday, anniversary, contact_dates, photo_data,
+       title, role, nickname, urls, instant_messages, categories, addresses, is_auto
+     ) VALUES ${rowsSql.join(',')}
+     ON CONFLICT (address_book_id, uid) DO UPDATE SET
+       vcard = EXCLUDED.vcard, etag = EXCLUDED.etag, display_name = EXCLUDED.display_name,
+       first_name = EXCLUDED.first_name, last_name = EXCLUDED.last_name, primary_email = EXCLUDED.primary_email,
+       emails = EXCLUDED.emails, phones = EXCLUDED.phones, organization = EXCLUDED.organization,
+       notes = EXCLUDED.notes, birthday = EXCLUDED.birthday,
+       -- Graph v1.0 has no anniversary property, so the sync has nothing to say about it; a value the user
+       -- or another source stored must survive the upsert rather than being cleared (GRAPH-03).
+       anniversary = COALESCE(EXCLUDED.anniversary, contacts.anniversary),
+       contact_dates = EXCLUDED.contact_dates, photo_data = EXCLUDED.photo_data, title = EXCLUDED.title,
+       role = EXCLUDED.role, nickname = EXCLUDED.nickname, urls = EXCLUDED.urls,
+       instant_messages = EXCLUDED.instant_messages, categories = EXCLUDED.categories,
+       addresses = EXCLUDED.addresses, is_auto = false, updated_at = NOW()
+     WHERE (contacts.vcard, contacts.etag, contacts.display_name, contacts.first_name, contacts.last_name, contacts.primary_email, contacts.emails, contacts.phones, contacts.organization, contacts.notes, contacts.birthday, contacts.contact_dates, contacts.photo_data, contacts.title, contacts.role, contacts.nickname, contacts.urls, contacts.instant_messages, contacts.categories, contacts.addresses, contacts.is_auto)
+       IS DISTINCT FROM (EXCLUDED.vcard, EXCLUDED.etag, EXCLUDED.display_name, EXCLUDED.first_name, EXCLUDED.last_name, EXCLUDED.primary_email, EXCLUDED.emails, EXCLUDED.phones, EXCLUDED.organization, EXCLUDED.notes, EXCLUDED.birthday, EXCLUDED.contact_dates, EXCLUDED.photo_data, EXCLUDED.title, EXCLUDED.role, EXCLUDED.nickname, EXCLUDED.urls, EXCLUDED.instant_messages, EXCLUDED.categories, EXCLUDED.addresses, false)
+     RETURNING id, uid`,
+    values,
   );
-  return true;
+
+  // Rows the upsert left unchanged return nothing, so the page resolves every id it needs for the
+  // links in one read instead of trusting the write's RETURNING alone.
+  const resolved = await client.query<{ id: string; uid: string }>(
+    `SELECT id, uid FROM contacts WHERE address_book_id = $1 AND user_id = $2 AND uid = ANY($3::text[])`,
+    [context.addressBookId, context.userId, projections.map(projection => projection.uid)],
+  );
+  const idByUid = new Map<string, string>();
+  for (const row of [...resolved.rows, ...upserted.rows]) idByUid.set(row.uid, row.id);
+
+  const linkable = projections.filter(projection => idByUid.has(projection.uid));
+  if (linkable.length) {
+    await client.query(
+      `INSERT INTO remote_object_links
+         (user_id, connection_id, collection_id, object_type, local_id, collection_remote_id, object_remote_id, remote_href, remote_version, status)
+       SELECT $1, $2, $3, 'contact', input.local_id, $4, input.remote_id, $4, NULL, 'active'
+         FROM unnest($5::uuid[], $6::text[]) AS input(local_id, remote_id)
+       ON CONFLICT (collection_id, object_remote_id) DO UPDATE SET
+         local_id = EXCLUDED.local_id, remote_version = EXCLUDED.remote_version,
+         status = EXCLUDED.status, updated_at = NOW()`,
+      [
+        context.userId, context.connectionId, context.collectionId, context.collectionRemoteId,
+        linkable.map(projection => idByUid.get(projection.uid)),
+        linkable.map(projection => projection.remoteId),
+      ],
+    );
+  }
+
+  let created = 0;
+  let updated = 0;
+  for (const projection of projections) {
+    if (!idByUid.has(projection.uid)) continue;
+    if (linked.has(projection.remoteId)) updated += 1;
+    else created += 1;
+  }
+  return { created, updated };
+}
+
+/** Retire a page of deleted contacts and their links in two set-based statements. */
+async function deleteContactsBatch(client: PoolClient, context: ApplyContext, remoteIds: readonly string[]): Promise<number> {
+  await client.query(
+    `DELETE FROM contacts
+      WHERE user_id = $2 AND id IN (
+        SELECT local_id FROM remote_object_links
+         WHERE collection_id = $1 AND object_type = 'contact' AND local_id IS NOT NULL
+           AND object_remote_id = ANY($3::text[])
+      )`,
+    [context.collectionId, context.userId, remoteIds],
+  );
+  const retired = await client.query(
+    `UPDATE remote_object_links SET status = 'deleted', local_id = NULL, updated_at = NOW()
+      WHERE collection_id = $1 AND object_type = 'contact' AND object_remote_id = ANY($2::text[])`,
+    [context.collectionId, remoteIds],
+  );
+  return retired.rowCount ?? 0;
 }
 
 /**
@@ -322,18 +376,20 @@ export async function applyGraphContactsPage(client: PoolClient, context: ApplyC
   created: number; updated: number; deleted: number; skipped: number;
 }> {
   const totals = { created: 0, updated: 0, deleted: 0, skipped: 0 };
+  const live: GraphContact[] = [];
+  const removed: string[] = [];
   for (const contact of contacts) {
     if (!contact.id) { totals.skipped += 1; continue; }
-    if (contact.removed) {
-      if (await deleteContact(client, context, contact.id)) totals.deleted += 1;
-      else totals.skipped += 1;
-      continue;
-    }
+    if (contact.removed) { removed.push(contact.id); continue; }
     seenRemoteIds?.add(contact.id);
-    const outcome = await applyContact(client, context, contact);
-    if (outcome === 'created') totals.created += 1;
-    else if (outcome === 'updated') totals.updated += 1;
-    else totals.skipped += 1;
+    live.push(contact);
+  }
+  if (removed.length) totals.deleted = await deleteContactsBatch(client, context, removed);
+  if (live.length) {
+    const applied = await applyContactsBatch(client, context, live);
+    totals.created += applied.created;
+    totals.updated += applied.updated;
+    totals.skipped += live.length - applied.created - applied.updated;
   }
   return totals;
 }

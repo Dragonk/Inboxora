@@ -3,7 +3,8 @@ import { query, withTransaction } from '../../db.js';
 import { ProviderAuthError } from '../../providerAuthService.js';
 import { GraphApiError } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
-import { readGraphStableLocation } from './graphStableLocation.js';
+import { readGraphStableLocations } from './graphStableLocation.js';
+import type { GraphStableLocationOutcome } from './graphStableLocation.js';
 import { lockGraphMailWrites, projectGraphMove } from './graphMailContinuity.js';
 import { immutableIdsEnabled } from './graphMessageIdType.js';
 
@@ -366,7 +367,9 @@ export async function processGraphPendingRemovals(input: {
   const rows = await claimDue(
     input.connectionId,
     input.accountId,
-    Math.min(Math.max(input.limit ?? 10, 1), 50),
+    // Batched verification made the per-row cost a handful of shared calls, so one run reconciles a
+    // mailbox-sized slice instead of ten rows.
+    Math.min(Math.max(input.limit ?? 100, 1), 200),
   );
 
   const summary: PendingRemovalSummary = {
@@ -387,12 +390,49 @@ export async function processGraphPendingRemovals(input: {
     ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
   };
 
+  // One conversion round per direction and batched GETs for the whole claim, instead of 3-4
+  // sequential Graph calls per row.
+  let locations: Map<string, GraphStableLocationOutcome>;
+  try {
+    locations = await readGraphStableLocations(api, rows.map(row => row.provider_message_id));
+  } catch (caught) {
+    const code =
+      caught instanceof ProviderAuthError ? caught.code
+        : caught instanceof GraphApiError ? caught.code
+          : 'INTERNAL_ERROR';
+    const retryDelay = caught instanceof GraphApiError && caught.retryAfterSeconds
+      ? Math.max(RETRY_DELAY_SECONDS, caught.retryAfterSeconds)
+      : RETRY_DELAY_SECONDS;
+    // A failed conversion says nothing about any single row: release the whole claim instead of
+    // leaving it owned for the ten-minute stale window.
+    for (const row of rows) {
+      if (await deferPending(row, code, false, retryDelay)) summary.deferred += 1;
+    }
+    // Authorization loss is account-wide; throttling and malformed ids are retried by the next run,
+    // exactly as the per-row read classified them before.
+    const fatal = caught instanceof ProviderAuthError
+      || (caught instanceof GraphApiError
+        && (caught.code === 'PROVIDER_AUTH_REQUIRED' || caught.code === 'INSUFFICIENT_SCOPES'));
+    if (fatal) throw caught;
+    return summary;
+  }
+
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex]!;
 
     try {
-      const current = await readGraphStableLocation(api, row.provider_message_id);
+      const current = locations.get(row.provider_message_id);
+      if (!current) throw new Error('Graph returned no location for a claimed message');
+      if (current.kind === 'unverifiable') {
+        const error = current.error;
+        const code = error instanceof GraphApiError ? error.code : 'INTERNAL_ERROR';
+        if (await deferPending(row, code, true, RETRY_DELAY_SECONDS)) summary.deferred += 1;
+        continue;
+      }
       if (current.kind === 'gone') {
+        // The provider proved the item absent: retire the candidate. `confirmedDelete` consumes the
+        // exact claim first, so a candidate superseded by a newer delta is dropped rather than
+        // re-verified on every run.
         if (await confirmedDelete(row)) summary.deleted += 1;
         continue;
       }

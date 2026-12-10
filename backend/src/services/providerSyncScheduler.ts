@@ -85,6 +85,17 @@ export interface ProviderSyncTarget {
   /** Account settings may request first discovery before a collection exists. */
   desiredFeatures?: string[];
   /**
+   * A native mailbox exists on this connection but no mail collection does yet: the first
+   * discovery (and baseline) for a newly created or cut-over account still has to run.
+   *
+   * This is the durable retry signal for account creation. The account row is written before
+   * any provider call, and the absence of a mail collection keeps the work discoverable after
+   * a restart instead of being lost with the HTTP request that created it.
+   */
+  mailDiscovery?: boolean;
+  /** Set when this run came from a push hint: pull only this collection, or the first folder. */
+  hintScope?: { collectionId?: string | null };
+  /**
    * True when the connection holds **no** collection yet, so its first discovery still has to run (SYNC-01).
    *
    * Discovery used to be reachable only through a collection that already existed, so a connection whose initial
@@ -108,14 +119,24 @@ export async function listProviderSyncTargets(): Promise<ProviderSyncTarget[]> {
   // collections is scheduled per collection; a connection with **no collection row at all** is scheduled for the
   // discovery that creates the first one (SYNC-01). A connection whose only collections are unusable — disabled,
   // or with no local link — is still absent, which is the rule the schedule has always had.
-  const result = await query<{ user_id: string; connection_id: string; provider: string; features: string[] | null; desired_features: string[] | null; discovery: boolean }>(
+  const result = await query<{ user_id: string; connection_id: string; provider: string; features: string[] | null; desired_features: string[] | null; discovery: boolean; no_mail_collection: boolean; has_native_mail_account: boolean }>(
     `SELECT pc.user_id, pc.id AS connection_id, pc.provider,
             array_agg(DISTINCT ic.kind) FILTER (
               WHERE ic.id IS NOT NULL
                 AND ic.enabled = true
                 AND (ic.local_calendar_id IS NOT NULL OR ic.local_address_book_id IS NOT NULL OR ic.local_folder_id IS NOT NULL)
             ) AS features,
-            (COUNT(ic.id) = 0) AS discovery
+            (COUNT(ic.id) = 0) AS discovery,
+            -- A native mailbox with no mail collection yet still needs its first discovery and
+            -- baseline, even when a calendar or contacts collection already exists on the same
+            -- connection (the case an in-place cutover creates).
+            (COUNT(ic.id) FILTER (WHERE ic.kind IN ('mail_folder', 'mail_label')) = 0) AS no_mail_collection,
+            EXISTS (
+              SELECT 1 FROM email_accounts a
+               WHERE a.user_id = pc.user_id
+                 AND a.provider_connection_id = pc.id
+                 AND a.mail_transport IN ('microsoft_graph', 'gmail_api')
+            ) AS has_native_mail_account
        FROM provider_connections pc
        LEFT JOIN integration_collections ic ON ic.connection_id = pc.id
         -- Gmail's mailbox is represented by a mail_label collection and Graph's by a mail_folder one; both link
@@ -160,13 +181,16 @@ export async function listProviderSyncTargets(): Promise<ProviderSyncTarget[]> {
     const desiredFeatures = [...(featureState?.entries() ?? [])]
       .filter(([, enabled]) => enabled)
       .map(([kind]) => kind);
-    if (!discovery && features !== null && features.length === 0 && desiredFeatures.length === 0) continue;
+    // The mailbox exists locally but has never produced a mail collection: discovery is still owed.
+    const mailDiscovery = row.has_native_mail_account === true && row.no_mail_collection === true;
+    if (!discovery && !mailDiscovery && features !== null && features.length === 0 && desiredFeatures.length === 0) continue;
     targets.push({
       userId: row.user_id,
       connectionId: row.connection_id,
       provider: row.provider,
       features: features ?? [],
       ...(desiredFeatures.length ? { desiredFeatures } : {}),
+      ...(mailDiscovery ? { mailDiscovery } : {}),
       discovery,
     });
   }
@@ -246,11 +270,13 @@ export async function runProviderSyncs(): Promise<ProviderSyncRunSummary> {
     // for the run that creates the first collection (SYNC-01).
     const discoveryKind = target.discovery ? discoveryKindFor(target.provider) : null;
     if (target.discovery && !discoveryKind) continue;
+    const mailDiscoveryKind = target.mailDiscovery ? discoveryKindFor(target.provider) : null;
     // Mail remains the initial discovery for a newly created mailbox. Optional
     // account services add their own desired targets even when mail/contact rows
     // already exist, fixing the permanent zero-calendar discovery gap.
     const kinds = [...new Set([
       ...(target.discovery ? [discoveryKind as string] : target.features),
+      ...(mailDiscoveryKind ? [mailDiscoveryKind] : []),
       ...(target.desiredFeatures ?? []),
     ])];
     for (const kind of kinds) {
@@ -345,13 +371,19 @@ function syncFor(provider: string, kind: string): ((target: ProviderSyncTarget, 
     if (kind === 'mail_folder') {
       // Discovery first, then the messages: the per-folder delta cursors belong to
       // the folders discovery maintains, so a new folder is only ever synced after
-      // it has a collection to hold its cursor.
+      // it has a collection to hold its cursor. A push hint bounds the message part:
+      // the notification says the mailbox changed, not which folder, so INBOX (the
+      // first target) is pulled immediately and the schedule covers the rest.
       return async (target, _google, microsoft) => {
         const folders = await syncGraphMailFolders({ userId: target.userId, connectionId: target.connectionId, config: microsoft });
+        const folderScope = target.hintScope
+          ? (target.hintScope.collectionId ? { collectionId: target.hintScope.collectionId } : { maxFolders: 1 })
+          : undefined;
         const messages = [];
         for (const account of folders) {
           messages.push(await syncGraphMailMessagesForAccount({
             userId: target.userId, connectionId: target.connectionId, accountId: account.accountId, config: microsoft,
+            ...(folderScope ? { folderScope } : {}),
           }));
         }
         return { folders, messages };
@@ -373,6 +405,8 @@ export async function runProviderSyncForHint(input: {
   connectionId: string;
   provider: string;
   resourceType: string;
+  /** The collection the notification named, when it named one. */
+  collectionId?: string | null;
 }): Promise<{ ran: boolean; reason?: string }> {
   if (!providerIntegrationsEnabled()) return { ran: false, reason: 'PROVIDER_INTEGRATIONS_DISABLED' };
   if ((input.provider === 'google' || input.provider === 'microsoft')
@@ -404,6 +438,7 @@ export async function runProviderSyncForHint(input: {
       connectionId: input.connectionId,
       provider: input.provider,
       features: [dispatchKind],
+      hintScope: { collectionId: input.collectionId ?? null },
       discovery: false,
     },
     googleConfig,
@@ -425,6 +460,17 @@ async function tick(): Promise<void> {
   } finally {
     running = false;
   }
+}
+
+/**
+ * Ask for an immediate pass, without waiting for it.
+ *
+ * Used after a durable request (a newly created or cut-over mailbox): the work is already discoverable
+ * from the database, so a process that dies here simply resumes on the next scheduled pass. The pass is
+ * single-flight with the timer, so a burst of requests cannot overlap several runs.
+ */
+export function triggerProviderSyncPass(): void {
+  void tick();
 }
 
 /** Arm (or re-arm) the schedule. Calling it again replaces the previous timers. */

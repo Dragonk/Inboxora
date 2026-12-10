@@ -20,7 +20,6 @@ import { providerPushEnabled, syncHintPollMs } from './providerPushConfig.js';
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let firstPass: ReturnType<typeof setTimeout> | null = null;
-let running = false;
 let owner = `hints-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 
 export interface SyncHintDrainSummary {
@@ -58,6 +57,7 @@ export async function runOneSyncHint(hint: ClaimedSyncHint): Promise<'ran' | 'de
       connectionId: hint.connectionId,
       provider: hint.provider,
       resourceType: hint.resourceType,
+      collectionId: hint.collectionId,
     });
     if (!outcome.ran) {
       // Not a failure the provider can fix: integrations are off for this installation, or the provider is
@@ -97,15 +97,48 @@ export async function drainProviderSyncHints(input: { owner?: string; limit?: nu
 }
 
 /**
+ * The one drain in flight, and whether another pass was asked for while it ran.
+ *
+ * A webhook calls the trigger, the timer calls it too, and several notifications can arrive at
+ * once: without this every caller started its own drain over the same queue. A request that lands
+ * during a pass is not dropped — the hint rows stay due and the pass loops once more.
+ */
+let activeDrain: Promise<void> | null = null;
+let drainAgain = false;
+
+function startDrain(): Promise<void> {
+  if (activeDrain) {
+    drainAgain = true;
+    return activeDrain;
+  }
+  activeDrain = (async () => {
+    do {
+      drainAgain = false;
+      try {
+        await drainProviderSyncHints({ owner });
+      } catch (error) {
+        console.warn('Provider sync hint drain failed:', error instanceof Error ? error.message : error);
+      }
+    } while (drainAgain);
+  })().finally(() => {
+    activeDrain = null;
+  });
+  return activeDrain;
+}
+
+/**
  * Drain in the background, at most one pass at a time.
  *
  * Called right after a webhook (so the latency the feature exists for is real) and on a timer (so a hint
  * recorded just before a restart, or one whose provider was briefly unreachable, is not stranded).
  */
 export function triggerProviderSyncHintDrain(): void {
-  void drainProviderSyncHints().catch(error => {
-    console.warn('Provider sync hint drain failed:', error instanceof Error ? error.message : error);
-  });
+  void startDrain();
+}
+
+/** Resolve when the current drain (and anything it queued) is finished; used by tests and shutdown. */
+export function waitForProviderSyncHintDrain(): Promise<void> {
+  return activeDrain ?? Promise.resolve();
 }
 
 export function startProviderSyncHintWorker(env: NodeJS.ProcessEnv = process.env): void {
@@ -113,22 +146,10 @@ export function startProviderSyncHintWorker(env: NodeJS.ProcessEnv = process.env
   if (!providerPushEnabled(env)) return;
   owner = `hints-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   const pollMs = syncHintPollMs(env);
-  firstPass = setTimeout(() => { void tick(); }, 5000);
+  firstPass = setTimeout(() => { void startDrain(); }, 5000);
   if (typeof firstPass.unref === 'function') firstPass.unref();
-  timer = setInterval(() => { void tick(); }, pollMs);
+  timer = setInterval(() => { void startDrain(); }, pollMs);
   if (typeof timer.unref === 'function') timer.unref();
-}
-
-async function tick(): Promise<void> {
-  if (running) return;
-  running = true;
-  try {
-    await drainProviderSyncHints({ owner });
-  } catch (error) {
-    console.warn('Provider sync hint pass failed:', error instanceof Error ? error.message : error);
-  } finally {
-    running = false;
-  }
 }
 
 export function stopProviderSyncHintWorker(): void {
@@ -136,5 +157,5 @@ export function stopProviderSyncHintWorker(): void {
   firstPass = null;
   if (timer) clearInterval(timer);
   timer = null;
-  running = false;
+  drainAgain = false;
 }
