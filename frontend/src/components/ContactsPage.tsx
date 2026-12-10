@@ -186,6 +186,13 @@ const PAGE_SIZE = 100;
 /** Viewport assumed until the scroll container has been measured (and in jsdom). */
 const CONTACT_VIEWPORT_FALLBACK = 600;
 
+/** Server `hasMore` wins over `total`; `total` is only a fallback for older responses. */
+function contactPageHasMore(data: { contacts: unknown[]; total?: number; hasMore?: boolean }, offset: number, limit: number): boolean {
+  if (data.hasMore !== undefined) return data.hasMore;
+  if (data.total !== undefined) return offset + data.contacts.length < data.total;
+  return data.contacts.length >= limit;
+}
+
 /** A contact row as the contacts API returns it. */
 /** The avatar shown for a contact or an address-chip. */
 interface AvatarProps { name?: string | null; email?: string | null; size?: number; hasContactPhoto?: boolean | null }
@@ -294,6 +301,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   // redirect a contact while the form is open.
   const [newAddressBookId, setNewAddressBookId] = useState('');
   const [total, setTotal]           = useState(0);
+  const [hasMore, setHasMore]       = useState(false);
   const [loading, setLoading]       = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [search, setSearch]         = useState('');
@@ -368,7 +376,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
 
   // Stable refs used inside scroll handler to avoid stale closures.
   const contactsRef    = useRef<ContactRow[]>([]);
-  const totalRef       = useRef(0);
+  const hasMoreRef     = useRef(false);
   const loadingMoreRef = useRef(false);
   const searchRef      = useRef('');
   const listRequestRef = useRef(0);
@@ -378,7 +386,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     if (!editing && !showNew) contactSelectionRequestRef.current += 1;
   }, [selectedBookKey, editing, showNew]);
   useEffect(() => {
-    setContacts([]); setTotal(0); contactsRef.current = []; totalRef.current = 0; setLoadingMore(false);
+    setContacts([]); setTotal(0); setHasMore(false); contactsRef.current = []; hasMoreRef.current = false; setLoadingMore(false);
   }, [selectedBookKey]);
   useEffect(() => {
     const visible = new Set(selectedBookKey ? selectedBookKey.split(',') : []);
@@ -394,7 +402,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
   // A previous book's import confirmation must not follow the user to the next one:
   // it is rendered outside the address-book menu, so a stale one would be visible.
   useEffect(() => { setImportNotice(''); }, [selectedAddressBookId]);
-  useEffect(() => { totalRef.current = total; }, [total]);
+  useEffect(() => { hasMoreRef.current = hasMore; }, [hasMore]);
 
   // The scroll container is kept in state through a stable callback ref so the
   // viewport is measured when it mounts (and again when the layout switches).
@@ -469,7 +477,8 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       const res = await api.getContacts({ q, limit: PAGE_SIZE, offset: 0, ...contactBookFilter });
       if (requestId !== listRequestRef.current || useStore.getState().authEpoch !== authEpoch) return;
       setContacts(res.contacts);
-      setTotal(res.total);
+      if (typeof res.total === 'number') setTotal(res.total);
+      setHasMore(contactPageHasMore(res, 0, PAGE_SIZE));
     } catch (err) {
       if (requestId === listRequestRef.current && useStore.getState().authEpoch === authEpoch) setListError(toAppError(err).message);
     } finally {
@@ -677,7 +686,7 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
     setListScrollTop(el.scrollTop);
     setListViewport(el.clientHeight);
     if (el.scrollHeight - el.scrollTop - el.clientHeight > 200) return;
-    if (loadingMoreRef.current || contactsRef.current.length >= totalRef.current) return;
+    if (loadingMoreRef.current || !hasMoreRef.current) return;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     const q = searchRef.current;
@@ -687,7 +696,9 @@ export default function ContactsPage({ isActive = true, settingsOnly = false, se
       .then(res => {
         if (requestId !== listRequestRef.current) return;
         setContacts(prev => [...prev, ...res.contacts]);
-        setTotal(res.total);
+        // Offset pages carry no exact total; hasMore is the page-boundary signal.
+        if (typeof res.total === 'number') setTotal(res.total);
+        setHasMore(contactPageHasMore(res, offset, PAGE_SIZE));
       })
       .catch(err => { if (requestId === listRequestRef.current) setListError(toAppError(err).message); })
       .finally(() => {

@@ -652,18 +652,28 @@ router.get('/', async (req, res) => {
         lower(coalesce(c.display_name, c.primary_email, '')) ASC,
         c.id ASC
       LIMIT $${p} OFFSET $${p + 1}
-    `, [...params, cap, off]);
+    `, [...params, cap + 1, off]);
 
-    const total = await query<{ count: string }>(
-      `SELECT COUNT(*) FROM contacts c JOIN address_books ab ON ab.id = c.address_book_id WHERE ${conditions.join(' AND ')}`,
-      params
-    );
+    // One row beyond the page is the hasMore signal: a later page must not pay
+    // for another COUNT(*) over the whole filtered set. The exact total is only
+    // needed for the first page (the client keeps it while scrolling).
+    const hasMore = result.rows.length > cap;
+    const pageRows = hasMore ? result.rows.slice(0, cap) : result.rows;
+
+    let total: number | undefined;
+    if (off === 0) {
+      const counted = await query<{ count: string }>(
+        `SELECT COUNT(*) FROM contacts c JOIN address_books ab ON ab.id = c.address_book_id WHERE ${conditions.join(' AND ')}`,
+        params
+      );
+      total = parseInt(counted.rows[0].count);
+    }
 
     // Read-only is the capability model's answer for the book that owns each row,
     // not a comparison against one adapter's source value — which is why a Google
     // or Microsoft book is now reported read-only too instead of looking editable
     // until the server refuses the write.
-    const contacts = result.rows.map(row => ({
+    const contacts = pageRows.map(row => ({
       ...row,
       read_only: !collectionIsWritable({
         source: typeof row.book_source === 'string' ? row.book_source : null,
@@ -672,7 +682,7 @@ router.get('/', async (req, res) => {
       }, 'contacts'),
     }));
 
-    res.json({ contacts, total: parseInt(total.rows[0].count) });
+    res.json({ contacts, total, hasMore });
   } catch (err) {
     console.error('Contacts list error:', err);
     res.status(500).json({ error: 'Failed to fetch contacts' });
