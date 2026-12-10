@@ -91,6 +91,19 @@ describe('moving one Graph message onto a local folder', () => {
     expect(request.resourceId).toBe('message-1');
     expect(adapter).toMatchObject({ resourceType: 'message', idempotent: false });
   });
+
+  it('uses the folder id a batch caller already resolved instead of querying again', async () => {
+    mocks.runProviderMutation.mockResolvedValue({ status: 'confirmed', operationId: 'op-1', value: { id: 'AAMkAD-2' }, replayed: false });
+    await moveGraphMessageToFolder({ ...input, destinationFolderId: 'graph-batch' });
+    expect(mocks.graphFolderIdForPath).not.toHaveBeenCalled();
+    expect(mocks.runProviderMutation.mock.calls[0][0].payload).toMatchObject({ destinationFolderId: 'graph-batch' });
+  });
+
+  it('answers a batch-resolved missing destination without querying again', async () => {
+    await expect(moveGraphMessageToFolder({ ...input, destinationFolderId: null })).resolves.toEqual({ moved: false, code: 'DESTINATION_NOT_FOUND' });
+    expect(mocks.graphFolderIdForPath).not.toHaveBeenCalled();
+    expect(mocks.runProviderMutation).not.toHaveBeenCalled();
+  });
 });
 
 describe('removing one Graph message for good', () => {
