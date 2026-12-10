@@ -155,6 +155,29 @@ describe('reading Gmail structure', () => {
     ]);
     expect(changes.threadIds.sort()).toEqual(['t1', 't2']);
     expect(changes.deletedMessageIds).toEqual(['m2']);
+    expect(changes.flagOnlyMessages).toEqual([]);
+  });
+
+  it('keeps a flag-only label change out of the thread re-read', () => {
+    const changes = gmailHistoryChanges([
+      { id: '200', labelsAdded: [{ message: { id: 'm4', threadId: 't4' }, labelIds: ['UNREAD'] }] },
+      { id: '201', labelsRemoved: [{ message: { id: 'm5', threadId: 't5' }, labelIds: ['STARRED'] }] },
+      // A mixed label set is membership, not a flag: the thread must be read.
+      { id: '202', labelsAdded: [{ message: { id: 'm6', threadId: 't6' }, labelIds: ['UNREAD', 'INBOX'] }] },
+      // Same thread as a membership change: the whole thread read covers the flag.
+      { id: '203', labelsAdded: [{ message: { id: 'm7', threadId: 't7' }, labelIds: ['UNREAD'] }] },
+      { id: '204', messagesAdded: [{ message: { id: 'm8', threadId: 't7' } }] },
+      // A deleted message has its own evidence; it is not a flag read.
+      { id: '205', labelsAdded: [{ message: { id: 'm9', threadId: 't9' }, labelIds: ['UNREAD'] }] },
+      { id: '206', messagesDeleted: [{ message: { id: 'm9', threadId: 't9' } }] },
+      // No label ids at all stays conservative.
+      { id: '207', labelsRemoved: [{ message: { id: 'm10', threadId: 't10' } }] },
+    ]);
+    expect(changes.flagOnlyMessages).toEqual([
+      { messageId: 'm4', threadId: 't4' },
+      { messageId: 'm5', threadId: 't5' },
+    ]);
+    expect(changes.threadIds.sort()).toEqual(['t10', 't6', 't7', 't9']);
   });
 });
 

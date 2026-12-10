@@ -248,20 +248,18 @@ describe('GET /api/mail/messages/:ref/conversation', () => {
 describe('GET /api/mail/conversations/:id detail scope', () => {
   it('loads every logical message in the user-owned conversation without selected-account filtering', async () => {
     const canonical = '22222222-2222-4222-8222-222222222222';
-    const client = { query: vi.fn(), release: vi.fn() };
-    const { pool } = (await import('../services/db.js'));
-    const originalConnect = pool.connect;
-    pool.connect = vi.fn().mockResolvedValue(client);
-    client.query
+    query.mockReset();
+    query
       .mockResolvedValueOnce({ rows: [{ account_id: 'account-a' }] })
-      .mockResolvedValueOnce({ rows: [] })
+      // Alias resolution is one recursive statement and this conversation is canonical.
+      .mockResolvedValueOnce({ rows: [{ id: canonical, next_id: null, depth: 0, cycle: false }] })
       .mockResolvedValueOnce({ rows: [{ id: canonical, user_id: 'user-a', logical_id: 'logical-a', canonical_message_id: '<m1@test>', subject: 'Cross', direction: 'incoming', message_date: '2026-08-25T10:00:00Z', threading_reason: 'new-root', threading_confidence: 1, copies: [{ id: COPY_ID, accountId: 'account-a' }] }] });
 
     const detailServer = buildApp().listen(0);
     await new Promise(resolve => detailServer.once('listening', resolve));
     const response = await fetch(`http://127.0.0.1:${listeningPort(detailServer)}/api/mail/conversations/${canonical}`, { headers: { 'x-test-user': 'user-a' } });
     expect(response.status).toBe(200);
-    const [sql, params] = client.query.mock.calls[2];
+    const [sql, params] = query.mock.calls[2];
     expect(sql).toContain('WHERE c.id = $1 AND c.user_id = $2');
     expect(sql).toContain('m.account_id = c.account_id');
     expect(sql).toContain('lm.account_id = c.account_id');
@@ -269,7 +267,8 @@ describe('GET /api/mail/conversations/:id detail scope', () => {
     expect(sql).toContain("'listUnsubscribe', m.list_unsubscribe");
     expect(sql).toContain("'unsubscribedAt', m.unsubscribed_at");
     expect(params).toEqual([canonical, 'user-a', 'account-a']);
+    // No pooled connection is pinned for the route's plain reads.
+    expect(query).toHaveBeenCalledTimes(3);
     await new Promise(resolve => detailServer.close(resolve));
-    pool.connect = originalConnect;
   });
 });

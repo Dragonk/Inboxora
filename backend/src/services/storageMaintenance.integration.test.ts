@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pool, query } from './db.js';
-import { DAV_MAX_CHANGES, PROVIDER_RULE_DEFERRED_TERMINAL_DAYS, pruneDavJournal, pruneOperationalHistory, releaseRetiredDavJournals, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
+import { DAV_MAX_CHANGES, PROVIDER_RULE_DEFERRED_TERMINAL_DAYS, pruneDavJournal, pruneOperationalHistory, pruneProviderOperations, releaseRetiredDavJournals, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
 import { conversationSerializeKey } from './conversationPersistence.js';
 import { readDavSyncSnapshot } from './davSyncSnapshot.js';
 const enabled = Boolean(process.env.DB_HOST && process.env.DB_NAME);
@@ -249,6 +249,56 @@ describe.skipIf(!enabled)('automatic storage maintenance with real PostgreSQL', 
     expect(states[0].completed_at).toBeNull();expect(states[2].completed_at).not.toBeNull();
     expect(states[2].progress).toMatchObject({repaired:0,cursor:null});
     expect(states[2].progress).not.toHaveProperty('last_error_code');
+  });
+
+  it('prunes only terminal, unreferenced provider operations after retention', async () => {
+    const old = new Date(Date.now() - 91 * 86400_000).toISOString();
+    const fresh = new Date().toISOString();
+    const insert = async (status: string, options: { updatedAt?: string; expiresAt?: string; resourceId?: string } = {}) => {
+      const id = randomUUID();
+      await query(`INSERT INTO provider_operations(id,user_id,account_id,resource_type,operation,status,resource_id,updated_at,expires_at)
+        VALUES($1,$2,$3,'message','update',$4,$5,$6,$7)`,
+      [id, user, account, status, options.resourceId ?? null, options.updatedAt ?? old, options.expiresAt ?? null]);
+      return id;
+    };
+    const committedOld = await insert('committed');
+    const acceptedOld = await insert('accepted_pending');
+    const failedOld = await insert('failed');
+    const cancelledOld = await insert('cancelled');
+    const expiredRecent = await insert('committed', { updatedAt: fresh, expiresAt: new Date(Date.now() - 1000).toISOString() });
+    const pendingOld = await insert('pending');
+    const inFlightOld = await insert('in_flight');
+    const unknownOld = await insert('outcome_unknown');
+    const conflictOld = await insert('conflict');
+    const committedFresh = await insert('committed', { updatedAt: fresh });
+
+    // A terminal row still named by durable obligations is not replay-irrelevant.
+    const intentMessage = randomUUID(), readbackMessage = randomUUID(), removalMessage = randomUUID();
+    await query(`INSERT INTO messages(id,account_id,uid,folder) VALUES($1,$2,7001,'INBOX'),($3,$2,7002,'INBOX'),($4,$2,7003,'INBOX')`,
+      [intentMessage, account, readbackMessage, removalMessage]);
+    await query(`INSERT INTO mail_flag_intents(message_id,flag,user_id,account_id,value,identity)
+      VALUES($1,'\\Seen',$2,$3,true,'{}'::jsonb)`, [intentMessage, user, account]);
+    await query('INSERT INTO mail_flag_readbacks(message_id) VALUES($1)', [readbackMessage]);
+    const connection = randomUUID();
+    await query("INSERT INTO provider_connections(id,user_id,provider) VALUES($1,$2,'google')", [connection, user]);
+    await query(`INSERT INTO graph_pending_message_removals(message_row_id,connection_id,account_id,provider_message_id,source_folder_path,source_folder_remote_id)
+      VALUES($1,$2,$3,'provider-1','INBOX','inbox')`, [removalMessage, connection, account]);
+    const referencedIntent = await insert('committed', { resourceId: intentMessage });
+    const referencedReadback = await insert('committed', { resourceId: readbackMessage });
+    const referencedRemoval = await insert('committed', { resourceId: removalMessage });
+
+    const client = await pool.connect();
+    // Another suite sharing this scratch database may have prunable rows of its own;
+    // the exact assertions below are scoped to this test's user.
+    try { expect(await pruneProviderOperations(client)).toBeGreaterThanOrEqual(5); } finally { client.release(); }
+
+    const remaining = (await query<{ id: string }>('SELECT id FROM provider_operations WHERE user_id=$1', [user])).rows.map(row => row.id);
+    expect(remaining).toHaveLength(8);
+    expect(remaining).toEqual(expect.arrayContaining([
+      pendingOld, inFlightOld, unknownOld, conflictOld, committedFresh,
+      referencedIntent, referencedReadback, referencedRemoval,
+    ]));
+    for (const pruned of [committedOld, acceptedOld, failedOld, cancelledOld, expiredRecent]) expect(remaining).not.toContain(pruned);
   });
 
 });

@@ -74,3 +74,48 @@ there is no verified-file cache. A future tokenised, range-capable media URL wou
   external relationships/alt chunks/active attributes are removed, and cleaned entries
   round-trip through the worker re-zip.
 - Full frontend suite (`npm test`, 4,189 tests) and `npm run build` pass.
+## Gmail sync and provider journal stay bounded
+
+Gmail label discovery used to run about five statements per label inside one transaction and
+re-homed the messages of a deleted label one row at a time under `FOR UPDATE`, which could hold the
+ingest path for minutes on a large label. The snapshot is now diffed against the stored projection:
+an unchanged label writes nothing, folders and collection links are written with batched `unnest`
+statements, a rename still moves its messages and label memberships in one statement each, and a
+deleted label re-homes its messages in bounded, committed batches of 500 rows before its folder and
+link are retired. A crash between the re-home and the retirement repeats the (idempotent) re-home on
+the next run instead of losing it.
+
+Flag-only Gmail history entries (`UNREAD`/`STARRED` added or removed) now read the single changed
+message with `format=minimal` and update only the flags and their label membership. The local-wins
+window and a pending mail-flag intent still protect a just-changed flag, and a protected row records
+a readback. Entries that touch a mailbox label, an unknown label, a message not stored yet, or a
+deleted message still read the whole thread, so folder membership is never derived from a partial
+read.
+
+The provider-operation journal is now pruned by storage maintenance. Only terminal rows
+(`committed`, `accepted_pending`, `failed`, `cancelled`) older than 90 days, or past their own
+`expires_at`, are removed. `pending`, `in_flight`, `outcome_unknown` and `conflict` rows are never
+age-pruned, and neither is a terminal row still named by an unresolved mail flag intent, a pending
+flag readback, a pending Graph message removal or an unprojected calendar collection receipt.
+Completed sends replay from the durable `send_idempotency` receipt, so pruning the journal cannot
+authorize a second provider call for the same client idempotency key.
+
+Conversation detail, message body and diagnostics reads no longer pin one pooled connection across
+their sequential queries, and alias resolution follows the chain with one recursive statement
+(capped at 20 hops, cycles still rejected) instead of up to twenty round trips.
+
+## Migration and upgrade notes
+
+- `0191_provider_operation_retention.sql` must run **after** `0190_ce_supporting_indexes.sql` and
+  before the application build that prunes. It only adds two partial indexes
+  (`provider_operations` by `updated_at` for terminal statuses and by `expires_at`) with
+  `CREATE INDEX CONCURRENTLY`; it rewrites no row and drops nothing. The application works without
+  it, but the prune would scan the journal.
+
+## Validation
+
+- Focused unit and integration suites for the Gmail label/history sync, storage maintenance, send
+  ledger, conversation routes and migration integrity, plus the full backend suite.
+- The migration chain was applied to a fresh PostgreSQL 16 database; the retention suite proves
+  that every non-terminal row and every referenced terminal row survives, and that a completed send
+  replays from its receipt without another provider call.

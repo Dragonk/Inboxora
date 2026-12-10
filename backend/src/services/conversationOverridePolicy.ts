@@ -83,17 +83,48 @@ export async function effectiveConversationOverride(client: DbClient, { userId, 
   };
 }
 
+/** The alias chain is bounded to the same depth the former per-hop loop allowed. */
+export const MAX_CONVERSATION_ALIAS_DEPTH = 20;
+
+/**
+ * Follow a conversation alias chain to its canonical conversation.
+ *
+ * One recursive read resolves the whole chain instead of one round trip per hop
+ * (which was up to twenty queries on every reader open). The chain stops at a
+ * missing alias, a self-alias, the depth cap or a repeated id; the deepest row
+ * carries that state so a cycle is still an error rather than a silent answer.
+ */
 export async function resolveConversationAlias(client: DbClient, { userId, accountId = null, conversationId }: { userId?: string | null; accountId?: unknown; conversationId: string | string[] }) {
-  let current = routeParam(conversationId);
-  const seen = new Set<string>();
-  for (let i = 0; i < 20; i++) {
-    if (seen.has(current)) throw new Error('Conversation alias cycle detected');
-    seen.add(current);
-    const result = await client.query<{ canonical_conversation_id: string }>('SELECT canonical_conversation_id FROM conversation_aliases WHERE user_id = $1 AND alias_conversation_id = $2 AND ($3::uuid IS NULL OR account_id = $3)', [userId, current, accountId]);
-    if (!result.rows[0] || result.rows[0].canonical_conversation_id === current) return current;
-    current = result.rows[0].canonical_conversation_id;
+  const start = routeParam(conversationId);
+  const result = await client.query<{ id: string; next_id: string | null; depth: number; cycle: boolean }>(
+    `WITH RECURSIVE chain AS (
+       SELECT $2::uuid AS id, 0 AS depth, ARRAY[$2::uuid]::uuid[] AS visited,
+              (SELECT ca.canonical_conversation_id FROM conversation_aliases ca
+                WHERE ca.user_id = $1 AND ca.alias_conversation_id = $2::uuid
+                  AND ($3::uuid IS NULL OR ca.account_id = $3)
+                ORDER BY ca.canonical_conversation_id LIMIT 1) AS next_id
+       UNION ALL
+       SELECT c.next_id, c.depth + 1, c.visited || c.next_id,
+              (SELECT ca.canonical_conversation_id FROM conversation_aliases ca
+                WHERE ca.user_id = $1 AND ca.alias_conversation_id = c.next_id
+                  AND ($3::uuid IS NULL OR ca.account_id = $3)
+                ORDER BY ca.canonical_conversation_id LIMIT 1)
+         FROM chain c
+        WHERE c.next_id IS NOT NULL AND c.next_id <> c.id AND c.depth < ${MAX_CONVERSATION_ALIAS_DEPTH}
+     )
+     SELECT id, next_id, depth,
+            (next_id IS NOT NULL AND next_id <> id AND next_id = ANY(visited)) AS cycle
+       FROM chain ORDER BY depth DESC LIMIT 1`,
+    [userId, start, accountId],
+  );
+  const last = result.rows[0];
+  if (!last) return start;
+  if (last.cycle) throw new Error('Conversation alias cycle detected');
+  // The deepest row still names an unvisited successor: the cap was reached.
+  if (last.next_id !== null && last.next_id !== last.id && last.depth >= MAX_CONVERSATION_ALIAS_DEPTH) {
+    throw new Error('Conversation alias chain too deep');
   }
-  throw new Error('Conversation alias chain too deep');
+  return last.id;
 }
 
 export async function assertNoAliasCycle(client: DbClient, { userId, accountId, sourceConversationId, targetConversationId }: { userId?: string | null; accountId?: string | null; sourceConversationId: string; targetConversationId: string }) {

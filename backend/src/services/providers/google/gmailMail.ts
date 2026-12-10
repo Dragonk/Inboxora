@@ -96,6 +96,19 @@ export interface GmailHistoryPage {
 }
 
 /**
+ * Labels that only describe a message attribute the local row already models.
+ * A history entry whose whole label set is drawn from these can be settled by a
+ * minimal message read instead of a whole thread re-read.
+ */
+export const GMAIL_FLAG_ONLY_LABELS: ReadonlySet<string> = new Set(['UNREAD', 'STARRED']);
+
+/** One message a history record changed only by its flag labels. */
+export interface GmailFlagHistoryMessage {
+  messageId: string;
+  threadId: string;
+}
+
+/**
  * The headers the projector reads. Requested explicitly, because Gmail's `metadata`
  * format only returns the ones asked for — and asking for the address and threading
  * headers is what lets the row carry correspondents and thread onto an existing
@@ -275,7 +288,7 @@ export async function fetchGmailMessageIds(
 export async function fetchGmailMessage(
   api: GoogleApiOptions,
   messageId: string,
-  format: 'metadata' | 'full' | 'raw' = 'metadata',
+  format: 'minimal' | 'metadata' | 'full' | 'raw' = 'metadata',
   fields?: string,
 ): Promise<GmailMessage | null> {
   return googleApiJson<GmailMessage>(api, gmailUrl(`users/${GMAIL_USER}/messages/${encodeURIComponent(messageId)}`, {
@@ -340,27 +353,54 @@ export async function fetchGmailHistoryPage(
  * purpose of re-reading it, because the projector derives the folder from the
  * message's **current** label set. A deletion is the one thing a re-read cannot
  * observe — the message is gone — so its id is returned separately.
+ *
+ * The one exception is a change that only touches a message attribute the local
+ * row already models (`UNREAD`, `STARRED`): re-reading the whole thread for it
+ * costs a thread response to learn two booleans. Those entries are returned as
+ * {@link GmailFlagHistoryMessage} so the caller can read the single message with
+ * `format=minimal` and update flags only. Anything else (a mailbox label, an
+ * unknown label, an entry without ids) stays a thread read, which is the
+ * conservative answer.
  */
 export function gmailHistoryChanges(records: readonly GmailHistoryRecord[]): {
   threadIds: string[];
   deletedMessageIds: string[];
+  flagOnlyMessages: GmailFlagHistoryMessage[];
 } {
   const threads = new Set<string>();
   const deleted = new Set<string>();
+  const flagOnly = new Map<string, string>();
   const note = (entry: { id?: string | null; threadId?: string | null } | null | undefined) => {
     const threadId = entry?.threadId?.trim();
     if (threadId) threads.add(threadId);
   };
+  const noteFlagOnly = (entry: GmailHistoryMessage | null | undefined): boolean => {
+    const messageId = entry?.message?.id?.trim();
+    const threadId = entry?.message?.threadId?.trim();
+    const labels = entry?.labelIds;
+    if (!messageId || !threadId || !Array.isArray(labels) || labels.length === 0) return false;
+    if (!labels.every(label => typeof label === 'string' && GMAIL_FLAG_ONLY_LABELS.has(label))) return false;
+    flagOnly.set(messageId, threadId);
+    return true;
+  };
   for (const record of records) {
     for (const message of record.messages ?? []) note(message);
     for (const added of record.messagesAdded ?? []) note(added?.message);
-    for (const added of record.labelsAdded ?? []) note(added?.message);
-    for (const removed of record.labelsRemoved ?? []) note(removed?.message);
+    for (const added of record.labelsAdded ?? []) if (!noteFlagOnly(added)) note(added?.message);
+    for (const removed of record.labelsRemoved ?? []) if (!noteFlagOnly(removed)) note(removed?.message);
     for (const removed of record.messagesDeleted ?? []) {
       const messageId = removed?.message?.id?.trim();
       if (messageId) deleted.add(messageId);
       note(removed?.message);
     }
   }
-  return { threadIds: [...threads], deletedMessageIds: [...deleted] };
+  return {
+    threadIds: [...threads],
+    deletedMessageIds: [...deleted],
+    // A thread that also has a membership change is read whole; its flag entries
+    // are covered by that read, and a deleted message has its own evidence.
+    flagOnlyMessages: [...flagOnly]
+      .filter(([messageId, threadId]) => !threads.has(threadId) && !deleted.has(messageId))
+      .map(([messageId, threadId]) => ({ messageId, threadId })),
+  };
 }

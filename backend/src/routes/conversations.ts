@@ -1,9 +1,10 @@
 import { visiblePhysicalMessageSql, visiblePhysicalMessageForAlias } from '../services/messageVisibility.js';
 import { Router } from 'express';
-import { query, pool } from '../services/db.js';
+import { query } from '../services/db.js';
 import { requireAuth } from '../middleware/auth.js';
 import { resolveConversationAlias } from '../services/conversationOverridePolicy.js';
 import { sanitizeEmail, blockRemoteImages, hasRemoteImages, shouldBlockRemoteImages } from '../services/emailSanitizer.js';
+import type { RemoteImagePreferences } from '../services/emailSanitizer.js';
 import { isUuid, uuidParam } from '../utils/uuid.js';
 import { applyConversationAction, applyBulkConversationAction } from '../services/conversationActions.js';
 import { normalizeMessageId } from '../services/threading/normalizeMessageId.js';
@@ -13,6 +14,33 @@ import type { Request, Response } from 'express';
 
 const router = Router();
 router.use(requireAuth);
+
+/** One grouped row of the conversation detail read. */
+interface ConversationDetailRow {
+  logical_id: string | null;
+  canonical_message_id: string | null;
+  subject: string | null;
+  direction: string | null;
+  message_date: string | Date | null;
+  threading_reason: string | null;
+  threading_confidence: number | null;
+  copies: Array<{ isRead?: boolean; [key: string]: unknown }> | null;
+  [key: string]: unknown;
+}
+
+/** The one preferred physical copy a logical message body is served from. */
+interface LogicalMessageBodyRow {
+  id: string;
+  body_text: string | null;
+  body_html: string | null;
+  attachments: unknown;
+  physical_copy_id: string;
+  account_id: string;
+  folder: string;
+  preferences: RemoteImagePreferences | null;
+  from_email: string | null;
+  [key: string]: unknown;
+}
 
 // Reuse the upstream uuidParam guard so malformed conversation/logical-message IDs
 // return 400, not a Postgres 500 from a failed uuid cast.
@@ -221,13 +249,13 @@ router.get('/conversations', async (req: Request, res: Response) => {
 });
 
 router.get('/conversations/:id', async (req: Request, res: Response) => {
-  const client = await pool.connect();
-  try {
-    const owned = await client.query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.id, req.session.userId]);
-    if (!owned.rows.length) return res.status(404).json({ error: 'Conversation not found' });
-    const accountId = owned.rows[0].account_id;
-    const canonicalId = await resolveConversationAlias(client, { userId: req.session.userId, accountId, conversationId: req.params.id });
-    const result = await client.query(`
+  const owned = await query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.id, req.session.userId]);
+  if (!owned.rows.length) return res.status(404).json({ error: 'Conversation not found' });
+  const accountId = owned.rows[0].account_id;
+  // Plain reads share the pool instead of pinning one connection across the
+  // ownership check, the alias resolution and the detail query.
+  const canonicalId = await resolveConversationAlias({ query }, { userId: req.session.userId, accountId, conversationId: req.params.id });
+  const result = await query<ConversationDetailRow>(`
       SELECT c.*, lm.id AS logical_id, lm.canonical_message_id, lm.subject,
              lm.direction, lm.message_date, lm.threading_reason, lm.threading_confidence,
              COALESCE(jsonb_agg(jsonb_build_object(
@@ -249,32 +277,29 @@ router.get('/conversations/:id', async (req: Request, res: Response) => {
        GROUP BY c.id, lm.id
        ORDER BY lm.message_date ASC NULLS LAST, lm.id
     `, [canonicalId, req.session.userId, accountId]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Conversation not found' });
-    const logicalRows = result.rows.filter(row => row.logical_id && Array.isArray(row.copies) && row.copies.length > 0).map(row => ({
-      id: row.logical_id, canonicalMessageId: row.canonical_message_id, subject: row.subject,
-      direction: row.direction, messageDate: row.message_date, threadingReason: row.threading_reason,
-      threadingConfidence: row.threading_confidence, copies: row.copies || [],
-    }));
-    const first = result.rows[0];
-    const summary = Object.fromEntries(Object.entries(first).filter(([key]) => !['logical_id', 'canonical_message_id', 'subject', 'direction', 'message_date', 'threading_reason', 'threading_confidence', 'copies'].includes(key)));
-    // Cached CE counters are ingest metadata, not current physical-copy flags.
-    // Build the reader summary from the same visible copies it can actually open.
-    const copyCount = logicalRows.reduce((sum, row) => sum + row.copies.length, 0);
-    const unreadCount = logicalRows.filter(row => row.copies.some((copy: { isRead: boolean }) => copy.isRead === false)).length;
-    res.json({ summary: { ...summary,
-      logical_message_count: logicalRows.length, copy_count: copyCount, unread_count: unreadCount,
-      conversation_id: canonicalId, requested_conversation_id: req.params.id }, logicalMessages: logicalRows });
-  } finally { client.release(); }
+  if (!result.rows.length) return res.status(404).json({ error: 'Conversation not found' });
+  const logicalRows = result.rows.filter(row => row.logical_id && Array.isArray(row.copies) && row.copies.length > 0).map(row => ({
+    id: row.logical_id, canonicalMessageId: row.canonical_message_id, subject: row.subject,
+    direction: row.direction, messageDate: row.message_date, threadingReason: row.threading_reason,
+    threadingConfidence: row.threading_confidence, copies: row.copies || [],
+  }));
+  const first = result.rows[0];
+  const summary = Object.fromEntries(Object.entries(first).filter(([key]) => !['logical_id', 'canonical_message_id', 'subject', 'direction', 'message_date', 'threading_reason', 'threading_confidence', 'copies'].includes(key)));
+  // Cached CE counters are ingest metadata, not current physical-copy flags.
+  // Build the reader summary from the same visible copies it can actually open.
+  const copyCount = logicalRows.reduce((sum, row) => sum + row.copies.length, 0);
+  const unreadCount = logicalRows.filter(row => row.copies.some((copy: { isRead?: boolean }) => copy.isRead === false)).length;
+  res.json({ summary: { ...summary,
+    logical_message_count: logicalRows.length, copy_count: copyCount, unread_count: unreadCount,
+    conversation_id: canonicalId, requested_conversation_id: req.params.id }, logicalMessages: logicalRows });
 });
 
 router.get('/conversations/:conversationId/logical-messages/:logicalMessageId/body', async (req: Request, res: Response) => {
-  const client = await pool.connect();
-  try {
-    const owned = await client.query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.conversationId, req.session.userId]);
-    if (!owned.rows.length) return res.status(404).json({ error: 'Logical message body not found' });
-    const accountId = owned.rows[0].account_id;
-    const canonicalId = await resolveConversationAlias(client, { userId: req.session.userId, accountId, conversationId: req.params.conversationId });
-    const result = await client.query(`
+  const owned = await query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.conversationId, req.session.userId]);
+  if (!owned.rows.length) return res.status(404).json({ error: 'Logical message body not found' });
+  const accountId = owned.rows[0].account_id;
+  const canonicalId = await resolveConversationAlias({ query }, { userId: req.session.userId, accountId, conversationId: req.params.conversationId });
+  const result = await query<LogicalMessageBodyRow>(`
       SELECT lm.id, m.body_text, m.body_html, m.attachments, m.id AS physical_copy_id, m.account_id, m.folder, u.preferences, m.from_email
         FROM logical_messages lm
         JOIN messages m ON m.logical_message_id = lm.id AND m.conversation_id = $3 AND m.account_id = lm.account_id AND m.is_deleted = false AND (${visiblePhysicalMessageSql})
@@ -285,24 +310,23 @@ router.get('/conversations/:conversationId/logical-messages/:logicalMessageId/bo
        ORDER BY (m.body_html IS NOT NULL OR m.body_text IS NOT NULL) DESC, m.is_read ASC, m.date DESC NULLS LAST, m.id DESC
        LIMIT 1
     `, [req.params.logicalMessageId, req.session.userId, canonicalId, req.query.copyId || null, accountId]);
-    if (!result.rows.length) return res.status(404).json({ error: 'Logical message body not found' });
-    await client.query(`UPDATE messages m SET body_last_opened_at=clock_timestamp()
+  if (!result.rows.length) return res.status(404).json({ error: 'Logical message body not found' });
+  await query(`UPDATE messages m SET body_last_opened_at=clock_timestamp()
       FROM email_accounts a WHERE m.id=$1 AND m.account_id=a.id AND a.user_id=$2`,
-    [result.rows[0].physical_copy_id,req.session.userId]);
-    const requestedRemoteImages = req.query.remoteImages === '1';
-    const explicitOptIn = req.get('X-MailFlow-Image-Opt-In') === '1';
-    const policyBlocksImages = shouldBlockRemoteImages(result.rows[0].preferences, result.rows[0]);
-    // The stored preference/whitelist is the default policy. A one-time frontend
-    // opt-in can only loosen it when the request carries the explicit header; this
-    // mirrors the legacy body route without allowing a bare query parameter to bypass
-    // privacy settings.
-    const remoteImages = requestedRemoteImages && explicitOptIn && !policyBlocksImages;
-    const rawHtml = result.rows[0].body_html;
-    const html = rawHtml && !remoteImages && hasRemoteImages(rawHtml)
-      ? blockRemoteImages(sanitizeEmail(rawHtml))
-      : (rawHtml ? sanitizeEmail(rawHtml) : rawHtml);
-    res.json({ ...result.rows[0], body_html: html, remoteImages, hasBlockedRemoteImages: Boolean(rawHtml && html !== rawHtml) });
-  } finally { client.release(); }
+  [result.rows[0].physical_copy_id,req.session.userId]);
+  const requestedRemoteImages = req.query.remoteImages === '1';
+  const explicitOptIn = req.get('X-MailFlow-Image-Opt-In') === '1';
+  const policyBlocksImages = shouldBlockRemoteImages(result.rows[0].preferences ?? undefined, result.rows[0]);
+  // The stored preference/whitelist is the default policy. A one-time frontend
+  // opt-in can only loosen it when the request carries the explicit header; this
+  // mirrors the legacy body route without allowing a bare query parameter to bypass
+  // privacy settings.
+  const remoteImages = requestedRemoteImages && explicitOptIn && !policyBlocksImages;
+  const rawHtml = result.rows[0].body_html;
+  const html = rawHtml && !remoteImages && hasRemoteImages(rawHtml)
+    ? blockRemoteImages(sanitizeEmail(rawHtml))
+    : (rawHtml ? sanitizeEmail(rawHtml) : rawHtml);
+  res.json({ ...result.rows[0], body_html: html, remoteImages, hasBlockedRemoteImages: Boolean(rawHtml && html !== rawHtml) });
 });
 
 // Resolve the canonical reader selection from either a physical-copy UUID or a
@@ -536,45 +560,40 @@ router.post('/conversations/:id/logical-messages/:logicalMessageId/force-exclude
 
 // Diagnostics: "Why is this grouped?"
 router.get('/conversations/:id/diagnostics', async (req: Request, res: Response) => {
-  const client = await pool.connect();
-  try {
-    const owned = await client.query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.id, req.session.userId]);
-    if (!owned.rows.length) return res.status(404).json({ error: 'Conversation not found' });
-    const accountId = owned.rows[0].account_id;
-    const canonicalId = await resolveConversationAlias(client, { userId: req.session.userId, accountId, conversationId: req.params.id });
-    const conv = await client.query(
-      'SELECT id, kind, canonical_subject, threading_confidence, manually_locked, logical_message_count, unread_count, copy_count FROM conversations WHERE id = $1 AND user_id = $2 AND account_id = $3',
-      [canonicalId, req.session.userId, accountId]
-    );
-    if (!conv.rows.length) return res.status(404).json({ error: 'Conversation not found' });
+  const owned = await query('SELECT account_id FROM conversations WHERE id = $1 AND user_id = $2', [req.params.id, req.session.userId]);
+  if (!owned.rows.length) return res.status(404).json({ error: 'Conversation not found' });
+  const accountId = owned.rows[0].account_id;
+  const canonicalId = await resolveConversationAlias({ query }, { userId: req.session.userId, accountId, conversationId: req.params.id });
+  const conv = await query(
+    'SELECT id, kind, canonical_subject, threading_confidence, manually_locked, logical_message_count, unread_count, copy_count FROM conversations WHERE id = $1 AND user_id = $2 AND account_id = $3',
+    [canonicalId, req.session.userId, accountId]
+  );
+  if (!conv.rows.length) return res.status(404).json({ error: 'Conversation not found' });
 
-    const logicalMessages = await client.query(
-      `SELECT lm.id, lm.canonical_message_id, lm.subject, lm.direction, lm.message_date,
-              lm.threading_reason, lm.threading_confidence, lm.parent_logical_message_id,
-              COUNT(m.id)::int AS copy_count
-         FROM logical_messages lm
-         LEFT JOIN messages m ON m.logical_message_id = lm.id AND m.is_deleted = false
-        WHERE lm.conversation_id = $1 AND lm.user_id = $2
-        GROUP BY lm.id
-        ORDER BY lm.message_date ASC NULLS LAST, lm.id`,
-      [canonicalId, req.session.userId]
-    );
+  const logicalMessages = await query(
+    `SELECT lm.id, lm.canonical_message_id, lm.subject, lm.direction, lm.message_date,
+            lm.threading_reason, lm.threading_confidence, lm.parent_logical_message_id,
+            COUNT(m.id)::int AS copy_count
+       FROM logical_messages lm
+       LEFT JOIN messages m ON m.logical_message_id = lm.id AND m.is_deleted = false
+      WHERE lm.conversation_id = $1 AND lm.user_id = $2
+      GROUP BY lm.id
+      ORDER BY lm.message_date ASC NULLS LAST, lm.id`,
+    [canonicalId, req.session.userId]
+  );
 
-    const overrides = await client.query(
-      'SELECT * FROM conversation_overrides WHERE conversation_id = $1 AND user_id = $2 ORDER BY created_at DESC',
-      [canonicalId, req.session.userId]
-    );
+  const overrides = await query(
+    'SELECT * FROM conversation_overrides WHERE conversation_id = $1 AND user_id = $2 ORDER BY created_at DESC',
+    [canonicalId, req.session.userId]
+  );
 
-    res.json({
-      conversation: conv.rows[0],
-      logicalMessages: logicalMessages.rows.map(row => ({
-        ...row,
-        // Include raw Message-ID and provider identity for debugging
-        providerMessageId: null, // populated from messages if needed
-      })),
-      overrides: overrides.rows,
-    });
-  } finally {
-    client.release();
-  }
+  res.json({
+    conversation: conv.rows[0],
+    logicalMessages: logicalMessages.rows.map(row => ({
+      ...row,
+      // Include raw Message-ID and provider identity for debugging
+      providerMessageId: null, // populated from messages if needed
+    })),
+    overrides: overrides.rows,
+  });
 });

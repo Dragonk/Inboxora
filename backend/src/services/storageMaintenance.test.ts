@@ -78,6 +78,25 @@ it('prunes only terminal deferred rule rows and never uncertain or actively leas
   expect(source).toContain('PROVIDER_RULE_DEFERRED_TERMINAL_DAYS');
 });
 
+it('prunes only terminal provider-operation rows that no durable obligation references', () => {
+  const source = readFileSync(new URL('./storageMaintenance.ts', import.meta.url), 'utf8');
+  expect(source).toContain('PROVIDER_OPERATION_TERMINAL_DAYS = 90');
+  const prune = source.slice(source.indexOf('DELETE FROM provider_operations op'), source.indexOf('return result.rowCount'));
+  expect(prune).toContain("candidate.status IN ('committed', 'accepted_pending', 'failed', 'cancelled')");
+  expect(prune).toContain("candidate.updated_at < NOW() - $1 * INTERVAL '1 day'");
+  expect(prune).toContain('candidate.expires_at IS NOT NULL AND candidate.expires_at < NOW()');
+  expect(prune).toContain("intent.status IN ('pending', 'writing', 'readback')");
+  expect(prune).toContain('mail_flag_readbacks');
+  expect(prune).toContain('graph_pending_message_removals');
+  expect(prune).toContain("receipt.state = 'pending'");
+  expect(prune).toContain('LIMIT $2');
+  expect(prune).toContain('FOR UPDATE SKIP LOCKED');
+  // Unresolved states are never candidates: the allowlist is the only status
+  // predicate on the journal row itself.
+  expect(prune).not.toMatch(/candidate\.status[^\n]*'(pending|in_flight|outcome_unknown|conflict)'/);
+  expect(source).toContain('pruned_provider_operations');
+});
+
 it('readStorageMaintenanceStatus queries detailed breakdown for messages and ingest failures', () => {
   const source = readFileSync(new URL('./storageMaintenance.ts', import.meta.url), 'utf8');
   expect(source).toContain("pg_relation_size('messages')::text AS messages_heap_bytes");
