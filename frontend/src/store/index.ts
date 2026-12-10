@@ -6,7 +6,7 @@ import { appendPhysicalMessages, missingPhysicalMessages } from '../utils/native
 import { projectMailFlagIntents, projectMailThreadRows, scopedThreadUnreadCount } from '../utils/mailFlagIntents.ts';
 import { nativeThreadCacheMatchesRow, normalizedNativeThreadMembers } from '../utils/nativeThreadMembership.ts';
 import { invalidateMailListCache, invalidateMailListCacheForAccounts } from '../utils/mailListCache.ts';
-import { resolveSelectedAccount, pruneFolders } from '../utils/accountScope.ts';
+import { resolveSelectedAccount, pruneFolders, sameAccountRow } from '../utils/accountScope.ts';
 import { create } from 'zustand';
 import { api } from '../utils/api.ts';
 import { accountAffectsUnifiedInbox } from '../utils/unifiedInbox.ts';
@@ -141,6 +141,8 @@ export interface StoreState extends AttachmentState {
   selectedAccountId: string | null;
   selectedFolder: string;
   messagesRefreshToken: number;
+  /** Increments on every explicit navigation click, even when it changes nothing. */
+  navigationIntent: number;
   setSelectedAccount: (accountId: string | null | undefined, folder?: string) => void;
   messages: StoreMessageRow[];
   setMessages: (messages: StoreMessageRow[]) => void;
@@ -454,6 +456,8 @@ type StoreStateRead = Pick<StoreState,
   | 'messageWindows'
   | 'messages'
   | 'messagesRefreshToken'
+  | 'mobileSidebarOpen'
+  | 'navigationIntent'
   | 'notifications'
   | 'rightSidebarHidden'
   | 'searchAllFolders'
@@ -748,7 +752,17 @@ export const useStore = create<StoreState>()((set, get) => ({
   accountsReady: false, // true once the initial getAccounts() call has resolved
   setAccounts: (accounts: Array<{ id: string; enabled?: boolean; include_in_unified_inbox?: boolean; [key: string]: unknown }> | undefined) =>{
     if (!Array.isArray(accounts)) return;
-    invalidateMailListCache();
+    // A refreshed account list usually repeats every unchanged row. Invalidate the
+    // mail-list snapshots only for accounts that were added, removed or actually
+    // changed, instead of throwing away every warm view on each refresh.
+    const previousAccounts = get().accounts;
+    const previousById = new Map(previousAccounts.map(account => [account.id, account]));
+    const nextIds = new Set(accounts.map(account => account.id));
+    const changed = accounts
+      .filter(account => !previousById.has(account.id) || !sameAccountRow(previousById.get(account.id), account))
+      .map(account => account.id);
+    for (const account of previousAccounts) if (!nextIds.has(account.id)) changed.push(account.id);
+    if (changed.length) invalidateMailListCacheForAccounts(changed);
     const previous = get().selectedAccountId;
     const selected = resolveSelectedAccount(accounts, previous);
     set((state: StoreStateRead) => ({ accounts, accountsReady: true, folders: pruneFolders(state.folders, accounts) }));
@@ -765,6 +779,10 @@ export const useStore = create<StoreState>()((set, get) => ({
   selectedAccountId: localStorage.getItem('mailflow_selected_account') || null, // '' stored as null
   selectedFolder: localStorage.getItem('mailflow_selected_folder') || 'INBOX',
   messagesRefreshToken: 0, // incremented on every nav click so the effect always re-fires
+  // Records an explicit navigation click without asking the list to reload. A
+  // repeated click on the current mailbox still cancels a pending notification
+  // lookup (see notificationNavigation), which used to rely on the refresh token.
+  navigationIntent: 0,
   setSelectedAccount: (accountId: string | null | undefined, folder = 'INBOX') =>{
     if (accountId === undefined) return;
     localStorage.setItem('mailflow_selected_account', accountId ?? '');
@@ -786,6 +804,14 @@ export const useStore = create<StoreState>()((set, get) => ({
       if (!navChanged && (state.showCalendar || state.showContacts || state.showScheduled)) {
         return { showContacts: false, showCalendar: false, showScheduled: false, selectedMessageId: null, mobileSidebarOpen: false };
       }
+      // Clicking the already selected folder/account is not a navigation: keep
+      // the loaded pages, selection and scroll position instead of reloading
+      // everything. The intent counter still lets a pending notification lookup
+      // know the user chose a view, and the mobile drawer still closes.
+      if (!navChanged) return {
+        navigationIntent: state.navigationIntent + 1,
+        ...(state.mobileSidebarOpen ? { mobileSidebarOpen: false } : {}),
+      };
       return {
         selectedAccountId: accountId,
         mobileSidebarOpen: false,

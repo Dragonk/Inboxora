@@ -90,7 +90,7 @@ test('an unavailable account list cannot clear an existing selection', () => {
 
 test('a late unread-count response cannot overwrite a newer response or an optimistic read', async () => {
   const { api } = await import('../utils/api.ts');
-  const { refreshUnreadCounts } = await import('../utils/unreadRefresh.ts');
+  const { refreshUnreadCounts, invalidateUnreadCountRequests } = await import('../utils/unreadRefresh.ts');
   const original = api.getUnreadCounts;
   type UnreadCounts = Awaited<ReturnType<typeof api.getUnreadCounts>>;
   const resolvers: Array<(value: UnreadCounts | PromiseLike<UnreadCounts>) => void> = [];
@@ -102,7 +102,11 @@ test('a late unread-count response cannot overwrite a newer response or an optim
       accounts: [{ id: 'a', enabled: true }],
       unreadCounts: { total: 3, byAccount: { a: 3 } },
     });
-    const old = refreshUnreadCounts(); const recent = refreshUnreadCounts();
+    const old = refreshUnreadCounts();
+    // A lock/unmount (or a newer authoritative read) drops the shared request;
+    // the next call starts the newer one.
+    invalidateUnreadCountRequests();
+    const recent = refreshUnreadCounts();
     resolvers[1]({ total: 2, byAccount: { a: 2 } }); await recent;
     resolvers[0]({ total: 3, byAccount: { a: 3 } }); await old;
     assert.equal(useStore.getState().unreadCounts.total, 2);
@@ -126,7 +130,8 @@ test('navigation snapshots are evicted by local changes, account changes, lock a
     () => useStore.getState().removeMessage('newest'),
     () => useStore.getState().removeMessages(['newest']),
     () => useStore.getState().restoreMessages([{ id: 'newest', account_id: 'a' }]),
-    () => useStore.getState().setAccounts([{ id: 'a', enabled: true }]),
+    // A changed account row evicts; an identical one is handled by its own test.
+    () => { useStore.setState({ accounts: [{ id: 'a', enabled: true }] }); useStore.getState().setAccounts([{ id: 'a', enabled: false }]); },
     () => useStore.getState().updateAccount('a', { include_in_unified_inbox: false }),
     () => useStore.getState().setLocked(true),
     () => { useStore.setState({ user: { id: 'old-user' } }); useStore.getState().setUser(null); },

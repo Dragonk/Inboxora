@@ -19,7 +19,7 @@ import { useCompactLayout } from '../hooks/useCompactLayout.ts';
 import { Button, PanelResizeHandle } from './ui.tsx';
 import { MobileHeaderHost } from './MobileModuleHeader.tsx';
 import { LAYOUTS } from '../layouts.ts';
-import { beginPanelResize } from '../utils/panelWidth.ts';
+import { beginPanelResize, beginSidebarResize } from '../utils/panelWidth.ts';
 import { shortcutBus } from '../utils/shortcutBus.ts';
 import { createPhysicalMailActions } from '../utils/physicalMailActions.ts';
 import { currentReadStateMutationVersion } from '../utils/readStateMutation.ts';
@@ -376,7 +376,7 @@ function MailApp() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   type PanelDragHandlers = { onMouseMove: (mv: MouseEvent) => void; onMouseUp: () => void };
-  const sidebarResizeRef = useRef<PanelDragHandlers | null>(null);
+  const sidebarResizeRef = useRef<(() => void) | null>(null);
   const listResizeRef = useRef<(() => void) | null>(null);
   const rightSidebarResizeRef = useRef<PanelDragHandlers | null>(null);
 
@@ -412,41 +412,32 @@ function MailApp() {
     document.documentElement.style.setProperty('--right-sidebar-width', rightSidebarWidth + 'px');
   }, [rightSidebarWidth]);
 
+  // The navigation sidebar paints from the same variable during a drag; the
+  // store stays the committed source of truth between gestures.
+  useEffect(() => {
+    document.documentElement.style.setProperty('--sidebar-width', sidebarWidth + 'px');
+  }, [sidebarWidth]);
+
   const handleSidebarResizeMouseDown = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = sidebarWidth;
+    // One commit per gesture: the channel paints --sidebar-width on every move
+    // and only the release persists it and writes the store.
+    sidebarResizeRef.current?.();
     setIsSidebarResizing(true);
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onMouseMove = (mv: MouseEvent) => {
-      const dx = mv.clientX - startX;
-      const clamped = Math.min(400, Math.max(160, startWidth + dx));
-      setSidebarWidth(clamped);
-    };
-
-    const onMouseUp = () => {
-      setIsSidebarResizing(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      sidebarResizeRef.current = null;
-    };
-
-    sidebarResizeRef.current = { onMouseMove, onMouseUp };
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
+    sidebarResizeRef.current = beginSidebarResize(e, {
+      edge: 'right',
+      onEnd: (width) => {
+        sidebarResizeRef.current = null;
+        setIsSidebarResizing(false);
+        setSidebarWidth(width);
+      },
+    });
   };
 
   useEffect(() => {
     return () => {
       if (sidebarResizeRef.current) {
-        document.removeEventListener('mousemove', sidebarResizeRef.current.onMouseMove);
-        document.removeEventListener('mouseup', sidebarResizeRef.current.onMouseUp);
-        document.body.style.cursor = '';
-        document.body.style.userSelect = '';
+        sidebarResizeRef.current();
+        sidebarResizeRef.current = null;
       }
       if (listResizeRef.current) {
         listResizeRef.current();

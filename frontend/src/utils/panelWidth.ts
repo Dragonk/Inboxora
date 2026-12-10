@@ -20,6 +20,14 @@ export const AGENDA_WIDTH_MIN = 200;
 export const AGENDA_WIDTH_MAX = 560;
 export const AGENDA_WIDTH_STORAGE_KEY = 'mailflow_agenda_width';
 
+// The navigation sidebar keeps its width in the store (server-synced
+// preference), but the drag still goes through the same channel: the gesture
+// paints the CSS variable and only the release persists and commits.
+export const SIDEBAR_WIDTH_DEFAULT = 250;
+export const SIDEBAR_WIDTH_MIN = 160;
+export const SIDEBAR_WIDTH_MAX = 400;
+export const SIDEBAR_WIDTH_STORAGE_KEY = 'mailflow_sidebar_width';
+
 export function clampPanelWidth(value: unknown, { min = PANEL_WIDTH_MIN, max = PANEL_WIDTH_MAX }: { min?: number; max?: number } = {}): number | null {
   const width = Number(value);
   if (!Number.isFinite(width) || width <= 0) return null;
@@ -138,6 +146,16 @@ export const agendaPanelWidth = createWidthChannel({
   max: AGENDA_WIDTH_MAX,
 });
 
+// Navigation sidebar width. The committed value lives in the zustand store; the
+// channel only owns the gesture-time variable and the browser cache.
+export const sidebarPanelWidth = createWidthChannel({
+  variable: '--sidebar-width',
+  storageKey: SIDEBAR_WIDTH_STORAGE_KEY,
+  fallback: SIDEBAR_WIDTH_DEFAULT,
+  min: SIDEBAR_WIDTH_MIN,
+  max: SIDEBAR_WIDTH_MAX,
+});
+
 // ── List-panel width (the historical API: one shared list column) ────────────
 
 export const savedPanelWidth = () => listPanelWidth.saved();
@@ -153,3 +171,8 @@ export const readAgendaWidth = () => agendaPanelWidth.read();
 export const applyAgendaWidth = (width: Parameters<typeof agendaPanelWidth.apply>[0]) => agendaPanelWidth.apply(width);
 export const persistAgendaWidth = (width: Parameters<typeof agendaPanelWidth.persist>[0]) => agendaPanelWidth.persist(width);
 export const beginAgendaResize = (event: PanelResizeHandleEvent, options?: PanelResizeOptions) => agendaPanelWidth.beginResize(event, options);
+
+// ── Navigation sidebar width ─────────────────────────────────────────────────
+
+export const applySidebarWidth = (width: Parameters<typeof sidebarPanelWidth.apply>[0]) => sidebarPanelWidth.apply(width);
+export const beginSidebarResize = (event: PanelResizeHandleEvent, options?: PanelResizeOptions) => sidebarPanelWidth.beginResize(event, options);

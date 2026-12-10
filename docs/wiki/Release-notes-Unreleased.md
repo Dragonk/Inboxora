@@ -7,6 +7,30 @@ release.
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
 
+## Frontend navigation and network hygiene
+
+Folder lists were fetched independently by every surface that needed them. Expanding an account in the sidebar fired two identical requests, a failed fetch was retried by every unrelated store update, and a response from an earlier login could still be applied. A mail event also re-listed the folders of every loaded account even though the folder structure had not changed.
+
+All folder reads now go through one shared resource per account (`frontend/src/utils/foldersResource.ts`). It answers from the store first and revalidates in the background, joins concurrent callers onto one in-flight request, reuses a result for 15 seconds, aborts and discards a response when the auth generation changed or the list was explicitly invalidated, and backs off exponentially (5 s doubling to 60 s) after a failure. The sidebar, message-list and message-pane folder pickers, context menu, conversation toolbar and the admin folder-mapping/rule forms all use it. The WebSocket `folders_synced` event is the only automatic event that re-lists folders; mail events reconcile unread counters, and badge changes stay optimistic until the next folder sync.
+
+Clicking the already selected folder or account is no longer treated as a reload: the loaded pages, open message and scroll position stay, while a separate navigation-intent counter still lets a pending notification lookup know the user chose a view. Unread-count refreshes share one in-flight request per auth generation. A refreshed account list invalidates only the cached mail views of accounts that were added, removed or actually changed.
+
+The resize handle of the navigation sidebar now follows the same pattern as the list and right-sidebar handles: while dragging it only paints the `--sidebar-width` CSS variable, and on release it commits the width to the store once and persists it.
+
+### Known safe limitations
+
+- A cached folder list can be up to 15 seconds old; the background revalidation replaces it as soon as it returns.
+- Folder badges update from unread counts and optimistic deltas between `folders_synced` events; a structural rename that the server does not announce stays invisible until the next folder sync or explicit mutation.
+- Email CSS scoping in the div renderer is already a dynamic import, and PostCSS is not part of the preloaded entry bundle. The sanitizer's PostCSS pass stays synchronous on purpose: `sanitizeMessageHtml` runs before every message render (iframe and div paths) and enforces the style-block allowlist and network-blocking policy, so making it asynchronous would change when an unsanitized body could reach the DOM. The remaining PostCSS code lives in the message-view chunk, not in startup.
+
+### Validation
+
+- `frontend/src/utils/foldersResource.test.ts`: two concurrent callers produce one request; the store answer is immediate with a background revalidation; a failure backs off; a previous auth generation is aborted and never written; invalidation aborts the request.
+- `frontend/src/utils/mailRefresh.test.ts`: a mail event never re-lists folders, a burst coalesces to one counter refresh, and lock/session change fences queued work.
+- `frontend/src/store/frontendPerfBatch.test.ts`: one in-flight unread request is shared, cache invalidation is scoped to a changed account, and clicking the selected folder keeps the view.
+- `frontend/src/utils/panelWidth.test.ts`: a sidebar drag paints on every move and commits once on release.
+- `frontend/src/components/Sidebar.folders.test.ts`: the sidebar has no direct folder API call.
+
 ## Transactions no longer wrap provider I/O or lock waits
 
 A mail action (archive or move through IMAP) used to run its provider round trip
