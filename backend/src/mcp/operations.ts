@@ -59,10 +59,13 @@ export function classifyOperation(outcome: DomainResult): Operation['state'] {
 
 export async function runOperation(grant: Grant, tool: string, args: Record<string, unknown>,
   validate: (grant: Grant) => Promise<void>, execute: (operationId: string, prepared: Record<string, unknown>) => Promise<DomainResult>,
-  prepare?: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  prepare?: () => Promise<Record<string, unknown>>, activeGrant?: Grant): Promise<Record<string, unknown>> {
   const requestId = args.requestId;
   if (typeof requestId !== 'string' || !requestId || requestId.length > 128) throw new McpError('REQUEST_ID_REQUIRED', 'Use a stable requestId for this operation.', 400);
-  let current = await liveGrant(grant.id, grant.user_id, grant.scopes);
+  // The entry check may reuse the grant the HTTP layer just resolved. Every
+  // later re-check (after prepare, before dispatch, on the receipt) stays a
+  // fresh read because permissions can change while the operation is pending.
+  let current = activeGrant ?? await liveGrant(grant.id, grant.user_id, grant.scopes);
   const payload = canonicalJson(args); const fingerprint = digest(`${tool}\n${payload}`);
   let row = (await query<Operation>('SELECT * FROM mcp_operations WHERE grant_id=$1 AND request_id=$2', [grant.id, requestId])).rows[0];
   if (!row) {

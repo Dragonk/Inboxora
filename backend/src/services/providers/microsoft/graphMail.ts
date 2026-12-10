@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { GraphApiError, graphGet, graphGetWithHeaders, graphUrl } from './graphApiClient.js';
+import { GraphApiError, classifyGraphError, graphBatch, graphGet, graphGetWithHeaders, graphUrl } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
 
 /**
@@ -32,11 +32,14 @@ export interface GraphMailFolder {
   childFolderCount?: number | null;
   totalItemCount?: number | null;
   unreadItemCount?: number | null;
+  /** Present on a folder-delta entry that reports a deletion. */
+  '@removed'?: { reason?: string | null } | null;
 }
 
 interface GraphFolderPage {
   value?: GraphMailFolder[];
   '@odata.nextLink'?: string;
+  '@odata.deltaLink'?: string;
 }
 
 /** A folder as the local `folders` table models it. */
@@ -88,20 +91,28 @@ export const WELL_KNOWN_FOLDER_ALIASES: readonly string[] = Object.freeze(Object
 /**
  * Resolve every well-known folder alias this mailbox has to its real Graph id.
  *
- * A mailbox need not have all of them (`archive` and `conversationhistory` are created lazily), so a 404 for an
- * alias is expected and skipped. Any other failure is rethrown: an incomplete role map must not be mistaken for
+ * The aliases are sent as one JSON `$batch` (all eight fit in Graph's 20-sub-request envelope), so a
+ * folder sync costs one round trip for the role map instead of one per alias. A mailbox need not have
+ * all of them (`archive` and `conversationhistory` are created lazily), so a 404 for an alias is
+ * expected and skipped. Any other failure is rethrown: an incomplete role map must not be mistaken for
  * "this mailbox has no Inbox".
  */
 export async function fetchWellKnownFolderIds(api: GraphApiOptions): Promise<Map<string, string>> {
+  const responses = await graphBatch(api, WELL_KNOWN_FOLDER_ALIASES.map((alias, index) => ({
+    id: String(index),
+    method: 'GET' as const,
+    url: `/me/mailFolders/${alias}?$select=id`,
+  })));
   const byId = new Map<string, string>();
-  for (const alias of WELL_KNOWN_FOLDER_ALIASES) {
-    try {
-      const folder = await graphGet<{ id?: string }>(api, graphUrl(`/me/mailFolders/${alias}`, { $select: 'id' }));
-      if (folder.id) byId.set(folder.id, alias);
-    } catch (caught) {
-      if (caught instanceof GraphApiError && caught.code === 'RESOURCE_NOT_FOUND') continue;
-      throw caught;
+  for (const [index, response] of responses.entries()) {
+    const alias = WELL_KNOWN_FOLDER_ALIASES[index]!;
+    if (response.status >= 200 && response.status < 300) {
+      const id = (response.body as { id?: string } | null | undefined)?.id;
+      if (id) byId.set(id, alias);
+      continue;
     }
+    if (response.status === 404) continue;
+    throw classifyGraphError(response.status, response.body, new Headers(response.headers ?? {}));
   }
   return byId;
 }
@@ -219,6 +230,65 @@ export async function fetchMailFolders(
   options: { maxFolders?: number } = {},
 ): Promise<GraphMailFolder[]> {
   return (await fetchMailFolderSnapshot(api, options)).folders;
+}
+
+/**
+ * One page of the mailbox's **folder delta**, which is how a steady-state folder sync avoids walking the
+ * whole tree: the first round is the complete folder list, later rounds carry only changes (including
+ * `@removed` deletions), and the `@odata.deltaLink` is the cursor for the next run.
+ */
+export interface GraphMailFolderDeltaPage {
+  folders: GraphMailFolder[];
+  nextLink: string | null;
+  deltaLink: string | null;
+}
+
+export async function fetchMailFolderDeltaPage(api: GraphApiOptions, input: {
+  nextLink?: string | null;
+  deltaLink?: string | null;
+  top?: number;
+} = {}): Promise<GraphMailFolderDeltaPage> {
+  const top = Number.isFinite(input.top) && Number(input.top) > 0
+    ? Math.min(1000, Math.floor(Number(input.top)))
+    : PAGE_SIZE;
+  const url = input.nextLink
+    ?? input.deltaLink
+    ?? graphUrl('/me/mailFolders/delta', { $select: FOLDER_SELECT });
+  // The page size is a request preference, and a provider-issued link stays opaque.
+  const page = await graphGetWithHeaders<GraphFolderPage>(api, url, {
+    Prefer: `odata.maxpagesize=${top}`,
+  });
+  if (!Array.isArray(page?.value) || page.value.some(folder => !folder || typeof folder.id !== 'string' || !folder.id.trim())
+    || (page['@odata.nextLink'] != null && (typeof page['@odata.nextLink'] !== 'string' || !page['@odata.nextLink']!.trim()))
+    || (page['@odata.deltaLink'] != null && (typeof page['@odata.deltaLink'] !== 'string' || !page['@odata.deltaLink']!.trim()))) {
+    throw new GraphApiError({ code: 'UPSTREAM_UNAVAILABLE', message: 'Malformed Microsoft mail folder delta', status: 502 });
+  }
+  return {
+    folders: page.value,
+    nextLink: page['@odata.nextLink'] ?? null,
+    deltaLink: page['@odata.deltaLink'] ?? null,
+  };
+}
+
+/** The sync priority of a local folder path: the folders a user notices first are applied first. */
+const GRAPH_FOLDER_SYNC_PRIORITY = ['INBOX', 'Sent', 'Drafts'] as const;
+
+export function graphFolderPriority(path: string): number {
+  const index = (GRAPH_FOLDER_SYNC_PRIORITY as readonly string[]).indexOf(path);
+  return index === -1 ? GRAPH_FOLDER_SYNC_PRIORITY.length : index;
+}
+
+/**
+ * Order folders for a sync pass: INBOX, Sent and Drafts first, then shallower paths before their
+ * children. The previous order was the provider id, which put INBOX wherever its opaque id happened to
+ * sort and made the freshest mail the last thing to arrive.
+ */
+export function compareGraphFoldersForSync(a: { path: string }, b: { path: string }): number {
+  const priority = graphFolderPriority(a.path) - graphFolderPriority(b.path);
+  if (priority !== 0) return priority;
+  const depth = a.path.split('/').length - b.path.split('/').length;
+  if (depth !== 0) return depth;
+  return a.path.localeCompare(b.path);
 }
 
 /**

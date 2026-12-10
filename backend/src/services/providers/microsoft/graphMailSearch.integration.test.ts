@@ -97,10 +97,28 @@ function fakeSearchProvider(searchPages: unknown[]) {
   for (const folder of TREE.value as Array<{ id?: string; wellKnownName?: string | null }>) {
     if (folder.id && folder.wellKnownName) aliasIds.set(folder.wellKnownName.toLowerCase(), folder.id);
   }
-  const fetchImpl = async (url: string): Promise<Response> => {
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
     const target = String(url);
     urls.push(target);
     const path = new URL(target).pathname;
+    if (path.endsWith('/$batch')) {
+      const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+      return json({
+        responses: requests.map(request => {
+          const alias = /\/me\/mailFolders\/([^/?]+)/.exec(request.url)?.[1]?.toLowerCase() ?? '';
+          const id = aliasIds.get(alias);
+          return id
+            ? { id: request.id, status: 200, body: { id } }
+            : { id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+        }),
+      });
+    }
+    if (path.endsWith('/me/mailFolders/delta')) {
+      return json({
+        value: [...TREE.value, ...CHILDREN.value],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=search',
+      });
+    }
     const aliasMatch = /\/me\/mailFolders\/([^/]+)$/.exec(path);
     if (aliasMatch && !path.endsWith('/childFolders')) {
       const id = aliasIds.get(decodeURIComponent(aliasMatch[1]).toLowerCase());

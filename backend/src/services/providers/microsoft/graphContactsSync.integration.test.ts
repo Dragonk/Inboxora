@@ -403,6 +403,42 @@ describeOrSkip('Microsoft Graph contacts sync (PostgreSQL)', () => {
     expect(link.rows[0]?.status).toBe('deleted');
   });
 
+  it('resumes a capped delta from its page checkpoint instead of restarting the folder', async () => {
+    const connectionId = await seedConnection();
+    const NEXT = `${DELTA_BASE}?$skiptoken=page-2`;
+    const first = fakeProvider([
+      () => json({ value: [contact('c1', 'Ada Lovelace', 'ada@contoso.test')], '@odata.nextLink': NEXT }),
+    ]);
+    const firstResult = await syncGraphContacts({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: first.fetchImpl, maxPages: 1 });
+    expect(firstResult.incomplete).toBe(true);
+    expect((await storedContacts()).map(row => row.uid)).toEqual(['msgraph-c1']);
+
+    // The cursor stays at the start of the batch; the continuation is what a restart follows.
+    const state = await autocommit(client => client.query<{ page_checkpoint: string | null; cursor: string | null }>(
+      `SELECT s.page_checkpoint, s.cursor FROM sync_states s
+         JOIN integration_collections ic ON ic.id = s.collection_id
+        WHERE s.user_id = $1 AND ic.remote_id = $2 AND s.coverage = 'personal'`, [USER_ID, FOLDER_ID],
+    ));
+    expect(state.rows[0]?.cursor).toBeNull();
+    expect(JSON.parse(state.rows[0]?.page_checkpoint ?? 'null')).toMatchObject({ nextLink: NEXT, fullSync: true });
+
+    const resumed = fakeProvider([
+      () => json({ value: [contact('c2', 'Grace Hopper', 'grace@contoso.test')], '@odata.deltaLink': `${DELTA_BASE}?$deltatoken=done` }),
+    ]);
+    const second = await syncGraphContacts({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: resumed.fetchImpl });
+    expect(second.incomplete).toBe(false);
+    expect((await storedContacts()).map(row => row.uid).sort()).toEqual(['msgraph-c1', 'msgraph-c2']);
+    // The first page was not requested again: the run started at the stored continuation.
+    expect(resumed.urls).toEqual([NEXT]);
+
+    const finished = await autocommit(client => client.query<{ page_checkpoint: string | null; cursor: string | null }>(
+      `SELECT s.page_checkpoint, s.cursor FROM sync_states s
+         JOIN integration_collections ic ON ic.id = s.collection_id
+        WHERE s.user_id = $1 AND ic.remote_id = $2 AND s.coverage = 'personal'`, [USER_ID, FOLDER_ID],
+    ));
+    expect(finished.rows[0]).toEqual({ page_checkpoint: null, cursor: `${DELTA_BASE}?$deltatoken=done` });
+  });
+
   it('records a real-folder failure without misreporting the independent default collection as upstream failure', async () => {
     const connectionId = await seedConnection();
     const provider = fakeProvider([

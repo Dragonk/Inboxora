@@ -1134,6 +1134,57 @@ selection sets are memoized instead of being recomputed on every render.
 - `npx tsc --noEmit`, ESLint on the touched files and the full frontend suite
   (4064 tests) pass; the production build succeeds.
 
+## MCP calendar paging and grant reuse
+
+`list_events` used to fetch every occurrence in the requested range (up to 366
+days) through `GET /api/calendar/events`, then discard all but 50 in the MCP
+process; `search_events` filtered the same fully materialised array in memory.
+The tool now asks the events endpoint for one row beyond the page, and the
+endpoint applies `LIMIT`/`OFFSET` to the indexed materialised-occurrence read.
+It reads `offset + limit` rows rather than only the page, because the live
+fallback and contact dates are merged before the page is cut: the first
+`offset + limit` merged rows can contain at most that many materialised rows,
+so the merge stays exact. `search_events` sends its term as a SQL prefilter
+over the same fields the tool matches (summary, description, location,
+organizer and attendee values); the exact value-only filter stays in the MCP
+layer. The MCP response shape and the 366-day cap are unchanged.
+
+Each MCP POST also resolved its live grant twice (once in the HTTP handler and
+again inside the protocol server or the read-tool registry), re-running the
+`mcp_grants` query and the restrictions parse for every tool call. The grant
+resolved for the request is now passed into the tool invocation and reused for
+the tool list and the entry authorization check; every later re-check of a
+write operation (after preparation, before dispatch and on the receipt) still
+reads the grant fresh, so revocation and scope changes keep their semantics.
+
+### Known safe limitations
+
+- The search push-down runs only for ASCII terms. PostgreSQL `lower()` follows
+  the database locale, so a non-ASCII term stays an in-memory filter to keep
+  the JavaScript case-folding behaviour exactly.
+- A searched read is still not paged in SQL: the SQL predicate is a prefilter,
+  not the exact match, so the page is cut after the exact filter. Broad terms
+  therefore still read every prefiltered occurrence in the range.
+- Reusing the grant removes only the duplicate read at request entry. A write
+  that enters an approval or dispatch state still re-reads the grant at each
+  deliberate authorization boundary.
+
+### Validation
+
+- `calendarTools.test.ts`: a page request sends `limit = limit + 1` and its
+  offset and returns `nextOffset` from the extra row; the search term is sent
+  as `q` while a non-matching prefiltered event is still dropped; availability
+  stays unpaged; the 366-day cap rejects before any domain read.
+- `calendar.test.ts`: the materialised read carries
+  `ORDER BY ... LIMIT $n OFFSET $m` with `offset + limit` rows, an ASCII search
+  adds the value-only SQL predicate, a non-ASCII term stays in memory, and an
+  invalid page is rejected before querying.
+- `server.test.ts`: listing and calling a tool make no `mcp_grants` query when
+  the request grant is supplied, the grant reaches read and write invocations,
+  and a tool invoked without one still re-reads it.
+- `mcp.integration.test.ts` on PostgreSQL 16: `list_events` paging and
+  `search_events` over the real SQL pass, as do the existing calendar CRUD
+  flows.
 ## Bulk provider moves resolve once and stay bounded
 
 Moving or trashing many messages on a Microsoft Graph or Gmail account used to
@@ -1283,3 +1334,75 @@ without changing what is displayed:
   `utils/conversationRefreshScope.test.ts` covers account/conversation scoping.
 - Full frontend suite (4,118 tests), `tsc --noEmit`, ESLint and the production
   build pass.
+## Microsoft Graph calendar and folder sync batching
+
+The 2026-12 Microsoft Graph performance audit's remaining findings are fixed
+without changing what a sync stores or which cursor it trusts.
+
+- **Calendar expansion (`CG3`).** The beta event delta answers a reduced
+  resource, so every changed event used to be read back with its own sequential
+  HTTP GET. The expansion now uses Graph JSON `$batch` (at most 20 sub-requests
+  per call): a 100-event page costs 5 round trips instead of 100. Sub-responses
+  are matched back by id, so event identity and page order are preserved. A
+  sub-request that answers `404`/`410` becomes the deletion tombstone the
+  projection already handles (a sub-request's `410` is never mistaken for an
+  expired delta cursor); throttling, auth or server failures still raise a typed
+  provider error, so the cursor cannot advance past an event that was not read.
+- **Calendar page transaction (`CG5`).** One delta page of event groups is now
+  applied in **one** fenced transaction with a `SAVEPOINT` per group, instead of
+  one transaction (collection lock, lease fence and projection statements) per
+  group. A bad event rolls back only to its savepoint; the page's other groups
+  are kept, and the run fails before the cursor moves.
+- **Durable page checkpoints (`CG9`).** Calendar and contacts deltas persist
+  `{nextLink, fullSync, baselineStartedAt}` in `sync_states.page_checkpoint`
+  after every applied page, exactly like Graph mail. A restart follows the
+  stored continuation instead of re-reading the delta from the start, and the
+  sync cursor is still committed only after the last page. An expired
+  continuation is cleared durably before a baseline, so a restart cannot restore
+  it for ever.
+- **Folder sync (`CG6`/`CG7`).** The eight well-known folder aliases are
+  resolved in one `$batch` per connection instead of eight GETs per account;
+  folder discovery reads `/me/mailFolders/delta` from a stored cursor and walks
+  the whole tree only when the delta shows a structural change (new, renamed,
+  moved or deleted folder), while counts-only changes update the counters in
+  place. INBOX, Sent and Drafts are projected (and their messages synced) first
+  instead of following an opaque provider-id order.
+
+### Operator impact
+
+- No migration and no configuration change. Existing connections pick the new
+  behaviour up on their next scheduled or manual sync; the stored folder delta
+  cursor starts from a baseline on the first run after the upgrade.
+
+### Known safe limitations
+
+- A baseline that is resumed from a page checkpoint is not reconciled at the
+  end: the ids of the pages read before the restart are not in memory, so
+  absence from the resumed part is not deletion evidence. A later complete
+  rebuild reconciles them; nothing is deleted on a guess.
+- The folder delta fast path trusts Graph's `@removed` entries for deletions. A
+  mailbox whose delta never reports a removal keeps the folder until a
+  structural change triggers the authoritative tree snapshot.
+- Page size and batch size are fixed caps (100 and 20); a very large calendar
+  page is still split into several batch calls.
+
+### Validation
+
+- `graphCalendar.test.ts` proves a >20-event page is expanded in order in two
+  batches (20 + 5) with every id and subject preserved, that a 404 sub-request
+  becomes a tombstone while a 429 keeps its typed retryable error, and that a
+  failed expansion is not a deletion.
+- `graphCalendarSync.integration.test.ts` (PostgreSQL 16) proves a 25-event
+  page is stored completely, a failed sub-request stores nothing and leaves the
+  cursor and checkpoint empty, a capped run resumes from its checkpoint without
+  re-reading page 1, and a savepoint failure keeps the page's earlier and later
+  groups in one transaction.
+- `graphContactsSync.integration.test.ts` proves a capped contacts delta
+  resumes from its checkpoint, does not re-request page 1 and commits the delta
+  cursor only at the end.
+- `graphMail.test.ts` and `graphMailSync.integration.test.ts` prove the role map
+  is one batch request, a counts-only folder delta does not walk the tree, the
+  role map is resolved once for a connection with several accounts, INBOX sorts
+  first, and a deleted folder is still reconciled by the snapshot.
+- Backend `tsc --noEmit`, ESLint on the touched files and the full backend suite
+  (451 files, 5,605 tests passed, 61 skipped) against PostgreSQL 16 pass.

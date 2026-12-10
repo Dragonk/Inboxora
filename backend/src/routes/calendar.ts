@@ -53,6 +53,7 @@ import { deliverStoredInvitation, invitationActionsForStorage, invitationDeliver
 import { projectCalendarResources } from '../services/calendarProjectionPool.js';
 import { EVENT_COLUMNS, coveragePredicate } from '../services/calendarOccurrences.js';
 import { queryString, sessionUserId } from '../utils/query.js';
+import { eventMatchesSearch } from '../utils/eventSearch.js';
 import { toAppError } from '../utils/errors.js';
 import {
   REMINDER_MODES,
@@ -119,6 +120,44 @@ type CalendarEventRow = {
 
 /** A contact row carrying its date entries. */
 type ContactDateRow = { id?: string; display_name?: string | null; primary_email?: string | null; contact_dates?: unknown; [key: string]: unknown };
+
+/**
+ * Paging and search for machine clients (the MCP bridge). With no parameters
+ * the route keeps its historical full-range response, so browser callers are
+ * unaffected.
+ */
+function parseEventReadOptions(req: Request): { limit: number | null; offset: number; search: string | null; error: string | null } {
+  const rawLimit = queryString(req.query.limit);
+  const rawOffset = queryString(req.query.offset);
+  const rawSearch = queryString(req.query.q);
+  const limit = rawLimit === undefined ? null : Number(rawLimit);
+  const offset = rawOffset === undefined ? 0 : Number(rawOffset);
+  if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+    return { limit: null, offset: 0, search: null, error: 'Event limit must be an integer from 1 to 200' };
+  }
+  if (!Number.isInteger(offset) || offset < 0 || offset > 100000) {
+    return { limit: null, offset: 0, search: null, error: 'Event offset must be a non-negative integer' };
+  }
+  const search = rawSearch?.trim() || null;
+  if (search !== null && search.length > 500) return { limit: null, offset: 0, search: null, error: 'Event search is too long' };
+  return { limit, offset, search, error: null };
+}
+
+/**
+ * SQL prefilter for the MCP event search over the values it searches: summary,
+ * description, location, organizer and every string inside attendees. It may
+ * over-match (the MCP layer keeps the exact value-only filter) but it must not
+ * under-match, which is why callers only push down ASCII terms: PostgreSQL
+ * lower() follows the database locale and cannot be trusted to fold non-ASCII
+ * text the same way JavaScript does.
+ */
+function occurrenceSearchCondition(parameter: string): string {
+  const text = (column: string) => `position(lower(${parameter}) in lower(coalesce(o.${column}, e.${column}, ''))) > 0`;
+  return `(${['summary', 'description', 'location', 'organizer'].map(text).join(' OR ')}
+    OR EXISTS (SELECT 1 FROM jsonb_path_query(coalesce(o.attendees, e.attendees), '$.**') AS attendee_value
+      WHERE jsonb_typeof(attendee_value) = 'string'
+        AND position(lower(${parameter}) in lower(attendee_value #>> '{}')) > 0))`;
+}
 
 function contactDateEvents(contacts: ContactDateRow[], from: Date, to: Date) {
   const events: Array<{ id: string; calendar_id: string; uid: string; summary: string; contact_date_label?: string | null; contact_name?: string | null; starts_at: Date; ends_at: Date; all_day: boolean; contact?: ContactDateRow; date?: { value?: unknown }; [key: string]: unknown }> = [];
@@ -1018,6 +1057,10 @@ router.get('/events', async (req, res) => {
   if (to.getTime() - from.getTime() > MAX_EVENT_RANGE_MS) {
     return res.status(400).json({ error: 'The requested event range is too large' });
   }
+  const readOptions = parseEventReadOptions(req);
+  if (readOptions.error) return res.status(400).json({ error: readOptions.error });
+  const searchTerm = readOptions.search?.toLocaleLowerCase() ?? null;
+  const sqlSearchTerm = readOptions.search !== null && /^[\x20-\x7e]*$/.test(readOptions.search) ? readOptions.search : null;
   // A client that disconnects must not keep the projection pool busy on a range
   // nobody will receive. 'close' also fires after a completed response, so only
   // a close before the response finished means the client actually went away.
@@ -1043,9 +1086,28 @@ router.get('/events', async (req, res) => {
   let materializedRows: CalendarEventRow[] = [];
   let eventRows: CalendarEventRow[] = [];
   if (selectedIds === null || selectedIds.length > 0) {
-    const params: unknown[] = [sessionUserId(req), from, to];
+    const rangeParams: unknown[] = [sessionUserId(req), from, to];
     let calendarFilter = '';
-    if (selectedIds !== null) { params.push(selectedIds); calendarFilter = ' AND c.id = ANY($4::uuid[])'; }
+    if (selectedIds !== null) { rangeParams.push(selectedIds); calendarFilter = ' AND c.id = ANY($4::uuid[])'; }
+    const params = [...rangeParams];
+    let searchFilter = '';
+    if (sqlSearchTerm !== null) {
+      params.push(sqlSearchTerm);
+      searchFilter = ` AND ${occurrenceSearchCondition(`$${params.length}`)}`;
+    }
+    // The page bound stays exact even with the live fallback merged in: the first
+    // offset+limit merged rows can contain at most offset+limit materialised rows,
+    // so reading that many from the start of the indexed range scan is enough.
+    // The SQL must not OFFSET, because the merged page still needs the rows before
+    // it to place the fallback and contact events; the offset is applied after the
+    // merge below. A search term is only a prefilter (the MCP layer keeps the
+    // exact value-only match), so it never gets a LIMIT that could drop a later
+    // true match.
+    let pageClause = '';
+    if (readOptions.limit !== null && searchTerm === null) {
+      params.push(readOptions.offset + readOptions.limit);
+      pageClause = ` LIMIT $${params.length}`;
+    }
     // Materialised occurrences: a plain indexed range scan, with no recurrence expansion at
     // all. Any event whose stored rows are missing, stale, or do not cover this window is
     // excluded here and picked up by the fallback query below, so this read can never be the
@@ -1074,8 +1136,8 @@ router.get('/events', async (req, res) => {
        LEFT JOIN calendar_occurrence_state s ON s.event_id = e.id
        WHERE o.user_id = $1 AND c.user_id = $1 AND c.owner_user_id = $1
          AND o.starts_at < $3 AND o.ends_at > $2
-         AND NOT ${coveragePredicate('s')}${calendarFilter}
-       ORDER BY o.starts_at ASC`,
+         AND NOT ${coveragePredicate('s')}${calendarFilter}${searchFilter}
+       ORDER BY o.starts_at ASC, o.id ASC${pageClause}`,
       params,
     );
     materializedRows = result.rows;
@@ -1101,7 +1163,7 @@ router.get('/events', async (req, res) => {
          AND ((e.starts_at < $3 AND e.ends_at > $2) OR e.recurring)
          AND ${coveragePredicate('s')}${calendarFilter}
        ORDER BY e.starts_at ASC`,
-      params,
+      rangeParams,
     );
     eventRows = fallback.rows;
   }
@@ -1130,7 +1192,9 @@ router.get('/events', async (req, res) => {
   const colorPreferences = await loadCalendarColorPreferences(sessionUserId(req));
   const events = [...materializedRows, ...projection.events, ...contactEvents]
     .map(event => withCalendarPresentationColor(event, colorPreferences))
+    .filter(event => searchTerm === null || eventMatchesSearch(event, searchTerm))
     .sort((left, right) => eventStartTime(left.starts_at) - eventStartTime(right.starts_at));
+  const pagedEvents = readOptions.limit === null ? events : events.slice(readOptions.offset, readOptions.offset + readOptions.limit);
   if (projection.truncated) {
     // A partial result must never look complete. Only the series id and a reason
     // category cross the wire; internal error text stays in the server log.
@@ -1138,12 +1202,12 @@ router.get('/events', async (req, res) => {
       console.warn('Calendar projection incomplete:', JSON.stringify({ userId: sessionUserId(req), seriesId: failure.id, reason: failure.reason }));
     }
     return res.json({
-      events,
+      events: pagedEvents,
       truncated: true,
       incompleteSeries: projection.failures.map(failure => ({ series_id: failure.id, reason: failure.reason || 'truncated' })),
     });
   }
-  res.json({ events, truncated: false });
+  res.json({ events: pagedEvents, truncated: false });
 });
 
 router.post('/events', async (req, res) => {

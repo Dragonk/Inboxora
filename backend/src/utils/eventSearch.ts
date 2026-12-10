@@ -5,8 +5,12 @@ function containsText(value: unknown, term: string, depth = 0): boolean {
   const values: unknown[] = Array.isArray(value) ? value : Object.values(value);
   return values.some(item => containsText(item, term, depth + 1));
 }
-export function eventMatchesSearch(event: Record<string, unknown>, term: string): boolean {
+const SEARCH_FIELDS = ['summary', 'description', 'location', 'organizer', 'attendees'] as const;
+export function eventMatchesSearch(event: object, term: string): boolean {
   const normalized = term.trim().toLocaleLowerCase();
-  return normalized.length > 0 && ['summary','description','location','organizer','attendees']
-    .some(key => containsText(event[key], normalized));
+  if (normalized.length === 0) return false;
+  // Every event shape carries these fields (or none of them); the cast only
+  // gives the lookup a key type without demanding an index signature.
+  const fields = event as Partial<Record<typeof SEARCH_FIELDS[number], unknown>>;
+  return SEARCH_FIELDS.some(key => containsText(fields[key], normalized));
 }

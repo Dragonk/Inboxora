@@ -326,3 +326,79 @@ export function graphUrl(path: string, params: Record<string, string | number | 
   }
   return url.toString();
 }
+
+/**
+ * One sub-request in a Graph JSON batch.
+ *
+ * `url` is a Graph-relative path (`/me/...`), which is what the service expects inside a batch: an
+ * absolute URL would name a different host than the batch itself.
+ */
+export interface GraphBatchRequest {
+  id: string;
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  url: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+/** One sub-response, in the order the matching request was sent. */
+export interface GraphBatchResponse {
+  id: string;
+  status: number;
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+/** Graph accepts at most 20 sub-requests in one JSON batch. */
+export const GRAPH_BATCH_MAX_REQUESTS = 20;
+
+/**
+ * Send one Graph JSON `$batch` and return its sub-responses in request order.
+ *
+ * A sub-request's failure is the sub-response's own `status`, not a failed batch: the batch itself
+ * succeeds even when one item inside it is 404 or 429. That isolation is the point of batching an
+ * expansion, so the per-item statuses are preserved for the caller to classify rather than collapsed
+ * into a thrown error here. A malformed envelope (missing a requested id) is a protocol failure.
+ */
+export async function graphBatch(options: GraphApiOptions, requests: readonly GraphBatchRequest[]): Promise<GraphBatchResponse[]> {
+  if (requests.length === 0) return [];
+  if (requests.length > GRAPH_BATCH_MAX_REQUESTS) {
+    throw new GraphApiError({
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      message: `A Microsoft Graph batch carries at most ${GRAPH_BATCH_MAX_REQUESTS} sub-requests`,
+    });
+  }
+  const response = await graphSend(options, '/$batch', { method: 'POST', body: { requests } });
+  if (!response.ok) await throwForStatus(response);
+  const body = await response.json().catch(() => null) as { responses?: GraphBatchResponse[] } | null;
+  if (!body || !Array.isArray(body.responses) || body.responses.length !== requests.length) {
+    throw new GraphApiError({
+      code: 'UPSTREAM_UNAVAILABLE',
+      status: 502,
+      message: 'Malformed Microsoft Graph batch response',
+    });
+  }
+  const byId = new Map<string, GraphBatchResponse>();
+  for (const item of body.responses) {
+    if (!item || typeof item.id !== 'string' || typeof item.status !== 'number' || byId.has(item.id)) {
+      throw new GraphApiError({
+        code: 'UPSTREAM_UNAVAILABLE',
+        status: 502,
+        message: 'Malformed Microsoft Graph batch response',
+      });
+    }
+    byId.set(item.id, item);
+  }
+  return requests.map(request => {
+    const item = byId.get(request.id);
+    if (!item) {
+      throw new GraphApiError({
+        code: 'UPSTREAM_UNAVAILABLE',
+        status: 502,
+        message: `Microsoft Graph batch response is missing sub-request ${request.id}`,
+      });
+    }
+    return item;
+  });
+}

@@ -25,8 +25,12 @@ suite.each(['google', 'microsoft'] as const)('native %s complete collection disc
   const event = provider === 'google'
     ? { id: 'event', iCalUID: 'event@synthetic.test', summary: 'Synthetic event', start: { dateTime: '2026-09-01T10:00:00Z' }, end: { dateTime: '2026-09-01T11:00:00Z' } }
     : { id: 'event', iCalUId: 'event@synthetic.test', subject: 'Synthetic event', start: { dateTime: '2026-09-01T10:00:00', timeZone: 'UTC' }, end: { dateTime: '2026-09-01T11:00:00', timeZone: 'UTC' } };
-  const fetchImpl: typeof fetch = async input => {
+  const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(String(input)); calls.push(url.toString());
+    if (provider === 'microsoft' && url.pathname.endsWith('/$batch')) {
+      const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+      return json({ responses: requests.map(request => ({ id: request.id, status: 200, body: event })) });
+    }
     if (url.pathname.endsWith('/calendarList') || url.pathname === '/v1.0/me/calendars') {
       await beforeList?.();
       return json(snapshot, status);

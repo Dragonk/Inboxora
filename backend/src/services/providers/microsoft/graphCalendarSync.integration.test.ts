@@ -12,6 +12,7 @@ import { pool } from '../../db.js';
 import { MICROSOFT_GRANT_AUDIENCE, MICROSOFT_ISSUER, storeOAuthGrant, upsertProviderConnection } from '../../providerAuthService.js';
 import { projectCalendarResource } from '../../../utils/calendarRecurrence.js';
 import { syncGraphCalendar } from './graphCalendarSync.js';
+import { applyGraphEventGroup, applyGraphEventGroupsPage } from './graphCalendarSync.js';
 import type { GraphEvent } from './graphCalendar.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
@@ -50,11 +51,33 @@ function json(body: unknown, status = 200): Response {
 
 type GraphRoute = { matches: (url: string) => boolean; handle: (url: string) => Response | Promise<Response> };
 
-/** A stateful Graph fixture: every request must name its path, version and resource. */
+/**
+ * A stateful Graph fixture: every request must name its path, version and resource.
+ *
+ * The calendar adapter expands a delta page through one JSON `$batch`, so a batch is dispatched back
+ * into the same per-resource routes: a sub-request URL is turned into the absolute v1.0 URL the routes
+ * already match, and its answer becomes that sub-response. A resource no route knows is a 404 inside
+ * the batch, exactly as Graph would answer it, instead of failing the whole page.
+ */
 function fakeProvider(routes: readonly GraphRoute[]) {
   const urls: string[] = [];
-  const fetchImpl = async (url: string): Promise<Response> => {
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
     urls.push(url);
+    if (url.endsWith('/$batch')) {
+      const body = JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> };
+      const responses = [];
+      for (const request of body.requests) {
+        const absolute = `https://graph.microsoft.com/v1.0${request.url}`;
+        const route = routes.find(candidate => candidate.matches(absolute));
+        if (!route) {
+          responses.push({ id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'not found' } } });
+          continue;
+        }
+        const response = await route.handle(absolute);
+        responses.push({ id: request.id, status: response.status, body: await response.json() });
+      }
+      return json({ responses });
+    }
     const route = routes.find(candidate => candidate.matches(url));
     if (!route) throw new Error(`Unexpected Graph request: ${url}`);
     return route.handle(url);
@@ -342,6 +365,129 @@ describeOrSkip('Microsoft Graph calendar sync (PostgreSQL)', { timeout: PG_TEST_
     // The rebuild reconciles: the event the baseline no longer lists is gone.
     expect((await storedEvents()).map(event => event.uid)).toEqual(['standup@contoso.test']);
   });
+  it('resumes a capped run from its page checkpoint instead of re-reading the first page', async () => {
+    const connectionId = await seedConnection();
+    const NEXT = 'https://graph.microsoft.com/beta/me/calendars/cal-1/events/delta?$skiptoken=page-2';
+    const first = fakeProvider([
+      graphPath('/v1.0/me/calendars', { value: [CALENDAR_LIST.value[0]] }),
+      graphPath('/beta/me/calendars/cal-1/events/delta', { value: [{ id: single.id }], '@odata.nextLink': NEXT }),
+      graphPath('/v1.0/me/calendars/cal-1/events/evt-single', single),
+    ]);
+    const result = await syncGraphCalendar({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: first.fetchImpl, maxPages: 1 });
+    expect(result.incompleteCollections).toBe(1);
+    expect((await storedEvents()).map(event => event.uid)).toEqual([single.iCalUId]);
+
+    // The cursor did not move, the continuation did: a restart can only resume, never skip.
+    const state = await autocommit(client => client.query<{ page_checkpoint: string | null; cursor: string | null }>(
+      `SELECT page_checkpoint, cursor FROM sync_states WHERE user_id = $1 AND feature = 'calendars' AND coverage = 'events'`, [USER_ID],
+    ));
+    expect(state.rows[0]?.cursor).toBeNull();
+    expect(JSON.parse(state.rows[0]?.page_checkpoint ?? 'null')).toMatchObject({ nextLink: NEXT, fullSync: true });
+
+    // The delta endpoint itself is not served this time: the run must start at the stored continuation.
+    const resumed = fakeProvider([
+      graphPath('/v1.0/me/calendars', { value: [CALENDAR_LIST.value[0]] }),
+      graphUrl(NEXT, { value: [{ id: master.id }], '@odata.deltaLink': DELTA_LINK_1 }),
+      graphPath('/v1.0/me/calendars/cal-1/events/evt-master', master),
+    ]);
+    const second = await syncGraphCalendar({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: resumed.fetchImpl });
+    expect(second.errors).toEqual([]);
+    expect(second.incompleteCollections).toBe(0);
+    expect((await storedEvents()).map(event => event.uid).sort()).toEqual([master.iCalUId, single.iCalUId].sort());
+    expect(resumed.urls).toContain(NEXT);
+
+    const finished = await autocommit(client => client.query<{ page_checkpoint: string | null; cursor: string | null }>(
+      `SELECT page_checkpoint, cursor FROM sync_states WHERE user_id = $1 AND feature = 'calendars' AND coverage = 'events'`, [USER_ID],
+    ));
+    expect(finished.rows[0]).toEqual({ page_checkpoint: null, cursor: DELTA_LINK_1 });
+  });
+
+  it('applies a page in one fenced transaction with a savepoint per event group', async () => {
+    const connectionId = await seedConnection();
+    await syncGraphCalendar({
+      userId: USER_ID, connectionId, config: CONFIG,
+      fetchImpl: fakeProvider([
+        graphPath('/v1.0/me/calendars', { value: [CALENDAR_LIST.value[0]] }),
+        graphPath('/beta/me/calendars/cal-1/events/delta', { value: [], '@odata.deltaLink': DELTA_LINK_1 }),
+      ]).fetchImpl,
+    });
+    const links = await autocommit(client => client.query<{ collection_id: string; local_calendar_id: string }>(
+      `SELECT id AS collection_id, local_calendar_id FROM integration_collections
+        WHERE user_id = $1 AND kind = 'calendar' AND remote_id = 'cal-1'`, [USER_ID],
+    ));
+    const context = {
+      userId: USER_ID, connectionId,
+      collectionId: links.rows[0]!.collection_id, remoteCalendarId: 'cal-1',
+      calendarId: links.rows[0]!.local_calendar_id, defaultTimeZone: null,
+    };
+    const event = (id: string, uid: string): GraphEvent => ({
+      id, iCalUId: uid, subject: uid,
+      start: { dateTime: '2026-09-01T09:00:00.0000000', timeZone: 'UTC' },
+      end: { dateTime: '2026-09-01T09:30:00.0000000', timeZone: 'UTC' },
+    });
+    const groups = new Map([
+      ['evt-a', { master: event('evt-a', 'a@contoso.test'), overrides: [] }],
+      ['evt-bad', { master: event('evt-bad', 'bad@contoso.test'), overrides: [] }],
+      ['evt-c', { master: event('evt-c', 'c@contoso.test'), overrides: [] }],
+    ]);
+    const clients = new Set<PoolClient>();
+    const applied = await inTransaction(client => applyGraphEventGroupsPage(client, context, groups, async (groupClient, groupContext, remoteId, group) => {
+      clients.add(groupClient);
+      if (remoteId === 'evt-bad') throw new Error('projection refused this event');
+      return applyGraphEventGroup(groupClient, groupContext, remoteId, group);
+    }));
+
+    // The bad group only rolled back to its savepoint: the groups before and after it were applied on
+    // one client, in one transaction.
+    expect(applied.failures.map(failure => failure.remoteId)).toEqual(['evt-bad']);
+    expect(applied).toMatchObject({ created: 2, updated: 0 });
+    expect(clients.size).toBe(1);
+    expect((await storedEvents()).map(entry => entry.uid).sort()).toEqual(['a@contoso.test', 'c@contoso.test']);
+  });
+
+  it('expands a delta page larger than one batch without losing an event', async () => {
+    const connectionId = await seedConnection();
+    const events: GraphEvent[] = Array.from({ length: 25 }, (_, index) => ({
+      id: `evt-batch-${index}`,
+      iCalUId: `batch-${index}@contoso.test`,
+      subject: `Batch ${index}`,
+      start: { dateTime: '2026-09-01T09:00:00.0000000', timeZone: 'UTC' },
+      end: { dateTime: '2026-09-01T09:30:00.0000000', timeZone: 'UTC' },
+    }));
+    const provider = fakeProvider([
+      graphPath('/v1.0/me/calendars', { value: [CALENDAR_LIST.value[0]] }),
+      graphPath('/beta/me/calendars/cal-1/events/delta', {
+        value: events.map(event => ({ id: event.id })), '@odata.deltaLink': DELTA_LINK_1,
+      }),
+      // One route per event: the expansion is dispatched by the fake back into these.
+      ...events.map(event => graphPath(`/v1.0/me/calendars/cal-1/events/${event.id}`, event)),
+    ]);
+    const result = await syncGraphCalendar({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: provider.fetchImpl });
+    expect(result.errors).toEqual([]);
+    expect(result.created).toBe(25);
+    expect((await storedEvents()).map(event => event.uid).sort()).toEqual(events.map(event => event.iCalUId).sort());
+  });
+
+  it('does not advance the cursor when one event expansion fails', async () => {
+    const connectionId = await seedConnection();
+    const provider = fakeProvider([
+      graphPath('/v1.0/me/calendars', { value: [CALENDAR_LIST.value[0]] }),
+      graphPath('/beta/me/calendars/cal-1/events/delta', {
+        value: [{ id: single.id }, { id: master.id }], '@odata.deltaLink': DELTA_LINK_1,
+      }),
+      graphPath('/v1.0/me/calendars/cal-1/events/evt-single', single),
+      // The second sub-request is throttled: the page is not complete, so nothing may be committed.
+      graphPath('/v1.0/me/calendars/cal-1/events/evt-master', { error: { code: 'TooManyRequests', message: 'throttled' } }, 429),
+    ]);
+    const result = await syncGraphCalendar({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: provider.fetchImpl });
+    expect(result.errors).toEqual([{ calendarId: 'cal-1', code: 'RATE_LIMITED' }]);
+    expect(await storedEvents()).toEqual([]);
+    const state = await autocommit(client => client.query<{ cursor: string | null; page_checkpoint: string | null }>(
+      `SELECT cursor, page_checkpoint FROM sync_states WHERE user_id = $1 AND feature = 'calendars' AND coverage = 'events'`, [USER_ID],
+    ));
+    expect(state.rows[0]).toEqual({ cursor: null, page_checkpoint: null });
+  });
+
   it('keeps the canonical event tuple and DAV version on an unchanged Graph replay', async () => {
     const connectionId = await seedConnection();
     const provider = fakeProvider([
