@@ -4,7 +4,10 @@ import { MailListHeader, MailListTitle, MailRowHeading, MailRowSubject, MailRowS
 import { noteMailListLoaded, requestMailRefresh } from '../utils/mailRefresh.ts';
 import { createCoalescedTask } from '../utils/coalescedTask.ts';
 import { readMailWindow } from '../utils/mailWindow.ts';
-import type { MailListSnapshot } from '../utils/mailListCache.ts';
+import { mailListCache, type MailListSnapshot } from '../utils/mailListCache.ts';
+import { getAuthEpoch } from '../utils/authEpoch.ts';
+import { mailViewQueryParams, noteMailViewUnreadOnly } from '../utils/mailViewParams.ts';
+import { prefetchMailView } from '../utils/mailViewPrefetch.ts';
 import { refreshUnreadCounts } from '../utils/unreadRefresh.ts';
 import { MobileModuleHeader, HeaderAction } from './MobileModuleHeader.tsx';
 import MobileFloatingAction from './MobileFloatingAction.tsx';
@@ -320,6 +323,18 @@ function MessageList() {
 
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [activeCategory, setActiveCategory] = useState('primary');
+  // The sidebar prefetch reads the unread filter through this mirror so both
+  // build the same cache key.
+  useEffect(() => { noteMailViewUnreadOnly(unreadOnly); }, [unreadOnly]);
+  // One canonical parameter set for loading, snapshot restore and prefetch.
+  const viewParams = useCallback(() => mailViewQueryParams({
+    accountId: selectedAccountId,
+    folder: selectedFolder,
+    pageSize,
+    unreadOnly,
+    threaded: threadedView,
+    category: selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled) ? activeCategory : null,
+  }), [selectedAccountId, selectedFolder, pageSize, unreadOnly, threadedView, activeCategory, categorizationEnabled, selectedAccount?.categorization_enabled]);
   const [currentPage, setCurrentPage] = useState(1);
   const currentPageRef = useRef(1);
   const archiveViewKeyRef = useRef<string | null>(null);
@@ -489,16 +504,6 @@ function MessageList() {
     cc_addresses?: string | null;
   };
 
-  type MessageQueryParams = {
-    limit: number;
-    offset: number;
-    accountId?: string;
-    folder?: string;
-    unreadOnly?: string;
-    threaded?: string;
-    category?: string;
-  }
-
   type ScRef = {
     messages: StoreMessageRow[];
     selectedIds: Set<string>;
@@ -582,6 +587,74 @@ function MessageList() {
     setExpandedThreadId(null);
   }, [messagesRefreshToken, setExpandedThreadId]);
 
+  // ── Warm-navigation view snapshot ─────────────────────────────
+  // setSelectedAccount clears the list synchronously on every navigation, so a
+  // passive effect would paint one empty frame (and its skeleton) before the
+  // cached page came back. A layout effect restores the snapshot into the store
+  // in the same commit, before the browser paints and before the load effect
+  // starts its network request. The request below still always revalidates.
+  const currentViewParamsRef = useRef<QueryParams | null>(null);
+  const viewScrollTopRef = useRef(0);
+  const viewScrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingViewScrollRef = useRef<{ top: number; token: number } | null>(null);
+  const viewScrollTokenRef = useRef(0);
+  const saveViewScroll = useCallback(() => {
+    const params = currentViewParamsRef.current;
+    if (!params) return;
+    mailListCache.rememberViewState(params, getAuthEpoch(), { scrollTop: viewScrollTopRef.current });
+  }, []);
+  useLayoutEffect(() => {
+    if (!accountsReady) return;
+    const params = viewParams();
+    currentViewParamsRef.current = params;
+    const cached = api.getCachedMessages(params);
+    // A row from another account must never be painted, even if a malformed
+    // snapshot somehow reached the cache.
+    if (cached && !(selectedAccountId && cached.messages.some(row => row.account_id !== selectedAccountId))) {
+      if (cached.total !== undefined) setMessagesTotal(cached.total);
+      setMessages(applyReadGuard(cached.messages));
+      setMessagesOffset(cached.messages.length);
+      if (cached.hasMore !== undefined) setHasMoreMessages(cached.hasMore);
+      else if (cached.total !== undefined) setHasMoreMessages(cached.messages.length < cached.total);
+      viewScrollTopRef.current = cached.scrollTop ?? 0;
+      pendingViewScrollRef.current = cached.scrollTop
+        ? { top: cached.scrollTop, token: ++viewScrollTokenRef.current }
+        : null;
+    } else {
+      viewScrollTopRef.current = 0;
+      pendingViewScrollRef.current = null;
+    }
+    return () => {
+      // Leaving this view: persist where the reader was before the list is
+      // emptied. The cleanup still sees the params of the view being left.
+      if (viewScrollSaveTimerRef.current) {
+        clearTimeout(viewScrollSaveTimerRef.current);
+        viewScrollSaveTimerRef.current = null;
+      }
+      saveViewScroll();
+    };
+  }, [viewParams, accountsReady, messagesRefreshToken, selectedAccountId, applyReadGuard, saveViewScroll,
+    setMessages, setMessagesOffset, setMessagesTotal, setHasMoreMessages]);
+
+  // Apply a remembered scroll offset once the restored rows are mounted. The
+  // virtualizer may not have measured the full list on the first frame, so one
+  // follow-up frame re-applies it if the browser clamped the offset.
+  useLayoutEffect(() => {
+    const pending = pendingViewScrollRef.current;
+    const el = listRef.current;
+    if (!pending || !el) return;
+    if (pending.token !== viewScrollTokenRef.current) { pendingViewScrollRef.current = null; return; }
+    const apply = (final: boolean) => {
+      if (pendingViewScrollRef.current?.token !== pending.token || listRef.current !== el) return;
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.min(pending.top, max);
+      if (final || pending.top <= max) pendingViewScrollRef.current = null;
+    };
+    apply(false);
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => apply(true));
+    else apply(true);
+  }, [messages]);
+
   // Reset and load fresh when account/folder/filter changes
   useEffect(() => {
     let cancelled = false;
@@ -598,17 +671,11 @@ function MessageList() {
       setHasMoreMessages(true);
       setCurrentPage(1);
       try {
-        const params: MessageQueryParams = { limit: pageSize, offset: 0 };
-        if (selectedAccountId) {
-          params.accountId = selectedAccountId;
-          params.folder = selectedFolder;
-        }
-        if (unreadOnly) params.unreadOnly = 'true';
-        if (threadedView) params.threaded = 'true';
-        if (selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) params.category = activeCategory;
+        const params = viewParams();
         // A bounded, session-scoped snapshot removes the network from warm
-        // navigation's first paint. Always revalidate; cache hits never mark the
-        // view fresh or restore an old thread expansion.
+        // navigation's first paint (restored in the layout effect above). This
+        // is a fallback for re-runs the layout effect does not observe; always
+        // revalidate, and never restore an old thread expansion.
         const cached = api.getCachedMessages(params);
         if (cached) {
           if (cached.total !== undefined) setMessagesTotal(cached.total);
@@ -625,10 +692,15 @@ function MessageList() {
             console.info(`[perf] messages load ${Date.now() - __t0}ms unified=${!selectedAccountId} count=${data.messages.length} total=${data.total ?? '-'} hasMore=${data.hasMore}`);
             noteMailListLoaded();
             threadListGenerationRef.current += 1;
-            if (data.total !== undefined) setMessagesTotal(data.total);
-            setMessages(applyReadGuard(data.messages));
-            setMessagesOffset(data.messages.length);
-            setHasMoreMessages(pageHasMore(data, 0, pageSize));
+            // A revalidation may refresh the visible list, but it must not
+            // blank it with an empty/partial response that carries no explicit
+            // empty total; the next response or folder sync reconciles it.
+            if (data.messages.length > 0 || useStore.getState().messages.length === 0 || data.total === 0) {
+              if (data.total !== undefined) setMessagesTotal(data.total);
+              setMessages(applyReadGuard(data.messages));
+              setMessagesOffset(data.messages.length);
+              setHasMoreMessages(pageHasMore(data, 0, pageSize));
+            }
 
             // If a specific non-INBOX folder opened empty, trigger an on-demand IMAP sync.
             // The backend will broadcast sync_complete → inboxora:refresh once done.
@@ -652,7 +724,7 @@ function MessageList() {
     };
     run();
     return () => { cancelled = true; controller.abort(); refreshRequest.invalidate(); };
-  }, [selectedAccountId, selectedFolder, unreadOnly, activeCategory, pageSize, scrollMode, accountsReady, unifiedInboxAccountKey, messagesRefreshToken, threadedView, categorizationEnabled, selectedAccount?.categorization_enabled, applyReadGuard, setHasMoreMessages, setLoadingMessages, setMessages, setMessagesOffset, setMessagesTotal, refreshRequest, isCurrentListScope]);
+  }, [viewParams, selectedAccountId, selectedFolder, pageSize, scrollMode, accountsReady, unifiedInboxAccountKey, messagesRefreshToken, applyReadGuard, setHasMoreMessages, setLoadingMessages, setMessages, setMessagesOffset, setMessagesTotal, refreshRequest, isCurrentListScope]);
 
   // Load next page (called by scroll or button)
   const loadMore = useCallback(async () => {
@@ -662,14 +734,15 @@ function MessageList() {
     try {
       // Read current offset directly from store to avoid stale closure
       const currentOffset = useStore.getState().messagesOffset;
-      const params: MessageQueryParams = { limit: pageSize, offset: currentOffset };
-      if (selectedAccountId) {
-        params.accountId = selectedAccountId;
-        params.folder = selectedFolder;
-      }
-      if (unreadOnly) params.unreadOnly = 'true';
-      if (useStore.getState().threadedView) params.threaded = 'true';
-      if (selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) params.category = activeCategory;
+      const params = mailViewQueryParams({
+        accountId: selectedAccountId,
+        folder: selectedFolder,
+        pageSize,
+        offset: currentOffset,
+        unreadOnly,
+        threaded: useStore.getState().threadedView,
+        category: selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled) ? activeCategory : null,
+      });
       // Use the same request generation as reset/refresh loads. If navigation
       // changes the account/folder while this offset page is in flight, its
       // callback is stale and cannot append rows into the new scope.
@@ -734,18 +807,23 @@ function MessageList() {
           if (!isCurrent()) return;
           noteMailListLoaded();
           threadListGenerationRef.current += 1;
-          // A later paginated page has no exact total; keep the last known one so
-          // the footer does not lose its page count.
-          if (data.total !== undefined) setMessagesTotal(data.total);
-          let msgs = applyDeleteGuard(applyReadGuard(data.messages));
-          const activeId = useStore.getState().selectedMessageId;
-          if (unreadOnly && activeId && !msgs.some(message => message.id === activeId)) {
-            const kept = useStore.getState().messages.find(message => message.id === activeId);
-            if (kept) msgs = [kept, ...msgs];
+          // Never replace a visible list with an empty/partial background result
+          // that carries no explicit empty total; keep the warm snapshot and let
+          // the next response reconcile it. Scroll position is untouched.
+          if (data.messages.length > 0 || useStore.getState().messages.length === 0 || data.total === 0) {
+            // A later paginated page has no exact total; keep the last known one so
+            // the footer does not lose its page count.
+            if (data.total !== undefined) setMessagesTotal(data.total);
+            let msgs = applyDeleteGuard(applyReadGuard(data.messages));
+            const activeId = useStore.getState().selectedMessageId;
+            if (unreadOnly && activeId && !msgs.some(message => message.id === activeId)) {
+              const kept = useStore.getState().messages.find(message => message.id === activeId);
+              if (kept) msgs = [kept, ...msgs];
+            }
+            setMessages(msgs);
+            if (sm !== 'paginated') setMessagesOffset(data.messages.length);
+            setHasMoreMessages(pageHasMore(data, Number(params.offset), Number(params.limit)));
           }
-          setMessages(msgs);
-          if (sm !== 'paginated') setMessagesOffset(data.messages.length);
-          setHasMoreMessages(pageHasMore(data, Number(params.offset), Number(params.limit)));
         },
       );
       if (isCurrent() && selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) {
@@ -884,6 +962,17 @@ function MessageList() {
   const handleScroll = useCallback(() => {
     if (!listRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = listRef.current;
+    // Remember the offset of a view that actually has rows. During the empty
+    // transition of a navigation the browser clamps scrollTop to 0, and that
+    // must not overwrite the position of the view being left.
+    if (useStore.getState().messages.length > 0) {
+      viewScrollTopRef.current = scrollTop;
+      if (viewScrollSaveTimerRef.current) clearTimeout(viewScrollSaveTimerRef.current);
+      viewScrollSaveTimerRef.current = setTimeout(() => {
+        viewScrollSaveTimerRef.current = null;
+        saveViewScroll();
+      }, 250);
+    }
     setShowScrollTop(scrollTop > 400);
     setListScrolled(scrollTop > 2);
     // FAB: hide when scrolling down, show when scrolling up or near top
@@ -894,7 +983,7 @@ function MessageList() {
     if (scrollTop + clientHeight >= scrollHeight - 300) {
       loadMore();
     }
-  }, [scrollMode, loadMore, loadingMessages, hasMoreMessages]);
+  }, [scrollMode, loadMore, loadingMessages, hasMoreMessages, saveViewScroll]);
 
   // Load a specific page (paginated mode)
   const loadPage = useCallback(async (pageNum: number) => {
@@ -903,11 +992,15 @@ function MessageList() {
     setCurrentPage(pageNum);
     const signal = listAbortRef.current?.signal;
     try {
-      const params: MessageQueryParams = { limit: pageSize, offset: (pageNum - 1) * pageSize };
-      if (selectedAccountId) { params.accountId = selectedAccountId; params.folder = selectedFolder; }
-      if (unreadOnly) params.unreadOnly = 'true';
-      if (threadedView) params.threaded = 'true';
-      if (selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled)) params.category = activeCategory;
+      const params = mailViewQueryParams({
+        accountId: selectedAccountId,
+        folder: selectedFolder,
+        pageSize,
+        offset: (pageNum - 1) * pageSize,
+        unreadOnly,
+        threaded: threadedView,
+        category: selectedFolder === 'INBOX' && (categorizationEnabled || selectedAccount?.categorization_enabled) ? activeCategory : null,
+      });
       await refreshRequest.run(
         () => api.getMessages(params, { signal }),
         (data: MailListSnapshot) => {
@@ -3713,6 +3806,7 @@ function MessageList() {
               return (
                 <div
                   key={`${folder.accountId}/${folder.path}`}
+                  data-folder-result={folder.path}
                   style={{
                     display: 'flex', alignItems: 'center', gap: 8,
                     padding: '7px 14px', cursor: 'pointer',
@@ -3723,7 +3817,7 @@ function MessageList() {
                     setSearchQuery('');
                     setMobileSidebarOpen(false);
                   }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
+                  onMouseEnter={e => { e.currentTarget.style.background = 'var(--bg-tertiary)'; prefetchMailView(folder.accountId, folder.path); }}
                   onMouseLeave={e => e.currentTarget.style.background = ''}
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--text-tertiary)" strokeWidth="1.75" style={{ flexShrink: 0 }}>

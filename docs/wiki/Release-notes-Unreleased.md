@@ -1529,3 +1529,56 @@ configuration change is required.
   visibility suite runs against PostgreSQL 16.
 - Backend `tsc --noEmit`, ESLint on the touched files, the full backend Vitest
   suite and the touched PostgreSQL-backed suites pass.
+
+## Warm mail navigation restores views from a bounded snapshot
+
+Switching between folders, accounts and the unified inbox used to clear the
+message list first and read the cached first page back in a passive effect, so
+the empty state (and its skeleton) could paint for a frame before the rows came
+back, and the scroll position was lost. The list now keeps a per-view snapshot
+of the first page, total, `hasMore` and scroll offset, and restores it in the
+same commit as the navigation, before the browser paints and before the
+revalidation request starts. The request still always runs: a snapshot is warm
+pixels, never a freshness claim.
+
+Hovering or focusing a folder or account in the sidebar (or a folder in the
+in-list search results) prefetches that view's first page with low priority:
+one request at a time, debounced so moving the mouse across the tree does not
+fire one per folder, aborted by a newer intent, and skipped when the view is
+already cached or loading.
+
+### Impact
+
+- No backend, API or store-shape change. The snapshot key is the same query
+  parameter set the list already sends (`accountId`/unified, folder, unread,
+  category, threaded, page size).
+- The cache stays bounded by entry count (24), retained rows (2,000) and an
+  estimated byte budget (2 MB), with the existing five-minute TTL. It is
+  fenced by auth epoch and cleared on lock, logout and identity change; a
+  restored page is also rejected if any row belongs to another account.
+- Known safe limitations: only the first page is cached, so a remembered
+  offset deeper than that page clamps to the restored content. Expanded
+  thread state is not restored (its thread data is not cached). A background
+  revalidation that returns an empty page without an explicit empty total is
+  ignored in favour of the visible rows until the next response reconciles
+  them. Prefetch uses the current unread/threaded filters and the INBOX
+  `primary` category; another category is simply a cache miss.
+
+### Validation
+
+- `mailListCache.test.ts` covers the byte-budget LRU, the conservative size
+  estimate, remembered scroll offsets surviving a revalidation without
+  extending the TTL, auth-epoch discarding, and in-flight reporting.
+- `mailViewPrefetch.test.ts` proves repeated intents coalesce into one
+  request, a cached view and an in-flight request are skipped, a newer intent
+  aborts the old one, and cancel/disallowed contexts stop queued work.
+- `MessageList.viewCache.test.ts` (jsdom) proves that a navigation inside
+  `flushSync` already has the cached rows in the store and DOM with the fetch
+  still pending (a passive effect could not), that an auth-epoch change
+  discards the snapshot, that an empty background refresh keeps the rows and
+  scroll position, that leaving a view remembers its offset, and that repeated
+  hovers prefetch once.
+- The full frontend suite (4,132 tests), `tsc --noEmit`, ESLint with zero
+  warnings, the production build and the mail navigation Playwright spec
+  (`e2e/mail-navigation-performance.spec.ts`, 10 tests on chromium-desktop)
+  pass.

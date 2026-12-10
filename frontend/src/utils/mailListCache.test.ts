@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createMailListCache } from './mailListCache.ts';
+import { createMailListCache, estimateMailListSnapshotBytes } from './mailListCache.ts';
 
 const params = { limit: 50, offset: 0, threaded: 'true' };
 const snapshot = (id = 'm', size = 1, accountId = 'a') => ({ messages: Array.from({ length: size }, (_, index) => ({ id: `${id}-${index}`, account_id: accountId })), total: size });
@@ -120,4 +120,61 @@ it('retains a visited inbox across a normal two-minute reading session, with a f
   assert.ok(cache.get(params, 1));
   time = 300_000;
   assert.equal(cache.get(params, 1), undefined);
+});
+
+describe('view state and the byte budget', () => {
+  it('evicts by the byte budget as well as by entries and rows', () => {
+    const cache = createMailListCache({ maxEntries: 10, maxRows: 100, maxBytes: 250, measureBytes: value => value.messages.length * 100 });
+    const a = { ...params, accountId: 'a' }, b = { ...params, accountId: 'b' }, c = { ...params, accountId: 'c' };
+    cache.finish(cache.begin(a, 1), snapshot('a', 1, 'a'));
+    cache.finish(cache.begin(b, 1), snapshot('b', 1, 'b'));
+    assert.deepEqual(cache.stats(), { entries: 2, rows: 2, bytes: 200 });
+    cache.finish(cache.begin(c, 1), snapshot('c', 1, 'c'));
+    assert.equal(cache.get(a, 1), undefined, 'the least recently used entry is evicted first');
+    assert.ok(cache.get(b, 1));
+    assert.ok(cache.get(c, 1));
+    cache.finish(cache.begin(a, 1), snapshot('a2', 2, 'a'));
+    assert.deepEqual(cache.stats(), { entries: 1, rows: 2, bytes: 200 });
+    assert.equal(cache.get(b, 1), undefined);
+    assert.equal(cache.get(c, 1), undefined);
+  });
+
+  it('estimates more bytes for rows with long text', () => {
+    const short = estimateMailListSnapshotBytes({ messages: [{ id: 'm', account_id: 'a' }] });
+    const long = estimateMailListSnapshotBytes({ messages: [{ id: 'm', account_id: 'a', subject: 'x'.repeat(1000), snippet: 'y'.repeat(500) }] });
+    assert.ok(long > short + 2000);
+  });
+
+  it('remembers the scroll offset of an existing view without creating one or extending its age', () => {
+    let time = 0;
+    const cache = createMailListCache({ now: () => time, maxAgeMs: 10 });
+    cache.finish(cache.begin(params, 1), snapshot());
+    assert.equal(cache.rememberViewState(params, 1, { scrollTop: 321.4 }), true);
+    assert.equal(cache.get(params, 1)?.scrollTop, 321);
+    // A revalidation response does not know where the reader was.
+    cache.finish(cache.begin(params, 1), snapshot('again'));
+    assert.equal(cache.get(params, 1)?.scrollTop, 321);
+    assert.equal(cache.rememberViewState({ ...params, folder: 'Sent' }, 1, { scrollTop: 10 }), false);
+    assert.equal(cache.rememberViewState(params, 1, { scrollTop: Number.NaN }), false);
+    time = 10;
+    assert.equal(cache.get(params, 1), undefined, 'remembering does not refresh the TTL');
+  });
+
+  it('drops remembered view state on an auth-epoch change', () => {
+    const cache = createMailListCache();
+    cache.finish(cache.begin(params, 1), snapshot('private'));
+    cache.rememberViewState(params, 1, { scrollTop: 77 });
+    assert.equal(cache.get(params, 2), undefined);
+    assert.equal(cache.rememberViewState(params, 2, { scrollTop: 5 }), false);
+    assert.equal(cache.get(params, 2), undefined);
+  });
+
+  it('reports in-flight requests so a prefetch can skip them', () => {
+    const cache = createMailListCache();
+    const ticket = cache.begin(params, 1);
+    assert.equal(cache.hasPending(params, 1), true);
+    assert.equal(cache.hasPending({ ...params, limit: 25 }, 1), false);
+    cache.finish(ticket, snapshot());
+    assert.equal(cache.hasPending(params, 1), false);
+  });
 });

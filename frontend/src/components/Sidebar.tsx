@@ -22,6 +22,7 @@ import { useUiScale, descale } from '../hooks/useUiScale.ts';
 import type { ReactNode } from 'react';
 import { toAppError } from '../utils/errors.ts';
 import { isVisualViewportZoomed } from '../hooks/mobileGestureArbiter.ts';
+import { prefetchMailView } from '../utils/mailViewPrefetch.ts';
 
 const ICONS = {
   inbox: (
@@ -941,6 +942,7 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
             collapsed={sidebarCollapsed}
             badge={unreadCounts.total}
             onClick={() => setSelectedAccount(null, 'INBOX')}
+            onIntent={() => prefetchMailView(null, 'INBOX')}
           />
         )}
 
@@ -1015,9 +1017,11 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
                   justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
                 }}
                 onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => {
+                  prefetchMailView(account.id, 'INBOX');
                   if (!(isSelected && selectedFolder === 'INBOX'))
                     e.currentTarget.style.background = 'var(--bg-tertiary)';
                 }}
+                onFocus={() => prefetchMailView(account.id, 'INBOX')}
                 onMouseLeave={ (e: React.MouseEvent<HTMLElement>) => {
                   if (!(isSelected && selectedFolder === 'INBOX'))
                     e.currentTarget.style.background = 'transparent';
@@ -1233,7 +1237,11 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
                               ? 'inset 0 -2px var(--accent)'
                               : 'none',
                         }}
-                        onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => { if (!isFolderSelected && !isRenaming) e.currentTarget.style.background = 'var(--bg-tertiary)'; }}
+                        onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => {
+                          prefetchMailView(account.id, folder.path);
+                          if (!isFolderSelected && !isRenaming) e.currentTarget.style.background = 'var(--bg-tertiary)';
+                        }}
+                        onFocus={() => prefetchMailView(account.id, folder.path)}
                         onMouseLeave={ (e: React.MouseEvent<HTMLElement>) => { if (!isFolderSelected) e.currentTarget.style.background = 'transparent'; }}
                         onClick={() => !isRenaming && setSelectedAccount(account.id, folder.path)}
                         onContextMenu={ (e: React.MouseEvent<HTMLElement>) => openFolderCtxMenu(e, account.id, folder)}
@@ -1553,7 +1561,11 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
                       opacity: isDragging ? 0.4 : 1,
                       borderTop: isDropTarget ? '2px solid var(--accent)' : '2px solid transparent',
                     }}
-                    onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => { if (!isActive) { e.currentTarget.style.background = 'var(--bg-tertiary)'; e.currentTarget.style.color = 'var(--text-primary)'; } }}
+                    onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => {
+                      prefetchMailView(accountId, path);
+                      if (!isActive) { e.currentTarget.style.background = 'var(--bg-tertiary)'; e.currentTarget.style.color = 'var(--text-primary)'; }
+                    }}
+                    onFocus={() => prefetchMailView(accountId, path)}
                     onMouseLeave={ (e: React.MouseEvent<HTMLElement>) => { if (!isActive) { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'var(--text-secondary)'; } }}
                   >
                     {canDrag && (
@@ -2086,7 +2098,7 @@ function Sidebar({ onEditProfile = null }: { onEditProfile?: (() => void) | null
   );
 }
 
-function NavItem({ testId, icon, label, active, collapsed, badge = 0, onClick }: { testId: string; icon?: ReactNode; label: string; active: boolean; collapsed: boolean; badge?: number; onClick: () => void }) {
+function NavItem({ testId, icon, label, active, collapsed, badge = 0, onClick, onIntent }: { testId: string; icon?: ReactNode; label: string; active: boolean; collapsed: boolean; badge?: number; onClick: () => void; onIntent?: () => void }) {
   return (
     <div
       className={active ? 'nav-item nav-item-active' : 'nav-item'}
@@ -2094,6 +2106,7 @@ function NavItem({ testId, icon, label, active, collapsed, badge = 0, onClick }:
       aria-current={active ? 'page' : undefined}
       onClick={onClick}
       onKeyDown={activateOnKey(onClick)}
+      onFocus={onIntent}
       role="button"
       tabIndex={0}
       title={collapsedTooltip(label, collapsed)}
@@ -2109,6 +2122,7 @@ function NavItem({ testId, icon, label, active, collapsed, badge = 0, onClick }:
         position: 'relative',
       }}
       onMouseEnter={ (e: React.MouseEvent<HTMLElement>) => {
+        onIntent?.();
         if (!active) { e.currentTarget.style.background = 'var(--bg-tertiary)'; e.currentTarget.style.color = 'var(--text-primary)'; }
       }}
       onMouseLeave={ (e: React.MouseEvent<HTMLElement>) => {
