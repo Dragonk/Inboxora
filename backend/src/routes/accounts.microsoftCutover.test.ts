@@ -121,20 +121,23 @@ describe('POST /api/accounts/:id/migrate', () => {
       account: nativeAccount,
       connectionId: CONNECTION_ID,
       transitions: [{ from: 'not_applicable', to: 'active_native' }],
-      foldersDiscovered: true,
-      folders: 7,
+      foldersDiscovered: false,
+      folders: 0,
+      sync: 'scheduled',
     });
 
     const response = await migrate();
 
-    expect(response.status).toBe(200);
+    // 202: the switch is committed and the mailbox sync continues in the scheduler.
+    expect(response.status).toBe(202);
     const body = (await response.json()) as JsonBody & {
-      ok?: boolean; transport?: string; connectionId?: string;
+      ok?: boolean; transport?: string; connectionId?: string; sync?: string;
       transitions?: unknown[]; account?: { migration_state?: string };
     };
     expect(body.ok).toBe(true);
     expect(body.transport).toBe('microsoft_graph');
     expect(body.connectionId).toBe(CONNECTION_ID);
+    expect(body.sync).toBe('scheduled');
     expect(body.transitions).toEqual([{ from: 'not_applicable', to: 'active_native' }]);
     expect(body.account?.migration_state).toBe('active_native');
     // The account id the service was asked to move is the one from the path, and the actor's id is
@@ -159,7 +162,7 @@ describe('POST /api/accounts/:id/migrate', () => {
       folders: 0,
     });
 
-    expect((await migrate({ connectionId: CONNECTION_ID })).status).toBe(200);
+    expect((await migrate({ connectionId: CONNECTION_ID })).status).toBe(202);
     expect(cutover).toHaveBeenCalledWith({
       userId: '11111111-1111-1111-1111-111111111111',
       accountId: ACCOUNT_ID,
@@ -178,7 +181,7 @@ describe('POST /api/accounts/:id/migrate', () => {
       status: 'migrated', account: nativeAccount, connectionId: CONNECTION_ID, transitions: [], foldersDiscovered: false, folders: 0,
     });
 
-    expect((await migrate({ connectionId: CONNECTION_ID, allowIdentityMismatch: true })).status).toBe(200);
+    expect((await migrate({ connectionId: CONNECTION_ID, allowIdentityMismatch: true })).status).toBe(202);
     expect(cutover).toHaveBeenCalledWith(expect.objectContaining({ connectionId: CONNECTION_ID, allowIdentityMismatch: true }));
 
     cutover.mockClear();

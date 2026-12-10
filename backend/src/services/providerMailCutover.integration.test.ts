@@ -7,7 +7,7 @@
 //   DB_HOST=127.0.0.1 DB_PORT=55432 DB_NAME=inboxora_p12_gate DB_USER=mailflow_test DB_PASSWORD=mailflow_test \
 //     npx vitest run src/services/providerMailCutover.integration.test.ts
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
 import { pool } from './db.js';
@@ -18,8 +18,14 @@ import {
   upsertProviderConnection,
 } from './providerAuthService.js';
 import { resolveMailTransportForSync } from './mailTransportTarget.js';
+// The cutover now only *requests* a pass; the test runs the adapter itself to prove the work.
+vi.mock('./providerSyncScheduler.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('./providerSyncScheduler.js')>()),
+  triggerProviderSyncPass: vi.fn(),
+}));
 import { listProviderSyncTargets } from './providerSyncScheduler.js';
-import { listGraphMailAccounts } from './providers/microsoft/graphMailSync.js';
+import { syncGraphMailFoldersForAccount, listGraphMailAccounts } from './providers/microsoft/graphMailSync.js';
+import { GraphApiError } from './providers/microsoft/graphApiClient.js';
 import {
   cutOverMicrosoftMailAccount,
   missingGraphMailScopes,
@@ -488,7 +494,7 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
     expect((await readAccount(ACCOUNT_ID))?.migration_state).toBe('not_applicable');
   });
 
-  it('activates the account for the schedule: discovery creates the collections the refresh visits', async () => {
+  it('hands the first discovery to the scheduler instead of running it in the cutover', async () => {
     const { connectionId } = await seedMicrosoftAccount();
     const provider = fakeFolders([TREE, CHILDREN, NO_CHILDREN]);
 
@@ -498,8 +504,16 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
 
     expect(result.status).toBe('migrated');
     if (result.status !== 'migrated') return;
-    expect(result.foldersDiscovered).toBe(true);
-    expect(result.folders).toBe(3);
+    // The switch is committed; no provider round trip happened inside it.
+    expect(result.foldersDiscovered).toBe(false);
+    expect(result.sync).toBe('scheduled');
+    expect(provider.urls).toEqual([]);
+
+    // The scheduled pass can now do the discovery the request no longer does. Running the
+    // adapter directly is the same work the scheduler dispatches for a native mailbox.
+    await syncGraphMailFoldersForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: provider.fetchImpl,
+    });
     // One `$batch` for the well-known roles, then the folder delta.
     expect(provider.urls[0]).toContain('/$batch');
     expect(provider.urls[1]).toContain('/me/mailFolders/delta');
@@ -510,7 +524,7 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
     ));
     expect(folders.rows.map(row => row.path)).toEqual(['INBOX', 'INBOX/Work', 'Sent']);
 
-    // And the refresh schedule — which only visits collections that already exist — now sees it.
+    // And the refresh schedule sees the mailbox.
     const targets = await listProviderSyncTargets();
     const target = targets.find(candidate => candidate.connectionId === connectionId);
     expect(target?.features).toContain('mail_folder');
@@ -554,8 +568,8 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
     expect(rows.rows[0]?.count).toBe('1');
   });
 
-  it('does not un-migrate when post-switch folder discovery fails', async () => {
-    await seedMicrosoftAccount();
+  it('does not un-migrate when the background folder discovery fails', async () => {
+    const { connectionId } = await seedMicrosoftAccount();
     const failing = fakeFolders([() => json({ error: { code: 'ErrorAccessDenied', message: 'no mailbox' } }, 403)]);
 
     const result = await cutOverMicrosoftMailAccount({
@@ -565,10 +579,19 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
     // The switch is what the caller asked for; discovery is a retryable sync concern.
     expect(result.status).toBe('migrated');
     if (result.status !== 'migrated') return;
-    expect(result.foldersDiscovered).toBe(false);
+    expect(result.sync).toBe('scheduled');
+    await expect(syncGraphMailFoldersForAccount({
+      userId: USER_ID, connectionId, accountId: ACCOUNT_ID, config: CONFIG, fetchImpl: failing.fetchImpl,
+    })).rejects.toBeInstanceOf(GraphApiError);
     expect(await readAccount(ACCOUNT_ID)).toMatchObject({
       mail_transport: 'microsoft_graph', migration_state: 'active_native',
     });
+    // The failure is recorded durably, not only logged.
+    const state = await autocommit(client => client.query<{ last_error_code: string | null }>(
+      `SELECT last_error_code FROM sync_states
+        WHERE account_id = $1 AND feature = 'mail' AND coverage = 'folders'`, [ACCOUNT_ID],
+    ));
+    expect(state.rows[0]?.last_error_code).toBeTruthy();
   });
   it('clears the retired IMAP status atomically with a successful Graph switch',async()=>{
     await seedMicrosoftAccount();
