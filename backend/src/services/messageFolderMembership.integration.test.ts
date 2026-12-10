@@ -91,8 +91,8 @@ suite('folder membership SQL on PostgreSQL', () => {
       expect(unified.messages.map(row=>row.id).sort()).toEqual([...expected,'imap'].map(name=>marked.get(name)).sort());
     }
     expect((await listMessages({userId,accountId:gmail,folder:'Archive'})).messages.map(row=>row.id)).toEqual([marked.get('archived')]);
-    expect(await listMessages({userId,accountId:foreign})).toEqual({messages:[],total:0,hasMore:false});
-    expect(await listMessages({userId,accountId:disabled})).toEqual({messages:[],total:0,hasMore:false});
+    expect(await listMessages({userId,accountId:foreign})).toEqual({messages:[],total:0,hasMore:false,nextCursor:null});
+    expect(await listMessages({userId,accountId:disabled})).toEqual({messages:[],total:0,hasMore:false,nextCursor:null});
     expect(await readUnreadInboxCounts(userId)).toEqual({total:4,byAccount:{[gmail]:3,[imap]:1}});
     const secondPage = await listMessages({userId,accountId:gmail,unreadOnly:true,limit:1,offset:1});
     expect(secondPage.total).toBeUndefined();

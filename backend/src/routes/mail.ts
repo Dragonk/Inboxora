@@ -4,6 +4,7 @@ import { messageFolderMembershipSetSql } from '../services/messageFolderMembersh
 import { listThreadMessages, ThreadAccountNotFoundError } from '../services/mailThreadService.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from '../services/messageVisibility.js';
 import { readUnreadInboxCounts } from '../services/unreadInboxCounts.js';
+import { cachedMailCount, invalidateMailCounts } from '../services/mailCountCache.js';
 import { Router } from 'express';
 import type { UnifiedInboxAccount } from '../services/unifiedInbox.js';
 import type { Archiver, ArchiverOptions } from 'archiver';
@@ -104,7 +105,7 @@ import { sanitizeEmail, stripEmailHead, hasRemoteImages, blockRemoteImages, rewr
 import { snippetFromBody, decodeMimeWords, parseRawHeaders, buildHeadersFromMessage, buildSnippetFromHtml } from '../services/messageParser.js';
 import { resolveTrashFolder, resolveAllTrashPaths, resolveAllDraftsPaths, resolveArchiveFolder, isAllMailFolder, resolveSpamFolder, resolveAllSpamPaths, getDeleteStrategy, adjustFolderCounts } from '../utils/mailUtils.js';
 import { pluginRegistry } from '../plugins/registry.js';
-import { listMessages } from '../services/messageService.js';
+import { decodeMailListCursor, listMessages } from '../services/messageService.js';
 import { recordSyncSignal } from '../services/diagnosticsRing.js';
 import { resolveAccountScope } from '../services/unifiedInbox.js';
 import { validateHost } from '../services/hostValidation.js';
@@ -209,21 +210,30 @@ router.get('/messages', async (req, res) => {
   const unreadOnly = queryString(req.query.unreadOnly);
   const threaded = queryString(req.query.threaded);
   const category = queryString(req.query.category);
+  const cursorRaw = queryString(req.query.cursor);
   const __t0 = Date.now();
 
   if (!isValidFolderName(folder)) return res.status(400).json({ error: 'Invalid folder name' });
+
+  // Keyset paging is opt-in: a request without a cursor keeps the offset
+  // contract (and its first-page total). A cursor is opaque and mode-specific;
+  // an unreadable or mismatched one is a client error, not a silent restart.
+  const isThreadedRequest = threaded === 'true';
+  const cursor = cursorRaw ? decodeMailListCursor(cursorRaw, isThreadedRequest ? 'thread' : 'flat') : null;
+  if (cursorRaw && !cursor) return res.status(400).json({ error: 'Invalid cursor' });
 
   // Validate category param — only allow known values to prevent SQL injection via the
   // WHERE clause in listMessages (even though it uses parameterised queries, belt-and-suspenders).
   const VALID_CATEGORIES = new Set(['primary', 'newsletter', 'promotion', 'automated', 'social']);
   const safeCategory = category !== undefined && VALID_CATEGORIES.has(category) ? category : undefined;
 
-  const { messages, total, hasMore, threaded: isThreaded, resolvedAccountId } = await listMessages({
+  const { messages, total, hasMore, nextCursor, threaded: isThreaded, resolvedAccountId } = await listMessages({
     userId: sessionUserId(req),
     accountId,
     folder,
     limit,
     offset,
+    cursor,
     unreadOnly: unreadOnly === 'true',
     threaded: threaded === 'true',
     category: safeCategory,
@@ -247,7 +257,7 @@ router.get('/messages', async (req, res) => {
     if (ghosts > 0) recordSyncSignal('ghost_rows_served', { accountId: activeAccountId, magnitude: ghosts });
   }
 
-  res.json({ messages, total, hasMore, ...(isThreaded ? { threaded: true } : {}) });
+  res.json({ messages, total, hasMore, ...(nextCursor ? { nextCursor } : {}), ...(isThreaded ? { threaded: true } : {}) });
 });
 
 router.get('/messages/:id', async (req, res) => {
@@ -1945,6 +1955,7 @@ for (const [path, field, flag] of [
     const outcome = await pushProviderMessageFlag({ manager: imapManager, userId: sessionUserId(req), account,
       accountId: message.account_id, messageId: id, providerMessageId: message.provider_message_id,
       uid: message.uid, folder: message.folder, flag, value });
+    invalidateMailCounts(sessionUserId(req));
     if (outcome.status === 'confirmed') {
       notifyMailMutation([message], sessionUserId(req));
     }
@@ -2095,6 +2106,7 @@ router.post('/mark-all-read', async (req, res) => {
   const outcomes = await pushProviderMessageFlags(rows.map(message => ({
     userId: sessionUserId(req), accountId, messageId: message.id, flag: '\\Seen', value: true,
   })), { manager: imapManager });
+  invalidateMailCounts(sessionUserId(req));
   const confirmedIds = new Set(outcomes.filter(outcome => outcome.status === 'confirmed').map(outcome => outcome.id));
   notifyMailMutation(rows.filter(row => confirmedIds.has(row.id)), sessionUserId(req));
   res.json(mailFlagResponse(outcomes));
@@ -2338,6 +2350,9 @@ for (const [path, field, flag] of [
     const outcomes = await pushProviderMessageFlags(rows.map(message => ({
       userId: sessionUserId(req), accountId: message.account_id, messageId: message.id, flag, value,
     })), { manager: imapManager });
+    // The flag worker's broadcast also invalidates, but the request that changed
+    // read/star state drops the cached counts immediately.
+    invalidateMailCounts(sessionUserId(req));
     for (const id of new Set<string>(ids)) {
       if (!rows.some(row => row.id === id)) outcomes.push({ id, status: 'permanent' as const, code: 'RESOURCE_NOT_FOUND' });
     }
@@ -3789,21 +3804,31 @@ router.get('/category-counts', async (req, res) => {
   const { accountIds: scopedIds } = resolveAccountScope(accountsResult.rows, accountId);
   if (!scopedIds.length) return res.json({ counts: {} });
 
-  const result = await query<{ category: string; unread_count: number }>(`
-    SELECT COALESCE(m.category, 'primary') AS category,
-           COUNT(*) FILTER (WHERE m.is_read = false)::int AS unread_count
-    FROM messages m
-    WHERE m.account_id = ANY($1)
-      AND ${messageFolderMembershipSetSql({ accountIdsParam: 1 })}
-      AND m.is_deleted = false AND m.is_archived = false
-      AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
-    GROUP BY COALESCE(m.category, 'primary')
-  `, [scopedIds]);
+  // One entry per resolved account set: the same user's unified view and a
+  // single-account view must never share a cached value. Short TTL plus
+  // invalidation on read/category/new-mail keeps it honest; messages stays the
+  // source of truth on a miss.
+  const cacheScope = `category-counts:${[...scopedIds].sort().join(',')}`;
+  const counts = await cachedMailCount(sessionUserId(req), cacheScope, async () => {
+    const result = await query<{ category: string; unread_count: number }>(`
+      SELECT COALESCE(m.category, 'primary') AS category,
+             COUNT(*)::int AS unread_count
+      FROM messages m
+      WHERE m.account_id = ANY($1)
+        AND m.is_read = false
+        AND ${messageFolderMembershipSetSql({ accountIdsParam: 1 })}
+        AND m.is_deleted = false AND m.is_archived = false
+        AND ${visiblePhysicalMessageSql} AND ${populatedMessageSql}
+      GROUP BY COALESCE(m.category, 'primary')
+    `, [scopedIds]);
 
-  const counts: Record<string, number> = {};
-  for (const row of result.rows) {
-    counts[row.category] = row.unread_count;
-  }
+    const byCategory: Record<string, number> = {};
+    for (const row of result.rows) {
+      byCategory[row.category] = row.unread_count;
+    }
+    return byCategory;
+  });
+
   res.set('Cache-Control', 'no-store');
   res.json({ counts });
 });
@@ -3830,6 +3855,7 @@ router.patch('/messages/:id/category', async (req, res) => {
     [category === 'primary' ? null : category, id, sessionUserId(req)]
   );
   if (!result.rows.length) return res.status(404).json({ error: 'Message not found' });
+  invalidateMailCounts(sessionUserId(req));
   res.json({ ok: true, category });
 });
 

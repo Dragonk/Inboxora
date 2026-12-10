@@ -5,6 +5,7 @@ import { pool, query } from './db.js';
 import { listMessages } from './messageService.js';
 import { listThreadMessages, ThreadAccountNotFoundError } from './mailThreadService.js';
 import { readUnreadInboxCounts } from './unreadInboxCounts.js';
+import { resetMailCountCache } from './mailCountCache.js';
 
 // Excluded from ordinary Vitest: run explicitly with localhost DB_* test credentials.
 // node --import tsx --test --test-concurrency=2 src/services/mailThreadProjectionReal.integration.ts
@@ -15,6 +16,12 @@ const userId = randomUUID();
 const foreignUserId = randomUUID();
 let nextUid = 1;
 const connectionIds = new Map<string, string>();
+// This suite writes message rows directly, bypassing the app's invalidation
+// points, so it reads the count endpoint with the short-TTL cache cleared.
+async function unreadCounts() {
+  resetMailCountCache();
+  return readUnreadInboxCounts(userId);
+}
 async function account(transport = 'imap_smtp', owner = userId, included = true) {
   const id = randomUUID();
   const connectionId = randomUUID();
@@ -72,7 +79,7 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
       const read = await message(accountId, { read: true, providerId: transport === 'imap_smtp' ? null : 'read-copy', date: '2026-09-01T10:00:02Z' });
       const unread = await message(accountId, { read: false, providerId: transport === 'imap_smtp' ? null : 'unread-copy', date: '2026-09-01T10:00:01Z' });
       const sent = await message(accountId, { folder: 'Sent', read: true, rfcId: '<reply@example.test>', providerId: transport === 'imap_smtp' ? null : 'sent-copy' });
-      assert.equal((await readUnreadInboxCounts(userId)).total, 1);
+      assert.equal((await unreadCounts()).total, 1);
       const all = await listMessages({ userId, accountId, threaded: true });
       const onlyUnread = await listMessages({ userId, accountId, threaded: true, unreadOnly: true });
       assert.equal(all.total, 1);
@@ -105,7 +112,7 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     assert.equal(list.messages[0]?.message_count, 5);
     assert.equal(list.messages[0]?.unread_count, 5);
     assert.equal((await listMessages({ userId, accountId })).total, 5);
-    assert.equal((await readUnreadInboxCounts(userId)).total, 5);
+    assert.equal((await unreadCounts()).total, 5);
     const singleton = await message(accountId, { thread: null, rfcId: null });
     assert.deepEqual((await children(accountId, singleton)).map(row => row.id), [singleton]);
   });
@@ -116,7 +123,7 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     assert.deepEqual((await children(accountId)).map(row => row.id), [native]);
     assert.equal((await listMessages({ userId, accountId })).total, 1);
     assert.equal((await listMessages({ userId, accountId, threaded: true })).messages[0]?.unread_count, 1);
-    assert.equal((await readUnreadInboxCounts(userId)).total, 1);
+    assert.equal((await unreadCounts()).total, 1);
   });
   it('aligns folder/label/category/unread heads and totals, full expansion and pagination', async () => {
     const accountId = await account('gmail_api');
@@ -146,7 +153,7 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     assert.equal(labelled.messages[0]?.unread_count, 1);
     assert.equal((await listMessages({ userId, accountId, folder: 'Work' })).total, 1);
     assert.equal((await listMessages({ userId, accountId, folder: 'Archive' })).total, 1);
-    assert.equal((await readUnreadInboxCounts(userId)).total, 2);
+    assert.equal((await unreadCounts()).total, 2);
   });
   it('preserves account namespaces, ownership, enabled state and unified opt-out', async () => {
     const included = await account();
@@ -168,7 +175,7 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     assert.equal((await listThreadMessages({ userId, threadId: `${foreign}:shared-thread` })).messages.length, 0);
     await assert.rejects(children(foreign), ThreadAccountNotFoundError);
     await assert.rejects(children(disabled), ThreadAccountNotFoundError);
-    assert.deepEqual(await readUnreadInboxCounts(userId), { total: 1, byAccount: { [included]: 1, [excluded]: 1 } });
+    assert.deepEqual(await unreadCounts(), { total: 1, byAccount: { [included]: 1, [excluded]: 1 } });
   });
   it('hides only proven Graph aliases, retaining uncertain, stale, moved, deleted-target and native copies', async () => {
     const accountId = await account('microsoft_graph');
@@ -193,6 +200,6 @@ describe('physical mail thread projection on PostgreSQL', { concurrency: false }
     const listed = await listMessages({ userId, accountId, threaded: true });
     assert.equal(listed.messages[0]?.message_count, expected.length);
     assert.equal(listed.messages[0]?.unread_count, 5);
-    assert.equal((await readUnreadInboxCounts(userId)).total, 5);
+    assert.equal((await unreadCounts()).total, 5);
   });
 });

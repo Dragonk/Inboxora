@@ -66,15 +66,44 @@ describe('GET /api/mail/messages pagination metadata', () => {
       .mockResolvedValueOnce({ rows: [{ id: 'm-3' }, { id: 'm-4' }, { id: 'm-5' }] });
 
     const response = await fetch(`${base}/api/mail/messages?limit=2&offset=2`);
-    const body = await response.json();
+    const body = await response.json() as { messages: unknown[]; hasMore: boolean; total?: number; nextCursor?: string };
 
     expect(response.status).toBe(200);
-    expect(body).toEqual({
+    expect(body).toMatchObject({
       messages: [{ id: 'm-3' }, { id: 'm-4' }],
       hasMore: true,
     });
     expect(body).not.toHaveProperty('total');
+    expect(typeof body.nextCursor).toBe('string');
     expect(query).toHaveBeenCalledTimes(2);
     expect(String(query.mock.calls[1][0])).not.toContain('COUNT(*)');
+  });
+
+  it('rejects a cursor of the other list mode instead of reinterpreting it', async () => {
+    query.mockResolvedValueOnce({ rows: [{ id: 'acc-1', include_in_unified_inbox: true }] });
+
+    const flatCursor = Buffer.from(JSON.stringify({ v: 1, kind: 'flat', date: null, id: '00000000-0000-4000-8000-000000000001' })).toString('base64url');
+    const response = await fetch(`${base}/api/mail/messages?threaded=true&cursor=${flatCursor}`);
+
+    expect(response.status).toBe(400);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('pages a flat list by keyset without OFFSET when a cursor is supplied', async () => {
+    const cursor = Buffer.from(JSON.stringify({
+      v: 1, kind: 'flat', date: '2026-09-01T10:00:00.123456Z', id: '00000000-0000-4000-8000-000000000001',
+    })).toString('base64url');
+    query
+      .mockResolvedValueOnce({ rows: [{ id: 'acc-1', include_in_unified_inbox: true }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'm-3' }] });
+
+    const response = await fetch(`${base}/api/mail/messages?limit=2&cursor=${cursor}`);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ messages: [{ id: 'm-3' }], hasMore: false });
+    expect(query).toHaveBeenCalledTimes(2);
+    const pageSql = String(query.mock.calls[1][0]);
+    expect(pageSql).toContain('m.date <');
+    expect(pageSql).not.toContain('OFFSET');
   });
 });

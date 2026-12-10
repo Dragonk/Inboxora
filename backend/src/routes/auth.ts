@@ -35,6 +35,7 @@ import { logAuthEvent } from '../services/authEvents.js';
 import { sendSystemEmail } from '../services/mailer.js';
 import { buildEndSessionUrl } from './oidc.js';
 import { invalidateGlobalCategorizationCache } from '../services/categorizer.js';
+import { invalidateMailCounts } from '../services/mailCountCache.js';
 import { sanitizeGtdPrefs } from '../utils/gtdPrefs.js';
 import { sanitizeRightSidebarPrefs } from '../utils/rightSidebarPrefs.js';
 import { sanitizeThemePrefs } from '../utils/themePrefs.js';
@@ -177,6 +178,10 @@ async function destroyUserSessions(userId: string) {
   } catch (caught) {
     const err = toAppError(caught);
     console.error('destroyUserSessions failed:', err.message);
+  } finally {
+    // Credential/session revocation is an auth boundary: cached mail counts
+    // computed under the old authenticated state must not be served after it.
+    invalidateMailCounts(userId);
   }
 }
 

@@ -34,6 +34,7 @@ import { applyGraphMailMessagesPage } from '../services/providers/microsoft/grap
 import { bindVerifiedLegacyGraphMessage } from '../services/providers/microsoft/graphLegacyMessageBindings.js';
 import { repairExistingGraphLegacyMessageBindings } from '../services/providers/microsoft/graphLegacyMessageBindingRepair.js';
 import mailRoutes from './mail.js';
+import { resetMailCountCache } from '../services/mailCountCache.js';
 import { listeningPort } from '../test/net.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
@@ -86,6 +87,7 @@ describeOrSkip('LIVE-01 legacy Graph identity route (PostgreSQL)', { timeout: 30
   });
 
   beforeEach(async () => {
+    resetMailCountCache();
     await autocommit(client => client.query('DELETE FROM users WHERE id = $1', [USER_ID]));
     await autocommit(client => client.query(
       `INSERT INTO users (id, username) VALUES ($1, 'live-01-graph-user')`, [USER_ID],
@@ -266,7 +268,7 @@ describeOrSkip('LIVE-01 legacy Graph identity route (PostgreSQL)', { timeout: 30
     const counts = await nativeFetch(`${base}/api/mail/unread-counts`).then(readJson<UnreadReply>);
     expect(counts).toEqual({ total: 0, byAccount: {} });
     const categories = await nativeFetch(`${base}/api/mail/category-counts?accountId=${ACCOUNT_ID}`).then(readJson<{ counts: Record<string, number> }>);
-    expect(categories.counts).toEqual({ primary: 0 });
+    expect(categories.counts).toEqual({});
     const filtered = await nativeFetch(`${base}/api/mail/messages?accountId=${ACCOUNT_ID}&threaded=true&unreadOnly=true`).then(readJson<MailReadReply>);
     expect(filtered.messages).toEqual([]);
     const flat = await nativeFetch(`${base}/api/mail/messages?accountId=${ACCOUNT_ID}`).then(readJson<MailReadReply>);
@@ -367,7 +369,7 @@ describeOrSkip('LIVE-01 legacy Graph identity route (PostgreSQL)', { timeout: 30
         const counts = await nativeFetch(`${base}/api/mail/unread-counts`).then(readJson<UnreadReply>);
         expect(counts.total).toBe(read ? 0 : 17);
         const categories = await nativeFetch(`${base}/api/mail/category-counts?accountId=${ACCOUNT_ID}`).then(readJson<{ counts: Record<string, number> }>);
-        expect(categories.counts).toEqual({ primary: read ? 0 : 17 });
+        expect(categories.counts).toEqual(read ? {} : { primary: 17 });
         const thread = await nativeFetch(`${base}/api/mail/thread/${threadId}?accountId=${ACCOUNT_ID}`).then(readJson<MailReadReply>);
         expect(thread.messages).toHaveLength(17);
         expect(thread.messages.every((m: { is_read: boolean }) => m.is_read === read)).toBe(true);

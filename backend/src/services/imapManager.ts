@@ -18,6 +18,7 @@ import { refreshMicrosoftToken } from '../routes/oauth.js';
 import { sanitizeEmail } from './emailSanitizer.js';
 import { logger } from './logger.js';
 import { recordBroadcast, recordWarning, recordSyncSignal } from './diagnosticsRing.js';
+import { invalidateMailCounts } from './mailCountCache.js';
 import { decrypt } from './encryption.js';
 import { buildMailNotificationEvent } from './mailNotificationEvent.js';
 import { dispatchMailNotification } from './pushDispatcher.js';
@@ -1635,6 +1636,17 @@ export type ImapClient = ImapFlow & { namespace?: ImapClientNamespace };
 
 /** The websocket fan-out the manager broadcasts through. */
 type MailSocketServer = { clients: Set<{ send(data: string): void; readyState?: number; userId?: string }> };
+
+/**
+ * Broadcast types after which a cached unread/category count may be wrong.
+ * Kept next to the fan-out so a new mail event that changes messages has one
+ * obvious place to be added; over-invalidating is harmless, under-invalidating
+ * only lasts for the cache TTL.
+ */
+const MAIL_COUNT_MUTATION_EVENTS = new Set([
+  'new_messages', 'sync_complete', 'folder_updated', 'folder_emptied', 'folders_synced',
+  'flags_synced', 'message_flags', 'snooze_wakeup', 'backfill_complete', 'backfill_all_complete',
+]);
 
 function assertFlagUidValidity(client: ImapClient, expected: number | string | null, folder: string): void {
   const actual = openMailbox(client)?.uidValidity;
@@ -6369,7 +6381,14 @@ export class ImapManager {
   }
 
   broadcast(data: unknown, userId: string | null = null): void {
-    recordBroadcast((data as { type?: string } | null)?.type);
+    const type = (data as { type?: string } | null)?.type;
+    recordBroadcast(type);
+    // Every event that can change a message's folder, read state, category set or
+    // existence invalidates that user's cached count endpoints. Broadcasts are the
+    // one fan-out every mail mutation already passes through, so the caches cannot
+    // be left stale by a path that forgot its own invalidation. Other events
+    // (connection state, folder metadata) keep the cache.
+    if (userId && type && MAIL_COUNT_MUTATION_EVENTS.has(type)) invalidateMailCounts(userId);
     const msg = JSON.stringify(data);
     this.wss.clients.forEach(ws => {
       if (ws.readyState === 1 && (!userId || ws.userId === userId)) {

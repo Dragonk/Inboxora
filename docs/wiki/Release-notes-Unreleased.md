@@ -1406,3 +1406,81 @@ without changing what a sync stores or which cursor it trusts.
   first, and a deleted folder is still reconciled by the snapshot.
 - Backend `tsc --noEmit`, ESLint on the touched files and the full backend suite
   (451 files, 5,605 tests passed, 61 skipped) against PostgreSQL 16 pass.
+
+## Mail list keyset paging and cached list counters
+
+The threaded message list no longer re-runs the whole-folder aggregate for every
+page position or for a second count query. The page is selected by a keyset over
+the full thread key `(MAX(date), account_id, thread_key)` - explicit
+`NULLS LAST`, explicit mixed-direction predicate, and a cursor built from the
+paged thread row with the database's microsecond date text. One materialized
+membership CTE feeds both the page and the thread count, and the count rides the
+same statement as a window, so the first page groups the folder once instead of
+three times. On a seeded 300,000-message PostgreSQL 16 mailbox the first threaded
+page dropped from 3.15 s to 1.32 s and a deep threaded page from 1.93 s to
+1.25 s. A dedicated `thread_summary` table remains a follow-up project: the
+first page still has to aggregate the folder, and keyset only removes the
+repeated work for later pages.
+
+The flat list accepts an optional opaque keyset cursor `(date, id)` with the same
+microsecond/NULL handling while the existing `offset` contract keeps working.
+The web client still pages with offsets; the backend cursor is documented and
+tested so the frontend can migrate without another API change.
+
+`GET /api/mail/unread-counts` and `GET /api/mail/category-counts` are cached per
+user for a short TTL (10 s) behind a generation that every mail-mutation
+broadcast, read/star/category request and credential revocation advances.
+`messages` remains the source of truth: a miss or an invalidation runs the exact
+query. The category query now filters `is_read = false` and uses a plain
+`COUNT(*)` per category (922 ms -> 603 ms uncached on the seeded mailbox), so a
+category with no unread mail is absent from the response instead of present as
+zero; the web client already defaults missing tabs to zero. A repeated unread
+refresh is served in 0 ms instead of ~1 s.
+
+Migration `0184_graph_binding_legacy_lookup.sql` adds the
+`(legacy_message_id, account_id) WHERE status = 'bound'` index used by the
+canonical-copy anti-join. The conversations list now evaluates that projection
+once in a materialized CTE instead of six times.
+
+### Upgrade and rollout
+
+Apply migration 0184 after 0183 and before restarting the backend with this
+release. It is additive and `CREATE INDEX CONCURRENTLY` (the file is
+`-- no-transaction`), so mail keeps flowing while it builds; on a large mailbox
+expect background I/O and temporary disk for the index. An interrupted build can
+leave an `INVALID` index that `IF NOT EXISTS` will not replace; repair it with a
+follow-up migration that drops and rebuilds it (the 0175 precedent). No
+configuration change is required.
+
+### Known safe limitations
+
+- The count cache is in-process. With several backend replicas, a mutation
+  handled by one replica invalidates only that replica immediately; the others
+  can serve a stale count for at most the 10 s TTL. It is keyed by authenticated
+  user id and generation, so it can never cross users, and a miss always reads
+  `messages`.
+- Threaded pages are selected by `(MAX(date), account_id, thread_key)` but each
+  page is displayed by its representative `(date, id)`; threads with equal dates
+  can therefore swap order between a single large page and concatenated pages.
+  No thread is skipped or duplicated.
+- The flat keyset is backend-only for now; the frontend still uses offsets.
+- Exact per-thread counters (`thread_summary`) are not introduced here.
+
+### Validation
+
+- `messageService.test.ts` covers the cursor codec (microsecond text, mode
+  mismatch, malformed/truncated dates), the flat and threaded keyset SQL, NULL
+  boundaries, boundary-cursor source and page trimming.
+- `messageService.integration.test.ts` (PostgreSQL 16) seeds equal dates, NULL
+  dates, microsecond-only differences and two accounts sharing a `thread_key`,
+  then proves that concatenated keyset pages equal the full result with no gap
+  and no duplicate for limits 1, 2 and 3 in both list modes.
+- `mailCountCache.test.ts` and `unreadInboxCounts.test.ts` cover per-user
+  isolation, invalidation, single-flight, TTL expiry, failed-load eviction and
+  the late-load-after-invalidation guard; `mail.unifiedInbox.test.ts` proves
+  category counts are reused per account scope and never across accounts.
+- `conversations.listScope.test.ts` pins the single materialized visibility CTE,
+  `migrationIntegrity.test.ts` pins 0184 after 0183, and the conversations
+  visibility suite runs against PostgreSQL 16.
+- Backend `tsc --noEmit`, ESLint on the touched files, the full backend Vitest
+  suite and the touched PostgreSQL-backed suites pass.

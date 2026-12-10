@@ -1,9 +1,23 @@
 import { messageFolderMembershipSetSql } from './messageFolderMembership.js';
 import { populatedMessageSql, visiblePhysicalMessageSql } from './messageVisibility.js';
 import { query } from './db.js';
+import { cachedMailCount } from './mailCountCache.js';
 
-/** Count visible physical unread mail, not verified aliases, events or cached folder totals. */
-export async function readUnreadInboxCounts(userId: string): Promise<{
+/**
+ * Count visible physical unread mail, not verified aliases, events or cached folder totals.
+ *
+ * The full scan is cached per user for a short TTL (see mailCountCache.ts) because
+ * the client refreshes this endpoint on every mail event, focus and 50 s loop.
+ * `messages` remains the source of truth: a miss, an invalidation or an expired
+ * entry runs the exact query below.
+ */
+export function readUnreadInboxCounts(userId: string): Promise<{
+  total: number; byAccount: Record<string, number>;
+}> {
+  return cachedMailCount(userId, 'unread-inbox', () => readUnreadInboxCountsUncached(userId));
+}
+
+async function readUnreadInboxCountsUncached(userId: string): Promise<{
   total: number; byAccount: Record<string, number>;
 }> {
   const result = await query<{ account_id: string; include_in_unified_inbox: boolean | null; count: string }>(`
