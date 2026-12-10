@@ -33,15 +33,19 @@ describe('searchFolderCondition', () => {
 
 describe('searchFolderAccessCondition', () => {
   it('is a no-op for a null restriction and otherwise matches exact account/folder pairs', () => {
-    const sql = searchFolderAccessCondition(4);
-    expect(sql).toContain('$4::jsonb IS NULL');
-    expect(sql).toContain("af->>'accountId'=m.account_id::text");
-    expect(sql).toContain("m.folder=af->>'path'");
+    const sql = searchFolderAccessCondition(4, 5);
+    expect(sql).toContain('$4::uuid[] IS NULL');
+    // The restriction is already parsed into parallel arrays; one unnest joins it.
+    expect(sql).toContain('unnest($4::uuid[], $5::text[])');
+    expect(sql).toContain('af.account_id=m.account_id');
+    expect(sql).toContain('m.folder=af.path');
     expect(sql).toContain('message_labels sfa');
-    expect(sql).toContain("sfa.folder_path=af->>'path'");
+    expect(sql).toContain('sfa.folder_path=af.path');
+    expect(sql).not.toContain('jsonb');
   });
 
   it('refuses an invalid parameter index', () => {
-    expect(() => searchFolderAccessCondition(0)).toThrow(/Invalid SQL parameter index/);
+    expect(() => searchFolderAccessCondition(0, 1)).toThrow(/Invalid SQL parameter index/);
+    expect(() => searchFolderAccessCondition(1, 0)).toThrow(/Invalid SQL parameter index/);
   });
 });

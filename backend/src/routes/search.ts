@@ -2,6 +2,7 @@ import { searchMail } from '../services/mailSearch.js';
 export { resolveSearchFolderScope, shouldExcludeTrashFromSearch, trashFolderExclusionCondition, freeTextTermCondition, FTS_BODY_CHAR_CAP } from '../services/mailSearch.js';
 import { sessionUserId } from '../utils/query.js';
 export { parseSearchQuery } from '../services/mailSearchQuery.js';
+import { escapeSearchLike } from '../services/mailSearchQuery.js';
 import { Router } from 'express';
 import { query } from '../services/db.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -48,24 +49,19 @@ router.get('/', searchLimiter, async (req: Request, res: Response) => {
 // Contact autocomplete — returns up to 10 addresses matching the query.
 // Priority: addresses the user has sent to (contacts table, ranked by send_count)
 // come first; inbound-only senders from messages fill remaining slots, with
-// obvious bulk/no-reply addresses filtered out.
+// obvious bulk/no-reply addresses filtered out. The messages branch is a
+// fallback: it only runs when the contacts tables did not already fill the page.
 router.get('/contacts', searchLimiter, async (req: Request, res: Response) => {
   const q = queryString(req.query.q) ?? '';
   const trimmed = q.trim();
   if (!trimmed || trimmed.length < 2) return res.json({ contacts: [] });
   if (trimmed.length > 100) return res.status(400).json({ error: 'Query too long' });
 
-  const accountsResult = await query<{ id: string }>(
-    'SELECT id FROM email_accounts WHERE user_id = $1 AND enabled = true',
-    [sessionUserId(req)]
-  );
-  const userAccountIds = accountsResult.rows.map(r => r.id);
-  if (!userAccountIds.length) return res.json({ contacts: [] });
-
-  const pattern = `%${trimmed}%`;
+  // User text is literal: an unescaped % or _ would widen the LIKE pattern.
+  const pattern = `%${escapeSearchLike(trimmed)}%`;
 
   try {
-    const result = await query(`
+    const contacts = await query<{ email: string; name: string | null }>(`
       WITH known AS (
         -- Contacts the user explicitly sent to or manually created (is_auto = false)
         SELECT primary_email AS email, display_name AS name, send_count, last_sent
@@ -84,43 +80,54 @@ router.get('/contacts', searchLimiter, async (req: Request, res: Response) => {
           AND primary_email IS NOT NULL
           AND (display_name ILIKE $2 OR primary_email ILIKE $2)
           AND lower(primary_email) NOT IN (SELECT lower(email) FROM known)
-      ),
-      inbound AS (
-        -- Fallback: senders not yet in contacts table, excluding bulk/robot
-        SELECT email, name, send_count, last_sent
-        FROM (
-          SELECT DISTINCT ON (from_email)
-            from_email AS email,
-            from_name  AS name,
-            0          AS send_count,
-            date       AS last_sent,
-            is_bulk
-          FROM messages
-          WHERE account_id = ANY($3)
-            AND is_deleted = false
-            AND from_email IS NOT NULL AND from_email != ''
-            AND (from_email ILIKE $2 OR from_name ILIKE $2)
-            AND lower(from_email) NOT IN (
-              SELECT lower(primary_email) FROM contacts WHERE user_id = $1 AND primary_email IS NOT NULL
-            )
-            AND from_email !~* '^(noreply|no-reply|donotreply|mailer-daemon|notifications?|bounce[^@]*)@'
-          ORDER BY from_email, date DESC
-        ) latest
-        WHERE is_bulk IS NOT TRUE
       )
       SELECT email, name
       FROM (
         SELECT email, name, 1 AS priority, send_count, last_sent FROM known
         UNION ALL
         SELECT email, name, 2 AS priority, 0, last_sent FROM auto
-        UNION ALL
-        SELECT email, name, 3 AS priority, 0, last_sent FROM inbound
       ) combined
       ORDER BY priority, send_count DESC, last_sent DESC NULLS LAST
       LIMIT 10
-    `, [sessionUserId(req), pattern, userAccountIds]);
+    `, [sessionUserId(req), pattern]);
 
-    res.json({ contacts: result.rows });
+    let rows = contacts.rows;
+    if (rows.length < 10) {
+      const accountsResult = await query<{ id: string }>(
+        'SELECT id FROM email_accounts WHERE user_id = $1 AND enabled = true',
+        [sessionUserId(req)]
+      );
+      const userAccountIds = accountsResult.rows.map(r => r.id);
+      if (userAccountIds.length) {
+        const inbound = await query<{ email: string; name: string | null }>(`
+          SELECT email, name
+          FROM (
+            -- Fallback: senders not yet in contacts table, excluding bulk/robot
+            SELECT DISTINCT ON (from_email)
+              from_email AS email,
+              from_name  AS name,
+              date       AS last_sent,
+              is_bulk
+            FROM messages
+            WHERE account_id = ANY($3)
+              AND is_deleted = false
+              AND from_email IS NOT NULL AND from_email != ''
+              AND (from_email ILIKE $2 OR from_name ILIKE $2)
+              AND lower(from_email) NOT IN (
+                SELECT lower(primary_email) FROM contacts WHERE user_id = $1 AND primary_email IS NOT NULL
+              )
+              AND from_email !~* '^(noreply|no-reply|donotreply|mailer-daemon|notifications?|bounce[^@]*)@'
+            ORDER BY from_email, date DESC
+          ) latest
+          WHERE is_bulk IS NOT TRUE
+          ORDER BY last_sent DESC NULLS LAST
+          LIMIT $4
+        `, [sessionUserId(req), pattern, userAccountIds, 10 - rows.length]);
+        rows = rows.concat(inbound.rows);
+      }
+    }
+
+    res.json({ contacts: rows });
   } catch (err) {
     console.error('Contact suggest error:', err);
     res.status(500).json({ error: 'Failed to fetch contacts' });
