@@ -8,7 +8,7 @@
 //   DB_HOST=127.0.0.1 DB_PORT=55432 DB_NAME=<db> DB_USER=mailflow_test DB_PASSWORD=mailflow_test \
 //     npx vitest run src/services/nativeAccountService.integration.test.ts
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
 import { pool } from './db.js';
 import {
@@ -19,6 +19,8 @@ import {
   storeOAuthGrant,
   upsertProviderConnection,
 } from './providerAuthService.js';
+vi.mock('./providerSyncScheduler.js', () => ({ triggerProviderSyncPass: vi.fn() }));
+import { triggerProviderSyncPass } from './providerSyncScheduler.js';
 import { createNativeMailAccount } from './nativeAccountService.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
@@ -120,6 +122,7 @@ describeOrSkip('createNativeMailAccount (PostgreSQL)', () => {
   });
 
   beforeEach(async () => {
+    vi.mocked(triggerProviderSyncPass).mockClear();
     await autocommit(async client => {
       await client.query('DELETE FROM email_accounts WHERE user_id = ANY($1::uuid[])', [[USER_ID, OTHER_USER_ID]]);
       await client.query('DELETE FROM provider_connections WHERE user_id = ANY($1::uuid[])', [[USER_ID, OTHER_USER_ID]]);
@@ -264,6 +267,20 @@ describeOrSkip('createNativeMailAccount (PostgreSQL)', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.email_address).toBe('mail@gmail.test');
     expect(rows[0]?.provider_connection_id).toBe(mailConnection);
+  });
+
+  it('returns before the first mailbox sync and hands it to the scheduler', async () => {
+    const connectionId = await seedConnection({ provider: 'microsoft' });
+    const fetchImpl = vi.fn(async () => { throw new Error('the request must not call the provider'); });
+
+    const result = await createNativeMailAccount({ userId: USER_ID, provider: 'microsoft', connectionId, fetchImpl });
+
+    // The row exists and the response is immediate; discovery and the baseline belong to the
+    // scheduler, whose durable target is the native mailbox without a mail collection.
+    expect(result).toMatchObject({ status: 'created', discovered: false, folders: 0, sync: 'scheduled' });
+    expect(triggerProviderSyncPass).toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await accountsFor()).toHaveLength(1);
   });
 
   it('rolls back completely when the insert cannot complete', async () => {

@@ -146,6 +146,15 @@ describe('listProviderSyncTargets', () => {
     ]);
   });
 
+  it('keeps a native mailbox without a mail collection in the schedule even when another service has one', async () => {
+    // The cutover shape: a calendar collection already exists, so the connection is not a general
+    // discovery target, but the newly native mailbox still needs its first mail discovery.
+    mocks.query.mockResolvedValueOnce({ rows: [target({ features: ['calendar'], discovery: false, no_mail_collection: true, has_native_mail_account: true })] });
+    await expect(listProviderSyncTargets()).resolves.toEqual([
+      { userId: 'user-1', connectionId: 'connection-1', provider: 'google', features: ['calendar'], mailDiscovery: true, discovery: false },
+    ]);
+  });
+
   it('keeps a connection whose collections are all unusable out of the schedule', async () => {
     // A disabled collection, or one with no local link, is not a reason to re-run discovery: the user's choice
     // is what made it unusable.
@@ -438,7 +447,22 @@ describe('push hint mail dispatch', () => {
     })).resolves.toMatchObject({ ran: true });
 
     expect(mocks.syncGraphMailFolders).toHaveBeenCalled();
-    expect(mocks.syncGraphMailMessagesForAccount).toHaveBeenCalled();
+    expect(mocks.syncGraphMailMessagesForAccount).toHaveBeenCalledWith(expect.objectContaining({
+      folderScope: { maxFolders: 1 },
+    }));
+  });
+
+  it('scopes a hint that names a collection to exactly that collection', async () => {
+    mocks.syncGraphMailFolders.mockResolvedValueOnce([{ accountId: 'account-1' }]);
+    mocks.syncGraphMailMessagesForAccount.mockResolvedValueOnce({ messages: 1 });
+
+    await expect(runProviderSyncForHint({
+      userId: 'user-1', connectionId: 'connection-1', provider: 'microsoft', resourceType: 'mail', collectionId: 'collection-1',
+    })).resolves.toMatchObject({ ran: true });
+
+    expect(mocks.syncGraphMailMessagesForAccount).toHaveBeenCalledWith(expect.objectContaining({
+      folderScope: { collectionId: 'collection-1' },
+    }));
   });
 
   it('maps a Gmail mail push hint to the Gmail mail_label sync', async () => {
@@ -543,6 +567,19 @@ describe('mail is polled for both native providers', () => {
 
     await expect(runProviderSyncs()).resolves.toEqual({ connections: 1, ran: 1, failed: 0 });
     expect(mocks.syncGraphMailMessagesForAccount).toHaveBeenCalled();
+  });
+
+  it('discovers mail for a native mailbox even when another collection already exists', async () => {
+    mocks.query.mockResolvedValueOnce({ rows: [target({
+      provider: 'microsoft', features: ['calendar'], discovery: false, no_mail_collection: true, has_native_mail_account: true,
+    })] });
+    mocks.syncGraphCalendar.mockResolvedValueOnce({ collections: 1 });
+    mocks.syncGraphMailFolders.mockResolvedValueOnce([{ accountId: 'account-1' }]);
+    mocks.syncGraphMailMessagesForAccount.mockResolvedValueOnce({ messages: 1 });
+
+    await expect(runProviderSyncs()).resolves.toEqual({ connections: 1, ran: 2, failed: 0 });
+    expect(mocks.syncGraphMailFolders).toHaveBeenCalledOnce();
+    expect(mocks.syncGraphMailMessagesForAccount).toHaveBeenCalledOnce();
   });
 
   it('does not schedule a kind it does not know', async () => {

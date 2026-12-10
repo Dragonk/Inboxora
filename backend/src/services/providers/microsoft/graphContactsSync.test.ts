@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PoolClient } from 'pg';
 import { DEFAULT_GRAPH_CONTACTS_TARGET } from './graphContacts.js';
+import type { GraphContact } from './graphContacts.js';
 import { GraphApiError } from './graphApiClient.js';
-import { syncGraphContacts } from './graphContactsSync.js';
+import { applyGraphContactsPage, syncGraphContacts } from './graphContactsSync.js';
 
 const mocks = vi.hoisted(() => ({
   discover: vi.fn(),
@@ -78,5 +80,66 @@ describe('Graph contacts target isolation', () => {
     const result = await syncGraphContacts({ userId: 'user', connectionId: 'connection' });
     expect(mocks.fetchPage).toHaveBeenCalledExactlyOnceWith(expect.anything(), { defaultContacts: true, nextLink: null, deltaLink: null, top: 200 });
     expect(result).toMatchObject({ addressBookId: `book:${DEFAULT_GRAPH_CONTACTS_TARGET}`, incomplete: true, errors: [{ folderId: 'discovery', stage: 'discovery', code: 'UPSTREAM_UNAVAILABLE' }] });
+  });
+});
+
+describe('Graph contacts page ingest', () => {
+  const context = {
+    userId: 'user', connectionId: 'connection', addressBookId: 'book',
+    collectionId: 'collection', collectionRemoteId: 'remote',
+  };
+  const contact = (id: string): GraphContact => ({
+    id,
+    displayName: `Contact ${id}`,
+    givenName: 'Ada',
+    surname: 'Lovelace',
+    emailAddresses: [{ address: `${id}@contoso.test`, name: 'Ada' }],
+    companyName: 'Analytical Engines',
+  });
+
+  it('projects a whole page with four statements, independent of the number of contacts', async () => {
+    const contacts = Array.from({ length: 50 }, (_, index) => contact(`c${index}`));
+    const statements: string[] = [];
+    const client = {
+      query: async (sql: string) => {
+        statements.push(String(sql));
+        if (String(sql).includes('FROM remote_object_links')) return { rows: [], rowCount: 0 };
+        if (String(sql).startsWith('INSERT INTO contacts')) {
+          return { rows: contacts.map((entry, index) => ({ id: `id-${index}`, uid: `msgraph-${entry.id}` })), rowCount: contacts.length };
+        }
+        if (String(sql).includes('SELECT id, uid FROM contacts')) {
+          return { rows: contacts.map((entry, index) => ({ id: `id-${index}`, uid: `msgraph-${entry.id}` })), rowCount: contacts.length };
+        }
+        if (String(sql).includes('INSERT INTO remote_object_links')) return { rows: [], rowCount: contacts.length };
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const applied = await applyGraphContactsPage(client as unknown as PoolClient, context, contacts);
+
+    expect(applied).toMatchObject({ created: 50, updated: 0, deleted: 0, skipped: 0 });
+    // One link read, one contact upsert, one id read, one link upsert.
+    expect(statements).toHaveLength(4);
+    const upsert = statements.find(sql => sql.startsWith('INSERT INTO contacts')) ?? '';
+    // The multi-row VALUES is what makes the statement count independent of the page size.
+    expect((upsert.match(/\),\s*\(/g) ?? []).length).toBe(49);
+  });
+
+  it('retires a deleted contact and its link with two statements', async () => {
+    const statements: string[] = [];
+    const client = {
+      query: async (sql: string) => {
+        statements.push(String(sql));
+        if (String(sql).startsWith('UPDATE remote_object_links')) return { rows: [], rowCount: 1 };
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const applied = await applyGraphContactsPage(client as unknown as PoolClient, context, [{ id: 'gone', removed: { reason: 'deleted' } }]);
+
+    expect(applied).toMatchObject({ deleted: 1 });
+    expect(statements).toHaveLength(2);
+    expect(statements[0]).toContain('DELETE FROM contacts');
+    expect(statements[1]).toContain("status = 'deleted'");
   });
 });

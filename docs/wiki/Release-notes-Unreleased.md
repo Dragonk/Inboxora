@@ -46,6 +46,32 @@ text-only response carries `text`, `textOffset`, `maxCharacters`,
 - `backend/src/mcp/mailReadTools.test.ts` covers the bounded body request
   (`textOnly=1`), the single ownership check, permission refusal before any
   read, and an unknown total.
+## Microsoft Graph mail: bounded, background first sync
+
+Adding a Microsoft mailbox or migrating an IMAP account to Graph used to wait for the whole first folder discovery and mailbox baseline inside the HTTP request. The request now answers `202` as soon as the account row is committed. The scheduler picks the mailbox up on its own pass (a native mailbox without a mail collection is a durable target), discovers the folders and runs the baseline, and the interface follows it through the existing mail-state WebSocket events rather than a blocking request. If the provider fails, the account stays added and usable, the error is kept in `sync_states` (shown in the account's provider diagnostics) and the next pass retries it. The Add-account dialog polls the account's provider status for a bounded time to show progress.
+
+A Graph push notification no longer re-syncs every folder of the connection: it pulls folder discovery and then INBOX first (or the collection the hint names), leaving the rest to the periodic pass. Drains are single-flight, so a burst of notifications runs one drain with one follow-up pass instead of overlapping drains.
+
+Delayed removal verification now converts the whole claimed set in one `translateExchangeIds` call and reads the message locations in Graph `$batch` envelopes, up to 200 candidates per run (previously 10, with 3-4 sequential calls each). A candidate the provider confirms gone is retired in the same run.
+
+Contacts ingest projects fields directly from the Graph contact, reads the page's remote links in one query and writes contacts and links with set-based upserts instead of one SELECT/UPDATE/INSERT chain per contact. Mail folder snapshots are applied in lease-fenced chunks of 100 folders, and a folder rename re-homes its messages in bounded statements; a failed later chunk keeps the chunks already committed and does not advance the cursor. A message page publishes one mail-state event instead of two.
+
+### Known safe limitations
+
+- The first mailbox sync still takes as long as the mailbox is large; it is simply no longer tied to the request or to the browser tab. With `PROVIDER_SYNC_INTERVAL_MINUTES=0` the scheduler is disabled, so the immediate pass triggered after account creation is the only one and a restart would not retry it.
+- A push hint covers INBOX first by design. Changes in other folders are picked up by the next scheduled pass (default every two minutes) or by a hint that names their collection.
+- Removal candidates whose destination folder is unknown locally are deferred and retried with a widening delay rather than deleted; that is deliberate, since an unknown mapping is not proof of deletion.
+- Folder chunks commit independently. A run interrupted between chunks leaves the earlier chunks applied; the next run repeats them idempotently because the cursor only advances after the last chunk.
+- Contacts page writes are set-based per page; a page that fails rolls back as one transaction, so a single bad contact defers the whole page rather than a row.
+
+### Validation
+
+- `backend/src/services/providerSyncScheduler.test.ts`: a native mailbox with no mail collection is scheduled even beside a calendar collection, and a hint passes its collection/bounded folder scope.
+- `backend/src/services/providerSyncHintWorker.test.ts`: concurrent triggers run one drain plus at most one queued pass.
+- `backend/src/services/providers/microsoft/graphStableLocation.test.ts`: a whole batch converts once per direction and reads through one `$batch`.
+- `backend/src/services/providers/microsoft/graphContactsSync.test.ts`: a 50-contact page is four statements and a deletion is two.
+- `backend/src/services/providers/microsoft/graphMailSync.integration.test.ts`: 25 pending removals are verified with one conversion and two batches; a large folder snapshot commits chunk by chunk under an injected failure, keeps a rename correct, and the cursor does not advance.
+- `backend/src/services/nativeAccountService.integration.test.ts` and `providerMailCutover.integration.test.ts`: creation/cutover returns before any provider call, queues the scheduler pass, and a failed background discovery stays recorded without un-migrating the account.
 
 ## Attachment transfers stream with bounded memory
 
