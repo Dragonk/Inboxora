@@ -51,6 +51,47 @@ scopes. Apply migrations before rolling out this backend.
 - A thread that fails in a baseline is retried on the next run from the same
   page; the run reports `incomplete` and records its error code in the sync
   state rather than advancing the cursor.
+## Faster startup: route-split first load and pre-paint appearance
+
+The first screen no longer downloads the whole mail workspace. `MailApp` and
+`LoginPage` are lazy routes with a neutral fallback, so the signed-out screen
+loads only what it renders. The lock screen is deliberately kept in the entry
+chunk: it must render synchronously even offline or after a failed chunk fetch,
+and the workspace is replaced by it (never kept mounted underneath), with the
+lock transition staying a plain render rather than a `startTransition`.
+
+Startup also stops waiting on `/auth/preferences`: after `/auth/me` the shell
+renders and the preference request continues in the background, while accounts,
+unread counts and the scheduled queue fetch in parallel. Locally stored
+preferences are still applied immediately and the server response reconciles
+them; a failed preference request no longer signs the user out.
+
+A generated boot script (`public/appearance-boot.js`) applies the stored theme,
+font set and layout before the first stylesheet, so light-theme users no longer
+see the dark default flash. It is generated from the theme/font/layout modules by
+`npm run appearance:boot`, and a test fails when the committed file drifts.
+`App` still re-applies the settings once the server preferences arrive.
+
+GTD's admin settings and its headless runtime are now lazy references, so they
+leave the entry chunk; the runtime is requested only when the user has GTD
+activated.
+
+### Known safe limitations
+
+- The boot script is one small blocking request (about 5.6 KB gzip). It only
+  applies locally stored appearance; server preferences still reconcile after
+  the first request, as before.
+- The bundle budget covers the JavaScript preloaded by `index.html` (entry,
+  modulepreloads and the boot script), not CSS or fonts. It is a regression
+  guard, not a performance target.
+
+### Validation
+
+- `frontend`: `npx tsc --noEmit`, ESLint on the touched files, focused
+  `node --import tsx --test` runs, the full `npm test` suite and `npm run build`.
+- `node scripts/check-bundle-budget.mjs` passes on the measured build: 15
+  preloaded scripts, 615.3 KB raw, 191.5 KB gzip against a 210 KB budget
+  (27 scripts, 1,231 KB raw / 364.3 KB gzip before the change).
 
 ## Gmail history deltas resume in bounded pages
 

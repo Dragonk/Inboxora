@@ -326,6 +326,10 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      - name: Bundle budget
+        working-directory: frontend
+        run: node scripts/check-bundle-budget.mjs
+
       - name: Test
         working-directory: frontend
         run: npm test
