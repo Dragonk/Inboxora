@@ -18,7 +18,7 @@ import {
   upsertProviderConnection,
 } from '../../providerAuthService.js';
 import { acquireSyncLease, ensureSyncState } from '../../syncCoordinator.js';
-import { reconcileGraphMailVisibility, graphFolderIdForPath, syncGraphMailFolders, syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './graphMailSync.js';
+import { reconcileGraphMailVisibility, graphFolderIdForPath, listGraphFolderTargets, syncGraphMailFolders, syncGraphMailFoldersForAccount, syncGraphMailMessagesForAccount } from './graphMailSync.js';
 import { graphFlagIntent } from './graphMailMutations.js';
 import { persistConversationCopiesForRows, persistConversationCopyForRow } from '../../conversationRowIngest.js';
 
@@ -39,13 +39,18 @@ function json(body: unknown, status = 200): Response {
  * A single-page folder tree, served for every folder request in a run.
  *
  * The fixtures carry `wellKnownName` to say which folder plays which role, but v1.0 does not return that
- * property (GRAPH-01) — the adapter resolves each role from `GET /me/mailFolders/{alias}` instead. The fake
- * therefore answers those alias requests from the fixture and serves the positional pages only for the listing
- * and `childFolders` calls.
+ * property (GRAPH-01) — the adapter resolves each role from `GET /me/mailFolders/{alias}` inside one JSON
+ * `$batch` instead. The fake therefore answers the batch from the fixture and serves the positional pages to
+ * the tree walk. The first delta round is the complete folder list; later rounds are derived from the same
+ * fixtures unless a case passes explicit `delta` pages (needed to express a provider-side deletion).
  */
-function fakeFolders(pages: Array<unknown | (() => Response)>): { fetchImpl: typeof fetch; urls: string[] } {
+function fakeFolders(
+  pages: Array<unknown | (() => Response)>,
+  options: { delta?: Array<unknown | (() => Response)> } = {},
+): { fetchImpl: typeof fetch; urls: string[] } {
   const urls: string[] = [];
   let index = 0;
+  let deltaIndex = 0;
   const aliasIds = new Map<string, string>();
   const collect = (value: unknown) => {
     if (!value || typeof value !== 'object') return;
@@ -57,9 +62,36 @@ function fakeFolders(pages: Array<unknown | (() => Response)>): { fetchImpl: typ
     const value = (page as { value?: unknown[] }).value;
     if (Array.isArray(value)) value.forEach(collect);
   }
-  const fetchImpl = async (url: string): Promise<Response> => {
+  const listedFolders = () => pages
+    .filter((page): page is { value: unknown[] } => typeof page !== 'function' && Array.isArray((page as { value?: unknown[] })?.value))
+    .flatMap(page => page.value);
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
     urls.push(String(url));
-    const path = new URL(String(url)).pathname;
+    const target = String(url);
+    const path = new URL(target).pathname;
+    if (path.endsWith('/$batch')) {
+      const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+      return json({
+        responses: requests.map(request => {
+          const alias = /\/me\/mailFolders\/([^/?]+)/.exec(request.url)?.[1]?.toLowerCase() ?? '';
+          const id = aliasIds.get(alias);
+          return id
+            ? { id: request.id, status: 200, body: { id } }
+            : { id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'not found' } } };
+        }),
+      });
+    }
+    if (path.endsWith('/me/mailFolders/delta')) {
+      if (options.delta?.length) {
+        const page = options.delta[Math.min(deltaIndex, options.delta.length - 1)];
+        deltaIndex += 1;
+        return typeof page === 'function' ? page() : json(page);
+      }
+      return json({
+        value: listedFolders(),
+        '@odata.deltaLink': `https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=${deltaIndex++}`,
+      });
+    }
     const aliasMatch = /\/me\/mailFolders\/([^/]+)$/.exec(path);
     if (aliasMatch && !path.endsWith('/childFolders')) {
       const id = aliasIds.get(decodeURIComponent(aliasMatch[1]).toLowerCase());
@@ -169,7 +201,9 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
     const results = await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: provider.fetchImpl });
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ accountId: ACCOUNT_ID, folders: 4, created: 4, updated: 0, renamed: 0 });
-    expect(provider.urls[0]).toContain('/me/mailFolders');
+    // One `$batch` resolves the well-known roles; the folder delta follows.
+    expect(provider.urls[0]).toContain('/$batch');
+    expect(provider.urls[1]).toContain('/me/mailFolders/delta');
 
     // The well-known folders keep the canonical local paths the rest of the
     // application compares against; the ordinary ones derive a nested path.
@@ -199,8 +233,10 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
     await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([TREE, CHILDREN, WORK_CHILDREN]).fetchImpl });
     const first = await storedFolders();
 
+    // The delta reports the same folders with the same names and parents: no structural change, so the
+    // tree is not walked and no link is rewritten.
     const second = await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([TREE, CHILDREN, WORK_CHILDREN]).fetchImpl });
-    expect(second[0]).toMatchObject({ created: 0, updated: 4 });
+    expect(second[0]).toMatchObject({ created: 0, updated: 0, renamed: 0 });
     expect(await storedFolders()).toEqual(first);
   });
 
@@ -217,9 +253,15 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
       { remote_id: 'graph-sent', enabled: true },
     ]);
 
-    // The provider no longer has Sent Items.
+    // The provider no longer has Sent Items: the delta reports it as removed, which is a structural
+    // change, so the authoritative tree is read and the vanished link is retracted.
     const reduced = { value: [FLAT_TREE.value[0]] };
-    const result = await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([reduced]).fetchImpl });
+    const result = await syncGraphMailFolders({
+      userId: USER_ID, connectionId, config: CONFIG,
+      fetchImpl: fakeFolders([reduced], {
+        delta: [{ value: [{ id: 'graph-sent', '@removed': { reason: 'deleted' } }], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=removed' }],
+      }).fetchImpl,
+    });
     expect(result[0]).toMatchObject({ retracted: 1 });
 
     const after = await autocommit(client => client.query<{ remote_id: string; enabled: boolean }>(
@@ -230,6 +272,55 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
       { remote_id: 'graph-inbox', enabled: true },
       { remote_id: 'graph-sent', enabled: false },
     ]);
+  });
+
+  it('reads the folder delta without walking the tree when nothing structural changed', async () => {
+    const connectionId = await seedConnection();
+    await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([TREE, CHILDREN, WORK_CHILDREN]).fetchImpl });
+
+    // A delta that only refreshes a counter: no tree request may be made.
+    const provider = fakeFolders([TREE], {
+      delta: [{
+        value: [{ id: 'graph-inbox', displayName: 'Inbox', wellKnownName: 'inbox', totalItemCount: 9, unreadItemCount: 3 }],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=counts',
+      }],
+    });
+    const result = await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: provider.fetchImpl });
+    expect(result[0]).toMatchObject({ created: 0, updated: 0, renamed: 0 });
+    // Exactly one folder request besides the role-map batch: the delta. No tree walk.
+    expect(provider.urls.filter(url => !url.endsWith('/$batch'))).toEqual([expect.stringContaining('/mailFolders/delta')]);
+    const counts = await autocommit(client => client.query<{ total_count: number; unread_count: number }>(
+      "SELECT total_count, unread_count FROM folders WHERE account_id = $1 AND path = 'INBOX'", [ACCOUNT_ID],
+    ));
+    expect(counts.rows[0]).toEqual({ total_count: 9, unread_count: 3 });
+  });
+
+  it('resolves the well-known folder ids once for the whole connection', async () => {
+    const connectionId = await seedConnection();
+    // A second mailbox under the same connection: the role map belongs to the connection, not the account.
+    await autocommit(client => client.query(
+      `INSERT INTO email_accounts (id, user_id, name, email_address, protocol, imap_host, mail_transport, provider_connection_id)
+       VALUES ($1, $2, 'Second', 'second@contoso.test', 'imap', 'outlook.office365.com', 'microsoft_graph', $3)
+       ON CONFLICT (id) DO NOTHING`,
+      [COMPARE_ACCOUNT_ID, USER_ID, connectionId],
+    ));
+    const provider = fakeFolders([TREE, CHILDREN, WORK_CHILDREN]);
+    await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: provider.fetchImpl });
+    // One JSON `$batch` for the role map, whatever the number of accounts.
+    expect(provider.urls.filter(url => url.endsWith('/$batch'))).toHaveLength(1);
+  });
+
+  it('syncs INBOX first, whatever the provider id order', async () => {
+    const connectionId = await seedConnection();
+    const tree = {
+      value: [
+        { id: 'aaa-archive', displayName: 'Archive', wellKnownName: 'archive', childFolderCount: 0 },
+        { id: 'zzz-inbox', displayName: 'Inbox', wellKnownName: 'inbox', childFolderCount: 0 },
+      ],
+    };
+    await syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: fakeFolders([tree]).fetchImpl });
+    const targets = await inTransaction(client => listGraphFolderTargets(client, { connectionId, accountId: ACCOUNT_ID }));
+    expect(targets.map(target => target.folderPath)).toEqual(['INBOX', 'Archive']);
   });
 
   it('moves a renamed folder and its messages instead of orphaning them', async () => {
@@ -279,7 +370,7 @@ describeOrSkip('Microsoft Graph mail folder discovery (PostgreSQL)', () => {
     const connectionId = await seedConnection();
     // A 403 rather than a 401: `graphGet` retries a 401 once through the token
     // service, which is a different path and not the one under test here.
-    const forbidden = fakeFolders([() => json({ error: { code: 'ErrorAccessDenied', message: 'no mailbox' } }, 403)]);
+    const forbidden = fakeFolders([], { delta: [() => json({ error: { code: 'ErrorAccessDenied', message: 'no mailbox' } }, 403)] });
 
     await expect(syncGraphMailFolders({ userId: USER_ID, connectionId, config: CONFIG, fetchImpl: forbidden.fetchImpl }))
       .rejects.toMatchObject({ code: 'INSUFFICIENT_SCOPES' });

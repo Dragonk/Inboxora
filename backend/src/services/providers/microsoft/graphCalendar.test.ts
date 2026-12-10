@@ -190,45 +190,109 @@ describe('Graph calendar permissions and colour', () => {
 });
 
 describe('the Graph event delta page', () => {
-  it('reads the delta from an explicitly selected contract version, and expands the reduced beta form', async () => {
+  const jsonResponse = (body: unknown, status = 200): Response => ({
+    ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body,
+  } as Response);
+  const deltaPage = (events: GraphEvent[], deltaLink = 'https://graph.microsoft.com/beta/me/calendars/cal-1/events/delta?$deltatoken=def') => ({
+    value: events.map(event => ({ id: event.id })), '@odata.deltaLink': deltaLink,
+  });
+  const batchRequests = (init?: RequestInit) =>
+    (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+
+  it('reads the delta from an explicitly selected contract version, and expands the reduced beta form in one batch', async () => {
     // GRAPH-02: the per-calendar delta's documented home is beta, while the stable version is what this projection
-    // has always used. The choice is the operator's, and the beta form answers a reduced resource, so each changed
-    // event is read back in full — which is asserted here rather than assumed.
+    // has always used. The beta form answers a reduced resource, so each changed event is read back in full through
+    // one JSON `$batch` instead of one sequential GET per event.
     const calls: string[] = [];
-    const fetchImpl = (async (url: string) => {
+    const batches: Array<Array<{ id: string; url: string }>> = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
       calls.push(String(url));
       if (String(url).includes('/events/delta')) {
-        return {
-          ok: true, status: 200, headers: new Headers(),
-          json: async () => ({
-            // The item-delta shape: identity and bounds only.
-            value: [{ id: 'AAMkAD-evt-1', type: 'seriesMaster', start: { dateTime: '2026-09-01T09:00:00.0000000' } }],
-            '@odata.deltaLink': 'https://graph.microsoft.com/beta/me/calendars/cal-1/events/delta?$deltatoken=def',
-          }),
-        } as Response;
+        return jsonResponse(deltaPage([timed()]));
       }
-      // The single-event read is the stable resource, and carries what the projection needs.
-      return { ok: true, status: 200, headers: new Headers(), json: async () => timed() } as Response;
+      if (String(url).endsWith('/$batch')) {
+        const requests = batchRequests(init);
+        batches.push(requests);
+        return jsonResponse({ responses: requests.map(request => ({ id: request.id, status: 200, body: timed() })) });
+      }
+      throw new Error(`Unexpected request: ${url}`);
     }) as unknown as typeof fetch;
 
     process.env.GRAPH_CALENDAR_DELTA_VERSION = 'beta';
     try {
       const page = await fetchGraphCalendarEventsPage({ ...api, fetchImpl }, 'cal-1');
       expect(calls[0]).toContain('https://graph.microsoft.com/beta/me/calendars/cal-1/events/delta');
-      // The expansion is what makes the reduced answer usable, and it goes to the stable resource.
-      expect(calls[1]).toContain('https://graph.microsoft.com/v1.0/me/calendars/cal-1/events/AAMkAD-evt-1');
+      // The expansion is what makes the reduced answer usable, and it goes to the stable resource in one batch.
+      expect(calls.filter(call => call.endsWith('/$batch'))).toHaveLength(1);
+      expect(batches[0]).toHaveLength(1);
+      expect(batches[0]![0]!.url).toContain('/me/calendars/cal-1/events/AAMkAD-evt-1');
+      expect(batches[0]![0]!.url).toContain('%24select=');
       expect(page.events[0]).toMatchObject({ id: 'AAMkAD-evt-1', subject: timed().subject });
       expect(page.deltaLink).toContain('$deltatoken=def');
     } finally {
       delete process.env.GRAPH_CALENDAR_DELTA_VERSION;
     }
+  });
 
-    // The default uses the documented beta item-delta contract and expands its reduced event.
-    calls.length = 0;
-    const stable = await fetchGraphCalendarEventsPage({ ...api, fetchImpl }, 'cal-1');
-    expect(calls[0]).toContain('https://graph.microsoft.com/beta/me/calendars/cal-1/events/delta');
-    expect(calls[1]).toContain('https://graph.microsoft.com/v1.0/me/calendars/cal-1/events/AAMkAD-evt-1');
-    expect(stable.events[0]).toMatchObject({ id: 'AAMkAD-evt-1', subject: timed().subject });
+  it('expands a page larger than the batch limit in order, preserving every event and its identity', async () => {
+    const events = Array.from({ length: 25 }, (_, index) => timed({ id: `evt-${index}`, subject: `Event ${index}` }));
+    const batches: number[] = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/events/delta')) return jsonResponse(deltaPage(events));
+      if (String(url).endsWith('/$batch')) {
+        const requests = batchRequests(init);
+        batches.push(requests.length);
+        return jsonResponse({
+          responses: requests.map(request => {
+            const id = decodeURIComponent(request.url.split('/events/')[1]!.split('?')[0]!);
+            const event = events.find(candidate => candidate.id === id)!;
+            return { id: request.id, status: 200, body: event };
+          }),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const page = await fetchGraphCalendarEventsPage({ ...api, fetchImpl }, 'cal-1');
+    // 20 + 5: the documented per-batch ceiling, never exceeded.
+    expect(batches).toEqual([20, 5]);
+    expect(page.events.map(event => event.id)).toEqual(events.map(event => event.id));
+    expect(page.events.map(event => event.subject)).toEqual(events.map(event => event.subject));
+  });
+
+  it('isolates a failed sub-request: a 404 becomes the tombstone, any other status fails the page', async () => {
+    const events = [timed({ id: 'evt-gone' }), timed({ id: 'evt-throttled' }), timed({ id: 'evt-ok' })];
+    const withStatuses = (statuses: Record<string, number>) => (async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/events/delta')) return jsonResponse(deltaPage(events));
+      if (String(url).endsWith('/$batch')) {
+        const requests = batchRequests(init);
+        return jsonResponse({
+          responses: requests.map(request => {
+            const id = decodeURIComponent(request.url.split('/events/')[1]!.split('?')[0]!);
+            const status = statuses[id] ?? 200;
+            return {
+              id: request.id,
+              status,
+              ...(status === 200 ? { body: events.find(event => event.id === id) } : { body: { error: { code: 'ItemNotFound', message: 'gone' } } }),
+            };
+          }),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }) as unknown as typeof fetch;
+
+    // A 404 is a gone event, not a page-wide failure: the projection deletes the tombstone and the rest of the
+    // page is still read.
+    const page = await fetchGraphCalendarEventsPage({ ...api, fetchImpl: withStatuses({ 'evt-gone': 404 }) }, 'cal-1');
+    expect(page.events).toEqual([
+      { id: 'evt-gone', '@removed': { reason: 'deleted' } },
+      events[1], events[2],
+    ]);
+
+    // A throttled sub-request keeps its typed error (and its retry hint), so the caller cannot advance the
+    // cursor past an event it did not read. It is not mistaken for an expired delta token.
+    await expect(fetchGraphCalendarEventsPage({ ...api, fetchImpl: withStatuses({ 'evt-throttled': 429 }) }, 'cal-1'))
+      .rejects.toMatchObject({ code: 'RATE_LIMITED', retryable: true, status: 429 });
   });
 
   it('fails closed for an explicit v1.0 item-delta override before any HTTP request', async () => {
@@ -244,21 +308,25 @@ describe('the Graph event delta page', () => {
   });
 
   it('does not convert a failed beta event expansion into a deletion tombstone', async () => {
-    const fetchImpl = vi.fn(async (url: string) => {
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
       if (String(url).includes('/events/delta')) {
-        return {
-          ok: true, status: 200, headers: new Headers(),
-          json: async () => ({ value: [{ id: 'AAMkAD-evt-1', type: 'seriesMaster' }] }),
-        } as Response;
+        return jsonResponse({ value: [{ id: 'AAMkAD-evt-1', type: 'seriesMaster' }] });
       }
-      return {
-        ok: false, status: 429, headers: new Headers({ 'retry-after': '10' }),
-        json: async () => ({ error: { code: 'TooManyRequests', message: 'throttled' } }),
-      } as Response;
+      if (String(url).endsWith('/$batch')) {
+        const requests = batchRequests(init);
+        return jsonResponse({
+          responses: requests.map(request => ({
+            id: request.id, status: 429, headers: { 'retry-after': '10' },
+            body: { error: { code: 'TooManyRequests', message: 'throttled' } },
+          })),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
     }) as unknown as typeof fetch;
 
     await expect(fetchGraphCalendarEventsPage({ ...api, fetchImpl }, 'cal-1'))
       .rejects.toMatchObject({ code: 'RATE_LIMITED', retryable: true });
+    // The delta read and exactly one batch: no per-event fallback requests.
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });

@@ -16,6 +16,7 @@ vi.mock('./graphContacts.js', async importOriginal => ({
 }));
 vi.mock('../../db.js', () => ({
   withTransaction: async (run: (client: { query: typeof mocks.query }) => unknown) => run({ query: mocks.query }),
+  query: mocks.query,
 }));
 vi.mock('../../providerTokenService.js', () => ({ readGrantForUser: async () => null }));
 vi.mock('../../syncCoordinator.js', () => ({
@@ -34,6 +35,7 @@ vi.mock('../../syncCoordinator.js', () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.query.mockImplementation(async (sql: string, params: unknown[]) => {
+    if (sql.startsWith('SELECT clock_timestamp()')) return { rows: [{ now: new Date('2026-12-10T00:00:00Z') }] };
     if (sql.startsWith('SELECT pc.provider,og.current_scopes')) return { rows: [{ provider: 'microsoft', current_scopes: ['Contacts.ReadWrite'] }] };
     if (sql.startsWith('SELECT id FROM provider_connections')) return { rows: [{ id: 'connection' }] };
     if (sql.startsWith('SELECT id, local_address_book_id')) {

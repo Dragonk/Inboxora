@@ -65,9 +65,33 @@ function fakeFolders(pages: Array<unknown | (() => Response)>): { fetchImpl: typ
     const value = (page as { value?: unknown[] }).value;
     if (Array.isArray(value)) value.forEach(collect);
   }
-  const fetchImpl = async (url: string): Promise<Response> => {
+  const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
     urls.push(String(url));
-    const path = new URL(String(url)).pathname;
+    const target = String(url);
+    const path = new URL(target).pathname;
+    if (path.endsWith('/$batch')) {
+      const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+      return json({
+        responses: requests.map(request => {
+          const alias = /\/me\/mailFolders\/([^/?]+)/.exec(request.url)?.[1]?.toLowerCase() ?? '';
+          const id = aliasIds.get(alias);
+          return id
+            ? { id: request.id, status: 200, body: { id } }
+            : { id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound' } } };
+        }),
+      });
+    }
+    if (path.endsWith('/me/mailFolders/delta')) {
+      // A case that models a provider error as its first positional answer is answered here: the delta
+      // is the first folder request now, before any tree walk.
+      if (typeof pages[0] === 'function') return (pages[0] as () => Response)();
+      return json({
+        value: pages
+          .filter((page): page is { value: unknown[] } => typeof page !== 'function' && Array.isArray((page as { value?: unknown[] })?.value))
+          .flatMap(page => page.value),
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=cutover',
+      });
+    }
     const aliasMatch = /\/me\/mailFolders\/([^/]+)$/.exec(path);
     if (aliasMatch && !path.endsWith('/childFolders')) {
       const id = aliasIds.get(decodeURIComponent(aliasMatch[1]).toLowerCase());
@@ -476,7 +500,9 @@ describeOrSkip('cutOverMicrosoftMailAccount (PostgreSQL)', () => {
     if (result.status !== 'migrated') return;
     expect(result.foldersDiscovered).toBe(true);
     expect(result.folders).toBe(3);
-    expect(provider.urls[0]).toContain('/me/mailFolders');
+    // One `$batch` for the well-known roles, then the folder delta.
+    expect(provider.urls[0]).toContain('/$batch');
+    expect(provider.urls[1]).toContain('/me/mailFolders/delta');
 
     // The folders are local and linked to their Graph ids, which is what the message sync needs.
     const folders = await autocommit(client => client.query<{ path: string }>(

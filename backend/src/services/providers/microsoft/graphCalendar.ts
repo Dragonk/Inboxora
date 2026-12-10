@@ -1,4 +1,4 @@
-import { GRAPH_API_BASE, GRAPH_BETA_API_BASE, GraphApiError, graphDelete, graphGet, graphPatch, graphPost, graphUrl, graphGetWithHeaders } from './graphApiClient.js';
+import { GRAPH_API_BASE, GRAPH_BETA_API_BASE, GraphApiError, classifyGraphError, graphBatch, graphDelete, graphGet, graphPatch, graphPost, graphUrl, graphGetWithHeaders, GRAPH_BATCH_MAX_REQUESTS } from './graphApiClient.js';
 import type { GraphApiOptions } from './graphApiClient.js';
 import { buildVTimezone, isValidTimeZone } from '../../../utils/icalTimezone.js';
 import {
@@ -263,18 +263,63 @@ export async function fetchGraphCalendarEventsPage(api: GraphApiOptions, calenda
  * Read each changed event in full, because the item-delta form answers only its identity and its bounds.
  *
  * The expansion uses the stable `v1.0` resource — the event's own representation is not version-specific, and the
- * write paths are pinned there — one request per changed event, which is the cost of using the item form. An event
- * that has gone in the meantime becomes the tombstone it already is: the projection deletes it either way.
+ * write paths are pinned there. It is sent as Graph JSON `$batch` sub-requests (at most 20 per call), so a page of
+ * changed events costs one round trip per twenty events instead of one per event; the sub-responses are matched
+ * back by id, so the page's own order is preserved.
+ *
+ * Per-item outcomes are kept isolated:
+ *  - a `2xx` must answer the same event identity it was asked for, or the read is treated as malformed;
+ *  - a `404`/`410` means the event is gone between the delta and the expansion. It becomes the tombstone the
+ *    projection already knows how to delete, never a page-wide failure, and never a delta-cursor reset: a
+ *    sub-request's `410` is not an expired sync cursor;
+ *  - anything else (throttling, auth, server error) is raised as the provider error it is, so the sync cursor
+ *    cannot advance past an event that was not read. The error names the event, and the batch's other
+ *    sub-responses are discarded with it, because applying a partial page under an advanced cursor is how an
+ *    event is silently lost.
  */
 async function expandGraphCalendarEvents(api: GraphApiOptions, calendarId: string, events: readonly GraphEvent[]): Promise<GraphEvent[]> {
-  const expanded: GraphEvent[] = [];
-  for (const event of events) {
-    if (event['@removed']) { expanded.push(event); continue; }
-    // A failed expansion is an incomplete read, never evidence that Graph deleted the event.
-    // Propagating the typed provider error prevents the sync cursor from advancing past it.
-    const full = await fetchGraphEvent(api, calendarId, event.id as string);
-    if (!full) throw new Error(`Graph event expansion returned no event for ${event.id}`);
-    expanded.push(full);
+  const expanded: GraphEvent[] = [...events];
+  const positions = events.flatMap((event, index) => event['@removed'] ? [] : [index]);
+  for (let offset = 0; offset < positions.length; offset += GRAPH_BATCH_MAX_REQUESTS) {
+    const chunk = positions.slice(offset, offset + GRAPH_BATCH_MAX_REQUESTS);
+    const responses = await graphBatch(api, chunk.map((position, index) => {
+      const event = events[position]!;
+      const path = `${GRAPH_CALENDAR_PATH}/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(event.id as string)}`;
+      return {
+        id: String(index),
+        method: 'GET' as const,
+        url: `${path}?${new URLSearchParams({ $select: GRAPH_EVENT_SELECT }).toString()}`,
+      };
+    }));
+    for (const [index, response] of responses.entries()) {
+      const position = chunk[index]!;
+      const event = events[position]!;
+      if (response.status >= 200 && response.status < 300) {
+        const full = response.body as GraphEvent | null | undefined;
+        if (!full || typeof full.id !== 'string' || full.id !== event.id) {
+          throw new GraphApiError({
+            code: 'INTERNAL_ERROR',
+            status: 502,
+            message: `Graph event expansion returned no event for ${event.id}`,
+          });
+        }
+        expanded[position] = full;
+        continue;
+      }
+      if (response.status === 404 || response.status === 410) {
+        expanded[position] = { id: event.id as string, '@removed': { reason: 'deleted' } };
+        continue;
+      }
+      const classified = classifyGraphError(response.status, response.body, new Headers(response.headers ?? {}));
+      throw new GraphApiError({
+        code: classified.code,
+        message: `Graph event expansion failed for ${event.id}: ${classified.message}`,
+        status: classified.status,
+        retryable: classified.retryable,
+        ...(classified.retryAfterSeconds !== undefined ? { retryAfterSeconds: classified.retryAfterSeconds } : {}),
+        ...(classified.providerReason !== undefined ? { providerReason: classified.providerReason } : {}),
+      });
+    }
   }
   return expanded;
 }

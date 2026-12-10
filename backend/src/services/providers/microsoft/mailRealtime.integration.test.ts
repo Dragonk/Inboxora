@@ -35,8 +35,22 @@ function message(id: string, subject = 'PR14 committed mail') {
     from: { emailAddress: { address: 'sender@example.test' } }, isRead: false, hasAttachments: false };
 }
 function provider(messages: unknown[]): typeof fetch {
-  return (async (input: string | URL | Request) => {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.endsWith('/$batch')) {
+      const requests = (JSON.parse(String(init?.body)) as { requests: Array<{ id: string; url: string }> }).requests;
+      return response({
+        responses: requests.map(request => /\/me\/mailFolders\/inbox/.test(request.url)
+          ? { id: request.id, status: 200, body: { id: 'graph-inbox' } }
+          : { id: request.id, status: 404, body: { error: { code: 'ErrorItemNotFound' } } }),
+      });
+    }
+    if (url.pathname.endsWith('/mailFolders/delta')) {
+      return response({
+        value: [{ id: 'graph-inbox', displayName: 'Inbox', childFolderCount: 0 }],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/delta?$deltatoken=realtime',
+      });
+    }
     if (url.pathname.endsWith('/messages/delta')) return response({ value: messages, '@odata.deltaLink': DELTA });
     if (url.pathname.includes('/me/messages/')) return response(message(decodeURIComponent(url.pathname.split('/').at(-1)!)));
     if (url.pathname.endsWith('/childFolders')) return response({ value: [] });
