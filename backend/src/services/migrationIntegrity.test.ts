@@ -676,3 +676,15 @@ describe('migration integrity', () => {
     // A job table only: the migration must not touch mail rows.
     expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM|DROP\s+/i);
   });
+  it('adds the unresolved-cid body marker after the current chain without rewriting rows', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files.indexOf('0189_message_body_cid_marker.sql')).toBeGreaterThan(files.indexOf('0186_mail_folder_empty_jobs.sql'));
+    const sql = readFileSync(join(process.cwd(), 'migrations/0189_message_body_cid_marker.sql'), 'utf8');
+    // Nullable column: old rows stay valid and the default is "not marked".
+    expect(sql).toContain('ADD COLUMN IF NOT EXISTS body_cid_unresolved_at TIMESTAMPTZ');
+    // The existing cache trigger keeps its behaviour and clears the stale marker.
+    expect(sql).toContain('CREATE OR REPLACE FUNCTION track_message_body_cache()');
+    expect(sql).toContain('NEW.body_cache_refreshed_at := clock_timestamp()');
+    expect(sql).toContain('NEW.body_cid_unresolved_at := NULL');
+    expect(sql).not.toMatch(/UPDATE\s+messages|DELETE\s+FROM|DROP\s+/i);
+  });

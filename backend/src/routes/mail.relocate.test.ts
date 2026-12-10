@@ -37,6 +37,11 @@ describe('relocate reinsert column lists', () => {
     }
   });
 
+  it('carries the unresolved-cid marker so a relocate does not revive a provider refetch loop', () => {
+    expect(insertCols).toContain('body_cid_unresolved_at');
+    expect(selectCols).toContain('d.body_cid_unresolved_at');
+  });
+
   it('carries the columns that previously went stale (migrations 0037/0044/0050)', () => {
     for (const col of ['delivery_addresses', 'plugin_annotations', 'sender_name', 'sender_email']) {
       expect(insertCols).toContain(col);
