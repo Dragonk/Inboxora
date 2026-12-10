@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.8](wiki/Release-notes-4.4.8.md). Older release notes are collected in
+[Release notes 4.4.9](wiki/Release-notes-4.4.9.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -18,7 +18,7 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
-## [Unreleased]
+## [4.4.9] - 2026-12-10
 
 ### Changed
 - Long-tail render and query costs (performance audit J13, J17, J19, G17, G18, L13, L14): the 344 KB render-blocking font catalog is split into one stylesheet per family (64 files) that the pre-paint boot script loads only for the active font set, preloading that set's latin regular faces (chrome's JetBrains Mono stays always loaded); every stylesheet URL carries a content hash so the immutable `/fonts/` cache still sees catalog updates. Production builds alias `react-router`/`react-router/dom` to their production entries, dropping React Router's development warnings (measured entry chunk 143,813 -> 142,516 bytes). Calendar resource grouping parses a document's VTIMEZONE once and shares its jCal data across event groups, and ICS line folding is one pass with a running UTF-8 octet count instead of re-measuring every accumulated chunk. `GET /api/accounts` reads all GTD plugin configs in one query instead of one per account, and `GET /api/accounts/:id/folders` lists folders in one ownership-joined query (no ETag: `folders.updated_at` is not bumped by unread/total counter updates).
