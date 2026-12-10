@@ -123,6 +123,62 @@ terminal, unleased rows. The storage-maintenance PostgreSQL integration test
 inserts terminal, `outcome_unknown`, leased and pending rows and asserts that
 only the old terminal ones are removed. The full chain was applied to a fresh
 PostgreSQL 16 database and every new index was verified valid.
+## Contact list paging, address-book counts and contact lookup indexes
+
+`GET /api/contacts` no longer runs an exact `COUNT(*)` over the filtered set on
+every page. The list query fetches one row beyond the page and returns
+`hasMore`; the exact `total` is computed only for the first page. The web client
+keeps the last known total and follows `hasMore` for infinite scroll, so later
+pages omit `total` from the response. A consumer must keep the previous value
+rather than treating the absence as zero.
+
+The address-book list (`GET /api/contacts/address-books`) counts each book with
+a covering index instead of aggregating every contact of every book through a
+`LEFT JOIN`. Counts remain exact after contact creation, deletion and moves
+between books because the count is still read from the contacts table.
+
+Migration `0183_contact_list_and_lookup_indexes.sql` adds three indexes
+(additive only, `-- no-transaction`, every index
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`): a composite index matching the
+contact list order (`user_id`, `is_auto`, `send_count DESC`, normalized name,
+`id`), a covering index for the per-book counts, and an expression index for
+the provider-write duplicate lookup that compares `lower(primary_email)` inside
+one address book.
+
+### Upgrade and rollout
+
+Migration order: `0183` must run after `0182_worker_backlog_indexes.sql`. The
+audit named `0182` for the contact list index, but that number was already used
+on `main`. Apply the migration before restarting the backend (the API works
+without the indexes, but the list keeps sorting without them). Each
+`CONCURRENTLY` build scans its table twice without blocking contact sync,
+imports or writes, so expect background I/O and temporary disk for the index
+files rather than downtime. An interrupted build can leave an `INVALID` index
+that `IF NOT EXISTS` will not replace; repair it with a follow-up migration that
+drops and rebuilds the index (the `0175` precedent). No row is rewritten and no
+existing index is dropped, so there is nothing to backfill or roll back beyond
+dropping the new indexes.
+
+### Known safe limitations
+
+- `total` is absent on contact pages after the first; the web client retains it.
+  A client that needs an exact count can request the first page again.
+- The per-book count still visits one index entry per contact in that book. It
+  avoids the heap and the cross-book aggregate, but it is not a constant-time
+  maintained counter.
+
+### Validation
+
+The migration-integrity suite pins the `-- no-transaction` marker and every
+index statement. Route tests cover the limit+1 boundary, `hasMore` and the
+absence of the `COUNT(*)` on later pages. The address-book presentation
+PostgreSQL test covers counts after insert, delete and move between books, and
+an index integration test applies the real migration DDL and asserts the
+planner chooses the list-order index (without a sort), the index-only per-book
+count and the expression index for the `lower(primary_email)` lookup. On a
+200,000-contact PostgreSQL 16 dataset the ordered first page dropped from
+~45 ms to ~0.1 ms, the duplicate lookup from ~19 ms to ~0.06 ms and the
+address-book count from ~52 ms to ~12 ms.
 ## Gmail baseline dedupe
 
 A Gmail baseline re-fetched the same thread once for every folder-bearing label
@@ -1125,3 +1181,47 @@ wrapping each message separately.
   (`mail.mixedBulkTrash`, `mail.graphLegacyIdentity`, `mail.cacheAccess`,
   `graphMailContinuity`, `gmailMailMutations`, `providerMutationService`) and
   typecheck/lint pass.
+## Virtualized mail list
+
+The mail list rendered every loaded row. Infinite scroll keeps appending
+pages, so a long session could hold thousands of rows and more than a hundred
+thousand DOM nodes, and each new page made rendering and scrolling slower. The
+list now virtualizes its rows over the existing single scroll container: only
+the rows around the viewport (plus a small overscan) are mounted, and the
+wrapper keeps the full scroll height. The dependency is `@tanstack/react-virtual`.
+
+Thread rows, expanded thread children and flat message rows are all rendered
+inside one virtual item per thread or message, so their shapes are unchanged.
+Rows keep a stable identity key (the thread id in threaded view, the physical
+message id in the flat list and search results) and report their measured
+height, so expanded conversations and optional snippets do not overlap or
+leave gaps. Selection and shift-range, selection mode and the bulk toolbar,
+swipe actions, long-press, context menu, hover quick actions, thread
+expand/collapse, infinite-scroll loading, pull-to-refresh, the FAB and
+scroll-top state, search results and the empty/loading states are unchanged.
+Scroll-to-selected now asks the virtualizer for the row's index first and
+queries/focuses the row after it is mounted, so arrow-key navigation to an
+offscreen row still works.
+
+### Impact
+
+- No store, API or backend change. The rows are the same rows with the same
+  props and handlers; only the mounted subset changes.
+- Known safe limitations: a row that scrolls out of the window is unmounted.
+  An in-progress desktop drag or a swipe that leaves the window can therefore
+  lose its DOM target; both gestures start on a visible row and stay within
+  one row height, so this needs a deliberate scroll during the gesture.
+  Expanded-thread heights are measured after mount, so the scrollbar can
+  settle by a few pixels on the first expansion.
+
+### Validation
+
+- `MessageList.virtualization.test.tsx` renders 1,000 loaded messages and
+  asserts fewer than 60 `[data-msgid]` rows are mounted, then scrolls to the
+  end and asserts later rows mount while early ones unmount; a second test
+  selects an offscreen message id and asserts the virtualizer scrolls to it
+  and mounts it.
+- `MessageList.loadMore.test.ts` and `MessageList.performance.test.tsx` pass
+  unchanged, as do the full frontend suite, TypeScript, ESLint, the production
+  build and the mail Playwright specs (`e2e/mail-*.spec.ts`) on
+  chromium-desktop.

@@ -491,9 +491,20 @@ test.describe('native conversation engine matrix', () => {
       if (/\/api\/mail\/thread\//.test(request.url())) threadRequests += 1;
     });
     await open(page, fixtureApi, true, false);
-    await expect(page.locator('[data-thread-row-parent="true"]:visible')).toHaveCount(500);
+    // Virtualized list: the 500 grouped rows are in the data, but only the
+    // window around the viewport is mounted.
+    const parentRows = page.locator('[data-thread-row-parent="true"]:visible');
+    await expect(parentRows.first()).toBeVisible();
+    expect(await parentRows.count()).toBeLessThan(60);
     expect(threadRequests).toBe(0);
-    await page.locator('[data-msgid="large-row-42"]:visible').click();
+    const target = page.locator('[data-msgid="large-row-42"]:visible');
+    await page.locator('[data-testid="message-list-scroll"]').hover();
+    for (let attempt = 0; attempt < 40 && (await target.count()) === 0; attempt += 1) {
+      await page.mouse.wheel(0, 300);
+      await page.waitForTimeout(50);
+    }
+    await expect(target).toHaveCount(1);
+    await target.click();
     await expect.poll(() => threadRequests).toBe(1);
     await expect(page.locator('[data-testid="message-pane-toolbar"]:visible')).toBeVisible();
   });

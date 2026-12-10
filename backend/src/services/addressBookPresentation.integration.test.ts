@@ -25,11 +25,12 @@ suite('account-scoped address book presentation (PostgreSQL)', () => {
       `);
       const owner = randomUUID(); const other = randomUUID(); const connection = randomUUID();
       const book = randomUUID(); const collection = randomUUID(); const accountA = randomUUID(); const accountB = randomUUID();
+      const contactA = randomUUID(); const contactB = randomUUID();
       await client.query("INSERT INTO provider_connections (id,user_id,provider) VALUES ($1,$2,'google')", [connection, owner]);
       await client.query("INSERT INTO address_books (id,user_id,name,source) VALUES ($1,$2,'Contacts','google')", [book, owner]);
       await client.query("INSERT INTO integration_collections (id,user_id,local_address_book_id,kind,connection_id) VALUES ($1,$2,$3,'address_book',$4)", [collection, owner, book, connection]);
       await client.query("INSERT INTO email_accounts (id,user_id,provider_connection_id,email_address) VALUES ($1,$2,$3,'same@example.test')", [accountA, owner, connection]);
-      await client.query('INSERT INTO contacts VALUES ($1,$3,$4),($2,$3,$4)', [randomUUID(), randomUUID(), owner, book]);
+      await client.query('INSERT INTO contacts VALUES ($1,$3,$4),($2,$3,$4)', [contactA, contactB, owner, book]);
       // A foreign tenant's mailbox must never resolve as this book's action target.
       await client.query("INSERT INTO email_accounts (id,user_id,provider_connection_id,email_address) VALUES ($1,$2,$3,'foreign@example.test')", [randomUUID(), other, connection]);
       const list = () => client.query(ADDRESS_BOOK_PRESENTATION_SQL, [owner]);
@@ -51,6 +52,17 @@ suite('account-scoped address book presentation (PostgreSQL)', () => {
        await client.query("INSERT INTO address_books (id,user_id,name,source) VALUES ($1,$2,'Contacts','carddav')", [davBook, owner]);
       await client.query("INSERT INTO integration_collections (id,user_id,local_address_book_id,kind,source_connection_id) VALUES ($1,$2,$3,'address_book',$4)", [randomUUID(), owner, davBook, source]);
       expect((await list()).rows.find(row => row.id === davBook)).toMatchObject({ source_connection_id: source, connection_id: null, account_id: null, contact_count: 0 });
+      // The per-book count follows contact inserts, deletes and moves instead of
+      // one aggregate over every contact of every book.
+      await client.query('INSERT INTO contacts VALUES ($1,$2,$3)', [randomUUID(), owner, book]);
+      expect((await list()).rows.find(row => row.id === book)).toMatchObject({ contact_count: 3 });
+      await client.query('DELETE FROM contacts WHERE id = $1', [contactA]);
+      expect((await list()).rows.find(row => row.id === book)).toMatchObject({ contact_count: 2 });
+      await client.query('UPDATE contacts SET address_book_id = $1 WHERE id = $2', [davBook, contactB]);
+      expect((await list()).rows.find(row => row.id === book)).toMatchObject({ contact_count: 1 });
+      expect((await list()).rows.find(row => row.id === davBook)).toMatchObject({ contact_count: 1 });
+      await client.query('DELETE FROM contacts WHERE id = $1', [contactB]);
+      expect((await list()).rows.find(row => row.id === davBook)).toMatchObject({ contact_count: 0 });
       expect((await client.query(ADDRESS_BOOK_PRESENTATION_SQL, [other])).rows).toEqual([]);
     } finally {
       try { await client.query('ROLLBACK'); } finally { await client.end(); }
