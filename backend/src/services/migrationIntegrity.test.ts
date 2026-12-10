@@ -182,6 +182,16 @@ describe('migration integrity', () => {
     expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN|INDEX)|DELETE\s+FROM|UPDATE\s+\w+/i);
   });
 
+  it('separates Gmail label and message push hints in 0185 after 0184', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files.indexOf('0185_provider_sync_hint_mail_scopes.sql')).toBeGreaterThan(files.indexOf('0183_contact_list_and_lookup_indexes.sql'));
+    const sql = readFileSync(join(process.cwd(), 'migrations/0185_provider_sync_hint_mail_scopes.sql'), 'utf8');
+    // The complete constraint: every pre-existing value stays allowed, so old rows
+    // and old `mail` hints keep working after the deploy.
+    expect(sql).toContain("CHECK (resource_type IN ('mail', 'calendar', 'contacts', 'mail_labels', 'mail_messages'))");
+    expect(sql).not.toMatch(/DROP\s+(TABLE|COLUMN)|DELETE\s+FROM|UPDATE\s+\w+/i);
+  });
+
   it('indexes every mail search arm concurrently in 0180 after 0179 without rewriting rows', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0179_graph_legacy_repair_reopen.sql') + 1]).toBe('0180_mail_search_predicate_indexes.sql');

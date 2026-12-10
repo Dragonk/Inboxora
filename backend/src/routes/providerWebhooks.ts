@@ -376,12 +376,17 @@ router.post('/gmail', async (req: Request, res: Response) => {
   if (!subscription) return rejectNotification(res);
 
   await recordSubscriptionNotification(subscription.id);
-  await enqueueProviderSyncHint({
-    userId: target.user_id,
-    connectionId: target.id,
-    provider: 'google',
-    resourceType: 'mail',
-  });
+  // A mailbox notification does not say whether a label definition changed, so
+  // the two Gmail scopes are queued separately: the label half is one cheap
+  // listing when nothing changed, and a label failure cannot block the mail delta.
+  for (const resourceType of ['mail_labels', 'mail_messages'] as const) {
+    await enqueueProviderSyncHint({
+      userId: target.user_id,
+      connectionId: target.id,
+      provider: 'google',
+      resourceType,
+    });
+  }
   triggerProviderSyncHintDrain();
   res.status(200).json({ accepted: true });
 });

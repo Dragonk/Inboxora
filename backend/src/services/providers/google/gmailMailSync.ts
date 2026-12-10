@@ -34,9 +34,10 @@ import {
 import type { GmailMessage, GmailMessageListEntry, GmailThread, LocalGmailMessage } from './gmailMail.js';
 import { applyIngestRulesToRows } from '../../providerIngestRules.js';
 import { scheduleProviderMailNotifications } from '../../providerMailNotifications.js';
-import { persistConversationCopyForRow } from '../../conversationRowIngest.js';
+import { persistConversationCopiesForRows } from '../../conversationRowIngest.js';
 import type { ConversationAccountRow } from '../../conversationRowIngest.js';
 import type { FetchLike, GoogleConfig } from '../../providerAuthService.js';
+import { mapConcurrent } from '../../../utils/mapConcurrent.js';
 
 /**
  * Gmail **label discovery** (P08, first slice).
@@ -64,6 +65,8 @@ export interface GmailLabelSyncResult {
   accountId: string;
   /** Folder-bearing labels in the provider's listing. */
   labels: number;
+  /** False when the listing matched the local projection, so no apply ran. */
+  changed: boolean;
   created: number;
   updated: number;
   renamed: number;
@@ -77,6 +80,61 @@ interface LabelContext {
   userId: string;
   connectionId: string;
   accountId: string;
+}
+
+/**
+ * Bounded Gmail reads: enough to hide the round-trip latency, few enough to stay
+ * well inside the per-user quota. The same limit is used by the baseline and the
+ * history delta, so a mailbox's read pattern does not depend on which mode it is in.
+ */
+export const GMAIL_FETCH_CONCURRENCY = 6;
+
+/**
+ * How often the expensive maintenance passes (a full folder-count aggregate and
+ * the visibility reconciliation) may run without an actual change. A run that
+ * changed rows always runs them; an idle run only refreshes them this often.
+ */
+export const GMAIL_MAINTENANCE_INTERVAL_MS = 15 * 60_000;
+
+const gmailFolderCountsRefreshedAt = new Map<string, number>();
+const gmailVisibilityReconciledAt = new Map<string, number>();
+
+/** Whether a time-gated maintenance pass is due for one account. */
+export function gmailMaintenanceDue(
+  lastAt: ReadonlyMap<string, number>,
+  accountId: string,
+  intervalMs: number,
+  now = Date.now(),
+): boolean {
+  const last = lastAt.get(accountId);
+  return last === undefined || now - last >= intervalMs;
+}
+
+/**
+ * Serialize the label and message work of one Gmail account in this process.
+ *
+ * The two syncs use different sync-state rows (and therefore different leases),
+ * so the lease alone cannot keep a push-hint label snapshot from overlapping the
+ * history delta of the same mailbox. The lock is per account, held for the whole
+ * run, and a failed holder never blocks the next one.
+ */
+const gmailAccountQueues = new Map<string, Promise<unknown>>();
+
+export async function withGmailAccountLock<T>(accountId: string, run: () => Promise<T>): Promise<T> {
+  const previous = gmailAccountQueues.get(accountId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  // The queue entry resolves when this holder releases, so the next caller waits
+  // for the whole run rather than for the lock request.
+  const queued = previous.catch(() => {}).then(() => current);
+  gmailAccountQueues.set(accountId, queued);
+  await previous.catch(() => {});
+  try {
+    return await run();
+  } finally {
+    release();
+    if (gmailAccountQueues.get(accountId) === queued) gmailAccountQueues.delete(accountId);
+  }
 }
 
 /** The Gmail mail accounts of one connection belong to a single owner. */
@@ -283,7 +341,10 @@ export async function applyGmailMailLabels(
   }
 
   if (options.complete === false) {
-    await refreshGmailFolderCounts(client, context.accountId);
+    // Counts are derived from the message rows, not from labels.list (which
+    // normally omits its counters). A snapshot that changed no label identity
+    // or path cannot have moved a message, so it must not pay the aggregate.
+    if (totals.created || totals.renamed || totals.deleted) await refreshGmailFolderCounts(client, context.accountId);
     return totals;
   }
 
@@ -308,7 +369,9 @@ export async function applyGmailMailLabels(
     totals.deleted += 1;
   }
 
-  await refreshGmailFolderCounts(client, context.accountId);
+  // A label that was only re-applied unchanged cannot have moved a message; the
+  // aggregate is reserved for a snapshot that created, renamed or deleted one.
+  if (totals.created || totals.renamed || totals.deleted) await refreshGmailFolderCounts(client, context.accountId);
   return totals;
 }
 
@@ -337,8 +400,50 @@ export async function syncGmailMailLabels(input: {
   return results;
 }
 
+/**
+ * Whether a provider label snapshot differs from the local label projection.
+ *
+ * `labels.list` is a full snapshot, so the cheap comparison of ids, paths and
+ * display data decides whether the expensive apply (and its count aggregate) is
+ * needed at all. A truncated listing is never considered unchanged.
+ */
+async function gmailLabelSnapshotChanged(
+  client: PoolClient,
+  context: LabelContext,
+  folders: ReadonlyMap<string, LocalMailFolder>,
+): Promise<boolean> {
+  const existing = await client.query<{ remote_id: string; path: string | null; name: string | null; special_use: string | null }>(
+    `SELECT ic.remote_id, f.path, f.name, f.special_use
+       FROM integration_collections ic
+       LEFT JOIN folders f ON f.id = ic.local_folder_id
+      WHERE ic.connection_id = $1 AND ic.kind = 'mail_label'
+        AND (ic.account_id = $2 OR (ic.account_id IS NULL AND f.account_id = $2))`,
+    [context.connectionId, context.accountId],
+  );
+  if (existing.rows.length !== folders.size) return true;
+  const byId = new Map(existing.rows.map(row => [row.remote_id, row]));
+  for (const [remoteId, local] of folders) {
+    const row = byId.get(remoteId);
+    if (!row || row.path !== local.path || row.name !== local.name || (row.special_use ?? null) !== local.specialUse) return true;
+  }
+  return false;
+}
+
 /** Discover the labels of one Gmail API account under the P03 sync lease. */
 export async function syncGmailMailLabelsForAccount(input: {
+  userId: string;
+  connectionId: string;
+  accountId: string;
+  config: GoogleConfig;
+  fetchImpl?: FetchLike;
+  owner?: string;
+}): Promise<GmailLabelSyncResult> {
+  // The label snapshot and the history delta use different leases; this lock
+  // keeps them from overlapping inside this process.
+  return withGmailAccountLock(input.accountId, () => syncGmailMailLabelsForAccountLocked(input));
+}
+
+async function syncGmailMailLabelsForAccountLocked(input: {
   userId: string;
   connectionId: string;
   accountId: string;
@@ -381,7 +486,13 @@ export async function syncGmailMailLabelsForAccount(input: {
   try {
     const { labels, complete } = await fetchGmailLabels(api);
     const mapped = gmailFolderPathMap(labels);
-    const applied = await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGmailMailLabels(client, context, mapped, { complete }) });
+    // `labels.list` is a snapshot: when ids, paths and display data are all
+    // unchanged, the apply (and the folder-count aggregate it can trigger) is
+    // pure overhead. A truncated listing is never treated as unchanged.
+    const unchanged = complete && !await withTransaction(client => gmailLabelSnapshotChanged(client, context, mapped));
+    const applied = unchanged
+      ? { created: 0, updated: 0, renamed: 0, deleted: 0, relocatedMessages: 0 }
+      : await withFencedSyncLease({ syncStateId, generation: lease.generation, run: client => applyGmailMailLabels(client, context, mapped, { complete }) });
     // The label snapshot completed its declared scope, so this is a finished run, not a progress checkpoint.
     const committed = await withTransaction(async client => {
       const saved = await commitSyncCheckpoint(client, {
@@ -404,6 +515,7 @@ export async function syncGmailMailLabelsForAccount(input: {
     return {
       accountId: input.accountId,
       labels: mapped.size,
+      changed: !unchanged,
       created: applied.created,
       updated: applied.updated,
       renamed: applied.renamed,
@@ -608,8 +720,11 @@ function parseBaselineCheckpoint(raw: string | null): GmailBaselineCheckpoint | 
  * provider ids — is resolved by asking for the next derived number instead of
  * failing the thread.
  *
- * `provider_labels` is written every time because it is what a message's additional
- * labels are kept in, and what a deleted label is resolved against.
+ * The former pre-read (`SELECT … FOR UPDATE`) and the separate header update are
+ * folded into this one statement. The conflict target already locks the row, so the
+ * "a stale thread must not unhide a locally archived/deleted message" guard is a
+ * `WHERE` on the update, and the header is only rewritten when it differs. A row the
+ * guard refuses is settled by one narrow update that records the visibility replay.
  */
 export async function applyGmailMessage(
   client: PoolClient,
@@ -619,20 +734,9 @@ export async function applyGmailMessage(
   // Gmail's archive state has no folder label. `folder` remains a legacy non-null
   // storage coordinate while `is_archived` is the source of visibility; it is never
   // presented as a provider-side Archive folder.
-  // A thread response may have started before a local archive/delete. Hold the
-  // physical row while checking visibility so a stale response cannot unhide it.
-  const previous = await client.query<{ id: string; is_deleted: boolean; is_archived: boolean }>(
-    'SELECT id,is_deleted,is_archived FROM messages WHERE account_id=$1 AND provider_message_id=$2 FOR UPDATE',
-    [context.accountId, local.providerMessageId],
-  );
-  const hidden = previous.rows[0];
-  if (!context.verifiedVisibility && local.folderPath !== null && hidden && (hidden.is_deleted || hidden.is_archived)) {
-    await client.query('UPDATE messages SET provider_visibility_checked_at=NULL WHERE id=$1', [hidden.id]);
-    await deferMailFlagReadback(hidden.id, client);
-    return { id: hidden.id, inserted: false };
-  }
   const archived = local.folderPath === null;
   const storageFolder = local.folderPath ?? 'INBOX';
+  const verifiedVisibility = context.verifiedVisibility === true;
   let applied: { id: string; inserted: boolean; flags_protected: boolean } | null = null;
   for (let attempt = 0; attempt < 3 && !applied; attempt++) {
     const uid = attempt === 0 ? local.uid : providerUidForGmailMessage(local.providerMessageId, attempt);
@@ -644,8 +748,8 @@ export async function applyGmailMessage(
              provider_namespace, provider_labels, subject, from_name, from_email,
              to_addresses, cc_addresses, reply_to, list_unsubscribe, list_unsubscribe_post,
              date, snippet, is_read, is_starred, has_attachments, is_archived, synced_at, provider_visibility_checked_at,
-             draft_bcc_addresses
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NOW(),CASE WHEN $23 THEN NOW() ELSE NULL END,$25::jsonb)
+             draft_bcc_addresses, parsed_headers
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NOW(),CASE WHEN $23 THEN NOW() ELSE NULL END,$25::jsonb,$27::jsonb)
            ON CONFLICT (account_id, provider_message_id) WHERE provider_message_id IS NOT NULL DO UPDATE SET
              provider_visibility_checked_at = CASE WHEN messages.is_deleted OR messages.is_archived
                THEN NULL ELSE messages.provider_visibility_checked_at END,
@@ -683,8 +787,17 @@ export async function applyGmailMessage(
                  THEN EXCLUDED.is_starred ELSE messages.is_starred END,
              has_attachments = CASE WHEN messages.gmail_attachment_metadata_complete
                 THEN messages.has_attachments ELSE EXCLUDED.has_attachments END,
+             -- A header that did not change must not create a new row version/WAL.
+             parsed_headers = CASE
+               WHEN messages.parsed_headers_complete THEN messages.parsed_headers
+               WHEN messages.parsed_headers IS DISTINCT FROM EXCLUDED.parsed_headers THEN EXCLUDED.parsed_headers
+               ELSE messages.parsed_headers END,
              is_archived = EXCLUDED.is_archived,
              synced_at = NOW()
+           -- A thread response may have started before a local archive/delete. The
+           -- conflict lock is held here, so this guard is the former pre-read: a
+           -- hidden row is only re-projected by an independent current read.
+           WHERE $26::boolean OR EXCLUDED.is_archived OR NOT (messages.is_deleted OR messages.is_archived)
            RETURNING id, (xmax = 0) AS inserted,
                (read_changed_at >= NOW() - make_interval(secs => $24)
                 OR star_changed_at >= NOW() - make_interval(secs => $24)
@@ -697,7 +810,7 @@ export async function applyGmailMessage(
             JSON.stringify(local.toAddresses), JSON.stringify(local.ccAddresses), JSON.stringify(local.replyTo),
             local.listUnsubscribe, local.listUnsubscribePost,
             local.date, local.snippet, local.isRead, local.isStarred, local.hasAttachments, archived, LOCAL_WINS_SECONDS,
-            JSON.stringify(local.bccAddresses),
+            JSON.stringify(local.bccAddresses), verifiedVisibility, JSON.stringify(local.parsedHeaders),
           ],
         );
         return result.rows[0] ?? null;
@@ -706,19 +819,28 @@ export async function applyGmailMessage(
       if (toAppError(caught).code === '23505') continue;
       throw caught;
     }
+    // A successful statement with no returned row is the visibility guard, not a
+    // uid collision: another attempt cannot change its answer.
+    if (!applied) break;
   }
-  if (applied) {
-    // Persist before the delta/history cursor can advance, including when the
-    // protected value happens to agree: the provider may change again meanwhile.
-    if (applied.flags_protected) await deferMailFlagReadback(applied.id, client);
-    await client.query(
-      `UPDATE messages
-          SET parsed_headers = CASE WHEN parsed_headers_complete THEN parsed_headers ELSE $2::jsonb END
-        WHERE id = $1`,
-      [applied.id, JSON.stringify(local.parsedHeaders)],
+  if (!applied) {
+    // The update guard refused: the row is hidden locally and this thread read is
+    // not an independent current read. Record that it must be replayed instead.
+    const hidden = await client.query<{ id: string }>(
+      `UPDATE messages SET provider_visibility_checked_at = NULL
+        WHERE account_id = $1 AND provider_message_id = $2 AND (is_deleted OR is_archived)
+        RETURNING id`,
+      [context.accountId, local.providerMessageId],
     );
-    await recordGmailMessageLabels(client, context, applied.id, local);
+    const row = hidden.rows[0];
+    if (!row) return null;
+    await deferMailFlagReadback(row.id, client);
+    return { id: row.id, inserted: false };
   }
+  // Persist before the delta/history cursor can advance, including when the
+  // protected value happens to agree: the provider may change again meanwhile.
+  if (applied.flags_protected) await deferMailFlagReadback(applied.id, client);
+  await recordGmailMessageLabels(client, context, applied.id, local);
   return applied;
 }
 
@@ -731,6 +853,9 @@ export async function applyGmailMessage(
  * a message carrying several is missing from the others — and it is written here, with the message, in the same
  * transaction. Nothing reads it yet: the reads change together with the model, and recording the membership first
  * is what makes that change verifiable.
+ *
+ * One statement, and only actual differences are written: the former unconditional delete+insert rewrote every
+ * membership row of every re-read message (new row versions, WAL) even when Gmail reported the same label set.
  */
 async function recordGmailMessageLabels(
   client: PoolClient,
@@ -739,15 +864,20 @@ async function recordGmailMessageLabels(
   local: LocalGmailMessage,
 ): Promise<void> {
   const labelIds = Array.isArray(local.labels) ? local.labels.filter(label => typeof label === 'string' && label) : [];
-  // Replace the whole set: a label the message no longer carries must not linger in the membership.
-  await client.query('DELETE FROM message_labels WHERE message_id = $1', [messageId]);
-  if (labelIds.length === 0) return;
   const folderPaths = labelIds.map(labelId => context.pathByLabelId.get(labelId) ?? null);
   await client.query(
-    `INSERT INTO message_labels (message_id, account_id, label_id, folder_path)
-     SELECT $1, $2, label.label_id, label.folder_path
-       FROM unnest($3::text[], $4::text[]) AS label(label_id, folder_path)
-     ON CONFLICT (message_id, label_id) DO UPDATE SET folder_path = EXCLUDED.folder_path`,
+    `WITH desired AS (
+       SELECT label.label_id, label.folder_path
+         FROM unnest($3::text[], $4::text[]) AS label(label_id, folder_path)
+     ), removed AS (
+       DELETE FROM message_labels ml
+        WHERE ml.message_id = $1
+          AND NOT EXISTS (SELECT 1 FROM desired d WHERE d.label_id = ml.label_id)
+     )
+     INSERT INTO message_labels (message_id, account_id, label_id, folder_path)
+     SELECT $1, $2, d.label_id, d.folder_path FROM desired d
+     ON CONFLICT (message_id, label_id) DO UPDATE SET folder_path = EXCLUDED.folder_path
+     WHERE message_labels.folder_path IS DISTINCT FROM EXCLUDED.folder_path`,
     [messageId, context.accountId, labelIds, folderPaths],
   );
 }
@@ -928,19 +1058,18 @@ async function finishGmailBaselineRun(client: PoolClient, runId: string): Promis
 }
 
 /**
- * Project the messages a thread wrote into the conversation engine.
+ * Project the messages a thread/page wrote into the conversation engine.
  *
- * Called **after** the thread's transaction commits — the engine opens its own — and
- * one row at a time so a single failure is recorded against that row by the shared
- * function rather than aborting the sync. The body of a Gmail message is not needed
- * here: delivery and provider metadata come from the persisted row, which is what the
- * ingest paths share.
+ * Called **after** the sync transaction commits — the engine opens its own. The
+ * whole page is projected in one SERIALIZABLE transaction under the per-account
+ * serialize key, with a SAVEPOINT per row, so a single failure is recorded against
+ * that row rather than costing a transaction (and a commit) per message. The body of
+ * a Gmail message is not needed here: delivery and provider metadata come from the
+ * persisted row, which is what the ingest paths share.
  */
 async function persistConversations(rowIds: readonly string[], account: ConversationAccountRow): Promise<void> {
-  for (const rowId of rowIds) {
-    await persistConversationCopyForRow(rowId, account, null).catch(error =>
-      console.warn(`Gmail conversation projection failed for ${rowId}:`, error instanceof Error ? error.message : error));
-  }
+  await persistConversationCopiesForRows(rowIds, account).catch(error =>
+    console.warn('Gmail conversation projection failed:', error instanceof Error ? error.message : error));
 }
 
 /** The totals one pass (baseline or incremental) produced. */
@@ -987,7 +1116,12 @@ export async function reconcileGmailMailVisibility(input: GoogleApiOptions & { a
   );
   let recovered = 0;
   const pathByLabelId = candidates.rows.length ? await gmailFolderPathByLabelId(input) : new Map<string, string>();
-  for (const candidate of candidates.rows) {
+  // Bounded concurrency: the candidates are independent rows, and a serial read
+  // of twenty of them is twenty round trips of latency. An authorization or
+  // throttling answer applies to the account, so it stops the remaining work.
+  let stop = false;
+  const outcomes = await mapConcurrent(candidates.rows, 4, async candidate => {
+    if (stop) return false;
     let remote: GmailMessage | null;
     try {
       remote = await fetchGmailMessage(input, candidate.provider_message_id);
@@ -1008,11 +1142,11 @@ export async function reconcileGmailMailVisibility(input: GoogleApiOptions & { a
             AND a.xmin::text=$3 AND a.id=$4 AND a.user_id=$5 AND a.provider_connection_id=$6`,
           [candidate.id,candidate.row_version,candidate.account_version,input.accountId,input.userId,input.connectionId]);
         console.warn('Gmail visibility recovery deferred', error instanceof GoogleApiError ? error.code : 'INVALID_OR_UNAVAILABLE_SNAPSHOT');
-        if (error instanceof GoogleApiError && [401,403,429].includes(error.status)) break;
-        continue;
+        if (error instanceof GoogleApiError && [401,403,429].includes(error.status)) stop = true;
+        return false;
       }
     }
-    const changed = await withTransaction(async client => {
+    return await withTransaction(async client => {
       const held = await client.query<{ id: string }>(
         `SELECT m.id FROM messages m JOIN email_accounts a ON a.id = m.account_id
           WHERE m.id = $1 AND m.xmin::text = $2 AND a.xmin::text = $3
@@ -1038,8 +1172,8 @@ export async function reconcileGmailMailVisibility(input: GoogleApiOptions & { a
       await client.query('UPDATE messages SET is_deleted = false, provider_visibility_checked_at = clock_timestamp() WHERE id = $1', [candidate.id]);
       return true;
     });
-    if (changed) recovered += 1;
-  }
+  });
+  for (const changed of outcomes) if (changed) recovered += 1;
   if (recovered) publishMailStateChanged({ userId: input.userId, accountId: input.accountId });
   return recovered;
 }
@@ -1066,6 +1200,28 @@ export async function syncGmailMailMessagesForAccount(input: {
   maxThreadsPerRun?: number;
   /** Retry policy for Gmail reads; injectable so tests are fast and deterministic. */
   retry?: GmailRetryOptions;
+  /**
+   * How often an unchanged run still refreshes folder counts and reconciles
+   * visibility. Defaults to {@link GMAIL_MAINTENANCE_INTERVAL_MS}; injectable so
+   * both the "skipped on a no-op" and the "forced" path are provable.
+   */
+  maintenanceIntervalMs?: number;
+}): Promise<GmailMailMessageSyncResult> {
+  // The label snapshot and the history delta use different leases; this lock
+  // keeps them from overlapping inside this process.
+  return withGmailAccountLock(input.accountId, () => syncGmailMailMessagesForAccountLocked(input));
+}
+
+async function syncGmailMailMessagesForAccountLocked(input: {
+  userId: string;
+  connectionId: string;
+  accountId: string;
+  config: GoogleConfig;
+  fetchImpl?: FetchLike;
+  owner?: string;
+  maxThreadsPerRun?: number;
+  retry?: GmailRetryOptions;
+  maintenanceIntervalMs?: number;
 }): Promise<GmailMailMessageSyncResult> {
   const accountResult = await query<ConversationAccountRow>(
     "SELECT id, user_id, imap_host, mail_transport FROM email_accounts WHERE id = $1 AND user_id = $2 AND enabled = true AND mail_transport = 'gmail_api'",
@@ -1079,7 +1235,6 @@ export async function syncGmailMailMessagesForAccount(input: {
     };
   }
 
-  await reconcileGmailMailVisibility(input);
   const targets = await withTransaction(client => listGmailFolderTargets(client, input));
   // Folder scans preserve per-folder ingest behaviour. The final account-wide scan
   // discovers archived mail (which carries no folder label) and is the only scope
@@ -1128,14 +1283,14 @@ export async function syncGmailMailMessagesForAccount(input: {
       });
     }
   };
-  const commit = async (checkpoint: { cursor?: string | null; pageCheckpoint?: string | null; clearPageCheckpoint?: boolean }): Promise<void> => {
+  const commit = async (checkpoint: { cursor?: string | null; pageCheckpoint?: string | null; clearPageCheckpoint?: boolean; lastErrorCode?: string | null }): Promise<void> => {
     const committed = await withTransaction(client => commitSyncCheckpoint(client, {
       syncStateId,
       generation: lease.generation,
       ...(checkpoint.cursor !== undefined ? { cursor: checkpoint.cursor } : {}),
       ...(checkpoint.pageCheckpoint !== undefined ? { pageCheckpoint: checkpoint.pageCheckpoint } : {}),
       ...(checkpoint.clearPageCheckpoint ? { clearPageCheckpoint: true } : {}),
-      lastErrorCode: null,
+      lastErrorCode: checkpoint.lastErrorCode ?? null,
     }));
     if (!committed) {
       throw new GoogleApiError({
@@ -1284,14 +1439,27 @@ export async function syncGmailMailMessagesForAccount(input: {
       }
     }
 
-    await fenced(client => refreshGmailFolderCounts(client, input.accountId));
+    // Counts are a full aggregate: only a run that changed rows must pay it, and
+    // an idle run refreshes it on a time gate as a safety net.
+    const maintenanceIntervalMs = input.maintenanceIntervalMs ?? GMAIL_MAINTENANCE_INTERVAL_MS;
+    const now = Date.now();
+    const changed = totals.created > 0 || totals.updated > 0 || totals.deleted > 0;
+    if (changed || gmailMaintenanceDue(gmailFolderCountsRefreshedAt, input.accountId, maintenanceIntervalMs, now)) {
+      await fenced(client => refreshGmailFolderCounts(client, input.accountId));
+      gmailFolderCountsRefreshedAt.set(input.accountId, now);
+    }
     if (!incomplete) {
       await commit({ cursor, clearPageCheckpoint: true });
       await finish();
     }
-    await reconcileGmailMailVisibility(input);
+    // One reconciliation per run, after the delta; a no-op run only checks it on
+    // the time gate.
+    if (changed || gmailMaintenanceDue(gmailVisibilityReconciledAt, input.accountId, maintenanceIntervalMs, now)) {
+      await reconcileGmailMailVisibility(input);
+      gmailVisibilityReconciledAt.set(input.accountId, now);
+    }
     await withTransaction(client => releaseSyncLease(client, { syncStateId, generation: lease.generation })).catch(() => {});
-    if (totals.created || totals.updated || totals.deleted) {
+    if (changed) {
       publishMailStateChanged({ userId: input.userId, accountId: input.accountId });
     }
     return { accountId: input.accountId, labels: targets.length, ...totals, fullSync, incomplete, cursor, mode };
@@ -1558,31 +1726,45 @@ async function runIncremental(
     if (fetched.historyId) nextHistoryId = fetched.historyId;
     const nextPageToken = fetched.nextPageToken ?? null;
 
-    // Fetch what this run can afford. A thread that keeps failing transiently is
-    // left pending: the checkpoint below keeps the page, so the next run retries it
-    // instead of the delta being thrown away.
-    const threads: GmailThread[] = [];
-    let fetchFailure: GmailHistoryFailure | null = null;
+    // Fetch what this run can afford, with bounded concurrency. A thread that keeps
+    // failing transiently is left pending: the checkpoint below keeps the page, so
+    // the next run retries it instead of the delta being thrown away.
+    const pending: string[] = [];
     for (const threadId of changes.threadIds) {
       if (appliedThreadIds.has(threadId)) continue;
-      if (budget <= 0) break;
+      if (pending.length >= Math.max(0, budget)) break;
+      pending.push(threadId);
+    }
+    const threads: GmailThread[] = [];
+    let fetchFailure: GmailHistoryFailure | null = null;
+    let stopFetching = false;
+    let renewChain: Promise<void> = Promise.resolve();
+    const fetchedThreads = await mapConcurrent(pending, GMAIL_FETCH_CONCURRENCY, async threadId => {
+      if (stopFetching) return { threadId, thread: null, settled: false, failed: false, code: null };
       try {
         const thread = await retryGmailRequest(() => fetchGmailThread(api, threadId), retry);
-        budget -= 1;
         fetchedSinceRenew += 1;
-        if (thread) threads.push(thread);
-        // A 404 thread is settled: Gmail no longer has it and a re-read cannot change that.
-        else appliedThreadIds.add(threadId);
+        if (fetchedSinceRenew >= 25) {
+          fetchedSinceRenew = 0;
+          // Serialize renewals: concurrent workers must not race the lease update.
+          renewChain = renewChain.then(renew);
+        }
+        return { threadId, thread, settled: thread === null, failed: false, code: null };
       } catch (caught) {
         // Retries are exhausted: a transient error leaves the thread pending for the
         // next run, a permanent one parks the delta for a reconciling baseline.
-        if (!isRetryableGmailError(caught)) fetchFailure = { threadId, code: gmailFailureCode(caught) };
-        break;
+        stopFetching = true;
+        return { threadId, thread: null, settled: false, failed: !isRetryableGmailError(caught), code: gmailFailureCode(caught) };
       }
-      if (fetchedSinceRenew >= 25) {
-        fetchedSinceRenew = 0;
-        await renew();
-      }
+    });
+    await renewChain;
+    // Provider order decides: keep the threads fetched before the first failure and
+    // leave that thread (and everything after it) to the next run.
+    for (const outcome of fetchedThreads) {
+      if (outcome.settled) { appliedThreadIds.add(outcome.threadId); budget -= 1; continue; }
+      if (outcome.thread) { threads.push(outcome.thread); budget -= 1; continue; }
+      if (outcome.failed && outcome.code) fetchFailure = { threadId: outcome.threadId, code: outcome.code };
+      break;
     }
 
     const applied = await retryGmailRequest(() => fenced(async client => {
@@ -1685,6 +1867,12 @@ export function gmailBaselineThreadAlreadySeen(
  * earlier page of the same label) costs no Gmail thread fetch and no budget. The
  * budget is spent only by threads that are actually fetched, which is what raises
  * the effective throughput of a baseline whose labels overlap heavily.
+ *
+ * The provider reads run with bounded concurrency, and every fetched thread of the
+ * page is then handed to one `applyThreads` call so the caller can apply them in a
+ * single fenced transaction with a SAVEPOINT per thread. A thread that failed is
+ * left out of `processedThreadIds`, so the page is re-read and only the rest is
+ * retried.
  */
 export async function runGmailBaselinePage(input: {
   messages: readonly GmailMessageListEntry[];
@@ -1693,27 +1881,60 @@ export async function runGmailBaselinePage(input: {
   budget: number;
   loadSeenProviderMessageIds: (providerMessageIds: readonly string[]) => Promise<ReadonlySet<string>>;
   fetchThread: (threadId: string) => Promise<GmailThread | null>;
-  applyThread: (thread: GmailThread) => Promise<void>;
-}): Promise<{ budget: number; pageComplete: boolean }> {
+  /** Threads fetched at once; defaults to {@link GMAIL_FETCH_CONCURRENCY}. */
+  fetchConcurrency?: number;
+  /**
+   * Apply the page's fetched threads. The callback decides how (the sync applies
+   * them in one fenced transaction with a SAVEPOINT per thread) and reports which
+   * ones committed plus the first failure.
+   */
+  applyThreads: (threads: readonly GmailThread[]) => Promise<{
+    appliedThreadIds: readonly string[];
+    failure: GmailHistoryFailure | null;
+  }>;
+}): Promise<{ budget: number; pageComplete: boolean; failure: GmailHistoryFailure | null }> {
   const threads = gmailBaselinePageThreads(input.messages);
   const listedMessageIds = [...new Set(threads.flatMap(thread => thread.messageIds))];
   const seen = listedMessageIds.length > 0
     ? await input.loadSeenProviderMessageIds(listedMessageIds)
     : new Set<string>();
+  const pending: GmailBaselinePageThread[] = [];
   let budget = input.budget;
+  let truncated = false;
   for (const thread of threads) {
     if (input.processedThreadIds.has(thread.threadId)) continue;
     if (gmailBaselineThreadAlreadySeen(thread, seen)) {
       input.processedThreadIds.add(thread.threadId);
       continue;
     }
-    if (budget <= 0) return { budget, pageComplete: false };
-    const fetched = await input.fetchThread(thread.threadId);
+    if (budget <= 0) { truncated = true; break; }
+    pending.push(thread);
     budget -= 1;
-    input.processedThreadIds.add(thread.threadId);
-    if (fetched) await input.applyThread(fetched);
   }
-  return { budget, pageComplete: true };
+  if (pending.length === 0) return { budget, pageComplete: !truncated, failure: null };
+
+  const fetched = await mapConcurrent(
+    pending,
+    input.fetchConcurrency ?? GMAIL_FETCH_CONCURRENCY,
+    thread => input.fetchThread(thread.threadId),
+  );
+  const fetchedThreads: GmailThread[] = [];
+  for (const [index, thread] of fetched.entries()) {
+    // A 404 thread is settled: Gmail no longer has it and a re-read cannot change that.
+    input.processedThreadIds.add(pending[index]!.threadId);
+    if (thread) fetchedThreads.push(thread);
+  }
+  if (fetchedThreads.length === 0) return { budget, pageComplete: !truncated, failure: null };
+
+  const applied = await input.applyThreads(fetchedThreads);
+  if (applied.failure) {
+    const settled = new Set(applied.appliedThreadIds);
+    for (const thread of fetchedThreads) if (!settled.has(thread.id)) input.processedThreadIds.delete(thread.id);
+    return { budget, pageComplete: false, failure: applied.failure };
+  }
+  // A page cut short by the budget applies what it fetched, then stops: the
+  // checkpoint keeps its position and the next run continues with the rest.
+  return { budget, pageComplete: !truncated, failure: null };
 }
 
 /**
@@ -1731,7 +1952,7 @@ async function runBaseline(
   targets: readonly GmailBaselineTarget[],
   totals: MessageTotals,
   pageCheckpoint: string | null,
-  commit: (checkpoint: { cursor?: string | null; pageCheckpoint?: string | null; clearPageCheckpoint?: boolean }) => Promise<void>,
+  commit: (checkpoint: { cursor?: string | null; pageCheckpoint?: string | null; clearPageCheckpoint?: boolean; lastErrorCode?: string | null }) => Promise<void>,
   renew: () => Promise<void>,
   fenced: <T>(run: (client: PoolClient) => Promise<T>) => Promise<T>,
   maxThreadsPerRun: number,
@@ -1782,18 +2003,38 @@ async function runBaseline(
         loadSeenProviderMessageIds: providerMessageIds => withTransaction(client =>
           loadGmailBaselineSeenMessageIds(client, baselineRun.id, providerMessageIds)),
         fetchThread: threadId => fetchGmailThread(api, threadId),
-        applyThread: async thread => {
-          const seenInThread = new Set<string>();
+        applyThreads: async pageThreads => {
+          // The whole page applies in one fenced transaction: one commit, one
+          // checkpoint opportunity, and a SAVEPOINT per thread so a bad one is
+          // rolled back alone instead of discarding the page.
           const applied = await fenced(async client => {
-            const result = await applyGmailThread(client, context, thread, seenInThread);
-            await recordGmailBaselineSeen(client, baselineRun.id, seenInThread);
-            return result;
+            const results: Array<{ threadId: string; totals: GmailThreadApplyTotals }> = [];
+            let failure: GmailHistoryFailure | null = null;
+            let savepoint = 0;
+            for (const thread of pageThreads) {
+              try {
+                const threadTotals = await withSavepoint(client, `gmail_baseline_${savepoint++}`, async () => {
+                  const seenInThread = new Set<string>();
+                  const result = await applyGmailThread(client, context, thread, seenInThread);
+                  await recordGmailBaselineSeen(client, baselineRun.id, seenInThread);
+                  return result;
+                });
+                results.push({ threadId: thread.id, totals: threadTotals });
+              } catch (error) {
+                failure = { threadId: thread.id, code: gmailFailureCode(error) };
+                break;
+              }
+            }
+            return { results, failure };
           });
-          await persistConversations(applied.rowIds, account);
+          const rowIds = applied.results.flatMap(entry => entry.totals.rowIds);
+          for (const entry of applied.results) addTotals(totals, entry.totals);
+          // The conversation projection stays outside the sync transaction: it opens its own.
+          await persistConversations(rowIds, account);
           // The all-mail scan has no local folder of its own. It is a discovery and
           // reconciliation scope, not an invitation to run INBOX actions on every row.
-          if (target.folderPath) await afterIngest(applied.rowIds, target.folderPath);
-          addTotals(totals, applied);
+          if (target.folderPath && rowIds.length) await afterIngest(rowIds, target.folderPath);
+          return { appliedThreadIds: applied.results.map(entry => entry.threadId), failure: applied.failure };
         },
       });
       budget = outcome.budget;
@@ -1806,7 +2047,12 @@ async function runBaseline(
             targetId: target.id, pageToken, startHistoryId, baselineRunId: baselineRun.id,
             processedThreadIds: [...processedOnPage],
           } satisfies GmailBaselineCheckpoint),
+          // Progress is committed; the failing thread is retried on the next run.
+          ...(outcome.failure ? { lastErrorCode: outcome.failure.code } : {}),
         });
+        if (outcome.failure) {
+          console.error(`Gmail baseline thread ${outcome.failure.threadId} could not be applied: ${outcome.failure.code}`);
+        }
         return { incomplete: true, startHistoryId };
       }
 

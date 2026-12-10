@@ -15,7 +15,16 @@ import { syncHintDebounceMs } from './providerPushConfig.js';
  * is what makes "webhook received, process died before the sync" a delay rather than a missed change.
  */
 
-export type SyncHintResourceType = 'mail' | 'calendar' | 'contacts';
+/**
+ * What a hint asks to be synchronised.
+ *
+ * `mail` is the provider-agnostic legacy scope and still runs both Gmail halves.
+ * `mail_labels` and `mail_messages` are Gmail's split scopes: a mailbox push does
+ * not say whether a label definition or only mail changed, so each half gets its
+ * own hint row (and its own failure), and the label half costs one cheap listing
+ * when nothing changed.
+ */
+export type SyncHintResourceType = 'mail' | 'mail_labels' | 'mail_messages' | 'calendar' | 'contacts';
 
 export interface SyncHintInput {
   userId: string;
