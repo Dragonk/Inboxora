@@ -4,6 +4,7 @@ import { decodeBase64Chunks } from '../../attachments/byteStream.js';
 import { GMAIL_METADATA_HEADERS, fetchGmailMessage } from './gmailMail.js';
 import type { GmailMessage, GmailPart } from './gmailMail.js';
 import { decodeGmailText } from './gmailTextDecoder.js';
+import { mapConcurrent } from '../../../utils/mapConcurrent.js';
 
 /**
  * Gmail message **body and attachments** (P08, third slice).
@@ -205,6 +206,9 @@ export interface GmailMessageContent {
   html: string | null;
   text: string | null;
   attachments: GmailAttachmentMeta[];
+  /** The MIME tree this content was read from, so part references (inline images,
+   * `gmail-part:` downloads in the same request) resolve without a second full fetch. */
+  payload?: GmailPart | null;
 }
 
 /**
@@ -224,6 +228,7 @@ export async function fetchGmailMessageContent(api: GoogleApiOptions, messageId:
     html: htmlPart ? await textPartData(api, messageId, htmlPart) : null,
     text: textPart ? await textPartData(api, messageId, textPart) : null,
     attachments: collectGmailAttachments(message),
+    payload: message.payload ?? null,
   };
 }
 
@@ -239,9 +244,11 @@ export async function fetchGmailAttachmentBytes(
   messageId: string,
   attachmentId: string,
   limitBytes: number,
+  /** The MIME tree already read for this message, when the caller has it. */
+  mimeTree?: GmailPart | null,
 ): Promise<Buffer> {
   const chunks: Buffer[] = []; let length = 0;
-  for await (const chunk of streamGmailAttachmentBytes(api, messageId, attachmentId, limitBytes)) {
+  for await (const chunk of streamGmailAttachmentBytes(api, messageId, attachmentId, limitBytes, mimeTree)) {
     chunks.push(chunk); length += chunk.length;
   }
   return Buffer.concat(chunks, length);
@@ -254,11 +261,14 @@ export async function* streamGmailAttachmentBytes(
   messageId: string,
   attachmentId: string,
   limitBytes: number,
+  /** Reuse an already-fetched MIME tree for `gmail-part:` references instead of
+   * re-reading the whole message once per part. */
+  mimeTree?: GmailPart | null,
 ): AsyncGenerator<Buffer> {
   if (attachmentId.startsWith(GMAIL_PART_REFERENCE_PREFIX)) {
     const partId = attachmentId.slice(GMAIL_PART_REFERENCE_PREFIX.length);
-    const message = await fetchGmailMessage(api, messageId, 'full');
-    const part = findPartById(message?.payload, partId);
+    const tree = mimeTree ?? (await fetchGmailMessage(api, messageId, 'full'))?.payload ?? null;
+    const part = findPartById(tree, partId);
     const data = part?.body?.data;
     if (data === undefined || data === null) return;
     // Upper bound of the decoded length; checked before any slice is decoded.
@@ -306,40 +316,48 @@ export function embedGmailInlineImages(html: string, inline: readonly InlineImag
   return result;
 }
 
+/** Inline images are fetched a few at a time: one message can reference several
+ * and a strictly sequential loop costs one full round trip each. */
+export const INLINE_IMAGE_CONCURRENCY = 3;
+
 /**
  * Fetch the inline parts worth embedding, bounded by count and by bytes.
  *
  * The inline parts were already listed by the body read, so this only downloads the
  * bytes: an inline image is served by `messages.attachments.get` exactly like a
- * visible attachment, which is why both share one fetch.
+ * visible attachment, which is why both share one fetch. Passing the MIME tree the
+ * body read already fetched keeps `gmail-part:` references from re-reading the
+ * whole message once per image.
  */
 export async function collectGmailInlineImages(
   api: GoogleApiOptions,
   messageId: string,
   attachments: readonly GmailAttachmentMeta[],
-  options: { maxImages?: number; maxBytes?: number } = {},
+  options: { maxImages?: number; maxBytes?: number; payload?: GmailPart | null } = {},
 ): Promise<InlineImageData[]> {
   const maxImages = options.maxImages ?? MAX_INLINE_IMAGES;
   const maxBytes = options.maxBytes ?? MAX_INLINE_IMAGE_BYTES;
-  const collected: InlineImageData[] = [];
-  for (const attachment of attachments) {
-    if (collected.length >= maxImages) break;
-    if (!attachment.isInline || !attachment.contentId) continue;
-    if (attachment.size > maxBytes) continue;
+  // Decide the bounded candidate list first, so concurrency never exceeds the
+  // count budget and the byte ceiling is still checked before any download.
+  const candidates = attachments
+    .filter(attachment => attachment.isInline && attachment.contentId && attachment.size <= maxBytes)
+    .slice(0, maxImages);
+  const collected = await mapConcurrent(candidates, INLINE_IMAGE_CONCURRENCY, async (attachment): Promise<InlineImageData | null> => {
     try {
-      const bytes = await fetchGmailAttachmentBytes(api, messageId, attachment.part, maxBytes);
-      if (bytes.length === 0) continue;
-      collected.push({
-        contentId: attachment.contentId,
+      const bytes = await fetchGmailAttachmentBytes(api, messageId, attachment.part, maxBytes, options.payload);
+      if (bytes.length === 0) return null;
+      return {
+        contentId: attachment.contentId!,
         contentType: attachment.type,
         base64: bytes.toString('base64'),
-      });
+      };
     } catch (error) {
       // A single unreadable inline image must not fail the whole body.
       console.warn(`Gmail inline image skipped (${attachment.part}):`, error instanceof Error ? error.message : error);
+      return null;
     }
-  }
-  return collected;
+  });
+  return collected.filter((image): image is InlineImageData => image !== null);
 }
 
 /**

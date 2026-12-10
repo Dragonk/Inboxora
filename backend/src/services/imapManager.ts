@@ -33,7 +33,7 @@ import { deleteGraphMessagePermanently } from './providers/microsoft/graphMailMo
 import { graphFolderIdForPath, syncGraphMailFoldersForAccount } from './providers/microsoft/graphMailSync.js';
 import { graphCreateMailFolder } from './providers/microsoft/graphMailMutations.js';
 import { gmailCreateLabel } from './providers/google/gmailMailMutations.js';
-import { gmailLabelIdForPath, syncGmailMailLabelsForAccount } from './providers/google/gmailMailSync.js';
+import { gmailLabelIdForPath, syncGmailMailLabelsForAccount, isGmailAccountSyncRunning } from './providers/google/gmailMailSync.js';
 import { moveGraphMessageToFolder } from './providers/microsoft/graphMailMove.js';
 import { graphFlagIntent, graphFlagMutationAdapter } from './providers/microsoft/graphMailMutations.js';
 import { moveGmailMessageToLabel, gmailMessageMoveState } from './providers/google/gmailMailMove.js';
@@ -48,6 +48,7 @@ import { persistInboundCalendarInvitation } from './inboundCalendarInvitationPer
 import { classifyAndTagMessage } from './spamPipeline.js';
 import type { SpamClassifyInput } from './spamPipeline.js';
 import { toAppError } from '../utils/errors.js';
+import { mapConcurrent } from '../utils/mapConcurrent.js';
 
 
 // Shorthand for log lines — keeps domain visible while masking the local part.
@@ -510,6 +511,75 @@ const SYNC_HUNG_MS = 30 * 1000;
 // failed run retries on the next tick instead of being skipped.
 const REPAIR_MAINTENANCE_KEY = 'physical_copy_repair_v1';
 const REPAIR_BATCH_SIZE = 50;
+
+// Reconcile gating. A mailbox's UIDNEXT does NOT change when messages are
+// expunged, so it can never decide whether a delete-reconcile pass is needed.
+// UIDVALIDITY (epoch), MESSAGES (EXISTS) and, when the server supports
+// CONDSTORE, HIGHESTMODSEQ do change on expunge. The metadata baseline is kept
+// in memory (a fresh process simply reconciles once) and a deliberate full
+// SEARCH ALL sweep still runs daily, so a server without CONDSTORE can never
+// hide a delete+arrival that kept MESSAGES equal.
+const RECONCILE_FULL_SWEEP_MS = 24 * 60 * 60 * 1000;
+
+// After LIST, STATUS is issued for every cached folder. Run a few at a time
+// instead of strictly sequentially, and drain at most this many queued folder
+// syncs per tick so a large mailbox cannot starve the rest of the sync tick.
+const FOLDER_STATUS_CONCURRENCY = 4;
+const MAX_PENDING_FOLDER_SYNCS_PER_TICK = 3;
+
+// Durable backfill-completion marker, per (account, folder, UIDVALIDITY), in
+// account_maintenance_state. Written only after a backfill run proved the folder
+// complete, so a reconnect does not re-walk a mailbox that has not changed epoch.
+// UIDVALIDITY is part of the key: a server-side rebuild invalidates every UID and
+// must force a fresh walk.
+const BACKFILL_COMPLETE_KEY_PREFIX = 'backfill_complete:';
+
+export function backfillCompleteKey(folder: string, uidValidity: number | string): string {
+  return `${BACKFILL_COMPLETE_KEY_PREFIX}${String(uidValidity)}:${folder}`;
+}
+
+/** True when this folder's current UIDVALIDITY epoch was already backfilled to completion. */
+export function isBackfillMarkedComplete(keys: ReadonlySet<string>, folder: string, uidValidity: number | string | null | undefined): boolean {
+  if (uidValidity === null || uidValidity === undefined || uidValidity === '') return false;
+  return keys.has(backfillCompleteKey(folder, uidValidity));
+}
+
+export interface ReconcileBaseline {
+  uidValidity: number | null;
+  messages: number;
+  highestModseq: string | null;
+  fullSweepAt: number;
+}
+
+/**
+ * Decide whether a folder needs the full UID SEARCH ALL pass. Pure so the gating
+ * matrix is unit-testable without a live IMAP connection.
+ *
+ * CONDSTORE is preferred: HIGHESTMODSEQ changes on arrivals, flag changes and
+ * expunges, so an unchanged value proves there is nothing to reconcile. Without
+ * CONDSTORE, MESSAGES is the best available signal, and the scheduled full sweep
+ * covers what it cannot see (a delete and an arrival between two checks keep the
+ * count equal).
+ */
+export function decideReconcileSearch(input: {
+  baseline: ReconcileBaseline | null | undefined;
+  uidValidity: number | null;
+  messages: number;
+  highestModseq: string | null;
+  now: number;
+  fullSweepMs?: number;
+}): 'search' | 'skip' {
+  const baseline = input.baseline;
+  if (!baseline) return 'search';
+  if (input.now - baseline.fullSweepAt >= (input.fullSweepMs ?? RECONCILE_FULL_SWEEP_MS)) return 'search';
+  // A new UIDVALIDITY epoch invalidates every cached UID.
+  if (baseline.uidValidity !== input.uidValidity) return 'search';
+  if (input.highestModseq !== null && baseline.highestModseq !== null) {
+    return input.highestModseq === baseline.highestModseq ? 'skip' : 'search';
+  }
+  // No CONDSTORE on this connection/mailbox: fall back to the message count.
+  return input.messages === baseline.messages ? 'skip' : 'search';
+}
 
 // Unicode bidi override/embedding characters that can visually reverse a filename,
 // making "malware.exe" display as "malware.pdf" to the user.
@@ -2097,6 +2167,9 @@ export class ImapManager {
   declare folderSyncInflights: Map<string, Promise<boolean>>;
   declare spamMoveInflights: Map<string, Promise<number | null>>;
   declare _pendingFolderSyncs: Set<string>;
+  // `${accountId}:${folder}` -> last mailbox metadata a reconcile SEARCH ALL
+  // observed. In-memory only: a restart just reconciles every folder once.
+  declare _reconcileState: Map<string, ReconcileBaseline>;
   // Repair runs currently in flight per account — NOT "already attempted".
   // Whether the repair is done forever is decided by the durable marker in
   // account_maintenance_state; this set only prevents overlapping runs.
@@ -2153,6 +2226,7 @@ export class ImapManager {
     this.folderSyncInflights = new Map(); // `${accountId}:${folder}` -> running sync promise (coalesces concurrent demand)
     this.spamMoveInflights = new Map(); // `spam-move:${accountId}:${folder}:${uid}` -> running auto-move (exactly one IMAP MOVE per copy)
     this._pendingFolderSyncs = new Set(); // `${accountId}:${folder}` folders detected as changed, awaiting a sync tick
+    this._reconcileState = new Map(); // `${accountId}:${folder}` -> last reconciled mailbox metadata (see decideReconcileSearch)
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
@@ -2743,6 +2817,9 @@ export class ImapManager {
     if (flagTimer) { clearTimeout(flagTimer); this._flagDebounceTimers.delete(accountId); }
     const expungeTimer = this._expungeDebounceTimers.get(accountId);
     if (expungeTimer) { clearTimeout(expungeTimer); this._expungeDebounceTimers.delete(accountId); }
+    for (const key of this._reconcileState.keys()) {
+      if (key.startsWith(`${accountId}:`)) this._reconcileState.delete(key);
+    }
     evictPool(accountId);
   }
 
@@ -2950,9 +3027,58 @@ export class ImapManager {
 
   async _shouldAutoBackfillOnConnect(account: EmailAccountRow) {
     const profile = providerProfile(account);
-    if (profile.autoBackfillExistingOnConnect !== false) return true;
-    const existing = await query('SELECT 1 FROM messages WHERE account_id = $1 LIMIT 1', [account.id]);
-    return existing.rows.length === 0;
+    if (profile.autoBackfillExistingOnConnect === false) {
+      const existing = await query('SELECT 1 FROM messages WHERE account_id = $1 LIMIT 1', [account.id]);
+      if (existing.rows.length > 0) return false;
+      return true;
+    }
+    // Durable per-(folder, UIDVALIDITY) completion: when every folder the
+    // backfill would actually walk is already marked complete for the epoch it
+    // was last seen at, a reconnect has no historical gap. UIDVALIDITY is part
+    // of the marker key, so a server-side mailbox rebuild re-enables the walk.
+    try {
+      const folderRows = await query<{ path: string; uid_validity: number | string | null }>(
+        'SELECT path, uid_validity FROM folders WHERE account_id = $1 AND no_select IS NOT true',
+        [account.id]
+      );
+      const relevant = folderRows.rows.filter(row => {
+        if (row.path === 'INBOX') return true; // INBOX is always backfilled first
+        const lower = row.path.toLowerCase();
+        return !profile.skipFolderPatterns.some(pattern => lower.includes(pattern))
+          && !profile.skipFolderNames.includes(lower);
+      });
+      if (!relevant.length) return true; // nothing known yet (fresh account)
+      const markers = await query<{ key: string }>(
+        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND completed_at IS NOT NULL AND key LIKE $2',
+        [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`]
+      );
+      const keys = new Set(markers.rows.map(row => row.key));
+      if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
+        logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);
+        return false;
+      }
+    } catch (caught) {
+      // A marker read failure must never suppress the backfill.
+      logger.debug(`Backfill marker check failed for ${logAccount(account)}: ${toAppError(caught).message}`);
+    }
+    return true;
+  }
+
+  // Start at most `limit` queued folder syncs for one account, leaving the rest for
+  // the next tick. Returns how many were started (testable without a full sync tick).
+  _drainPendingFolderSyncs(account: EmailAccountRow, limit = MAX_PENDING_FOLDER_SYNCS_PER_TICK): number {
+    let started = 0;
+    for (const pendingKey of [...this._pendingFolderSyncs]) {
+      if (started >= limit) break;
+      if (!pendingKey.startsWith(`${account.id}:`)) continue;
+      const pendingFolder = pendingKey.slice(account.id.length + 1);
+      this._pendingFolderSyncs.delete(pendingKey);
+      setImmediate(() => {
+        this.syncFolderOnDemand(account, pendingFolder).catch(() => {});
+      });
+      started++;
+    }
+    return started;
   }
 
   // Extracted sync tick — runs on every interval tick for an account.
@@ -3116,14 +3242,9 @@ export class ImapManager {
         setImmediate(() => this._syncSpamFolder(syncAccount).catch(() => {}));
         // Drain folders whose STATUS UIDNEXT advanced while only IDLE-monitored INBOX was watched.
         // Each queued folder gets a fresh-client metadata sync so counts and new mail catch up.
-        for (const pendingKey of [...this._pendingFolderSyncs]) {
-          if (!pendingKey.startsWith(`${account.id}:`)) continue;
-          const pendingFolder = pendingKey.slice(account.id.length + 1);
-          this._pendingFolderSyncs.delete(pendingKey);
-          setImmediate(() => {
-            this.syncFolderOnDemand(syncAccount, pendingFolder).catch(() => {});
-          });
-        }
+        // Capped per tick: a mailbox with many changed folders would otherwise start an
+        // unbounded burst of background connections; the rest stay queued for later ticks.
+        this._drainPendingFolderSyncs(syncAccount);
       }
 
       // Some providers (e.g. Google) don't push flag changes via IDLE — poll on the
@@ -3613,37 +3734,43 @@ export class ImapManager {
   // succeeds (via mailbox.uidNext), so the next round compares against a post-sync baseline.
   async _refreshFolderStatuses(account: EmailAccountRow, client: ImapClient, listedPaths: Set<string>): Promise<void> {
     if (typeof client.status !== 'function') return;
-    let cached: { rows: Array<{ path: string; uid_next: number | null }> };
+    let cached: { rows: Array<{ path: string; uid_next: number | null; total_count: number | null; unread_count: number | null }> };
     try {
-      cached = await query<{ path: string; uid_next: number | null }>(
-        'SELECT path, uid_next FROM folders WHERE account_id = $1 AND uid_next IS NOT NULL',
+      cached = await query<{ path: string; uid_next: number | null; total_count: number | null; unread_count: number | null }>(
+        'SELECT path, uid_next, total_count, unread_count FROM folders WHERE account_id = $1 AND uid_next IS NOT NULL',
         [account.id]
       );
     } catch { return; }
-    for (const row of cached.rows) {
-      if (!listedPaths.has(row.path)) continue;
+    const rows = cached.rows.filter(row => listedPaths.has(row.path));
+    // Issue the STATUS commands a few at a time instead of one round trip after
+    // another for every cached folder. ImapFlow serializes commands on one
+    // connection, so this bounds the queue depth rather than the wire order.
+    await mapConcurrent(rows, FOLDER_STATUS_CONCURRENCY, async (row) => {
       try {
         const status = await client.status(row.path, { uidNext: true, messages: true, unseen: true });
         const serverUidNext = status.uidNext != null ? Number(status.uidNext) : null;
         const serverMessages = status.messages != null ? Number(status.messages) : null;
         const serverUnseen = status.unseen != null ? Number(status.unseen) : null;
         const prevUidNext = row.uid_next != null ? Number(row.uid_next) : null;
-        if (serverUidNext != null && prevUidNext != null && serverUidNext !== prevUidNext) {
-          // Do NOT write uid_next here — that would self-cancel the sync below.
-          // total/unread can be updated from STATUS since they don't gate the sync decision.
-          if (serverMessages != null || serverUnseen != null) {
-            await query(
-              'UPDATE folders SET total_count = COALESCE($1, total_count), unread_count = COALESCE($2, unread_count), updated_at = NOW() WHERE account_id = $3 AND path = $4',
-              [serverMessages, serverUnseen, account.id, row.path]
-            );
-          }
-          this._pendingFolderSyncs.add(`${account.id}:${row.path}`);
+        // Unchanged STATUS: nothing to persist and nothing to queue.
+        if (serverUidNext == null || prevUidNext == null || serverUidNext === prevUidNext) return;
+        // Do NOT write uid_next here — that would self-cancel the sync below.
+        // total/unread can be updated from STATUS since they don't gate the sync decision,
+        // but only when they actually differ from what is cached.
+        const prevMessages = row.total_count != null ? Number(row.total_count) : null;
+        const prevUnseen = row.unread_count != null ? Number(row.unread_count) : null;
+        if ((serverMessages != null && serverMessages !== prevMessages) || (serverUnseen != null && serverUnseen !== prevUnseen)) {
+          await query(
+            'UPDATE folders SET total_count = COALESCE($1, total_count), unread_count = COALESCE($2, unread_count), updated_at = NOW() WHERE account_id = $3 AND path = $4',
+            [serverMessages, serverUnseen, account.id, row.path]
+          );
         }
+        this._pendingFolderSyncs.add(`${account.id}:${row.path}`);
       } catch (caught) {
         const err = toAppError(caught);
         console.warn(`STATUS ${row.path} failed for ${logAccount(account)}: ${err.message}`);
       }
-    }
+    });
   }
 
   // Synchronization is metadata-first. Body warming belongs to the bounded
@@ -4182,6 +4309,30 @@ export class ImapManager {
         [account.id, folder]
       );
       const meta = folderMeta.rows[0];
+      // The UIDVALIDITY this run is proving. Every successful completion below
+      // records a durable marker for exactly this epoch, so a reconnect in the
+      // same epoch never re-walks the folder (and a server rebuild, which changes
+      // UIDVALIDITY, does).
+      let observedValidity: number | null = meta?.uid_validity ? Number(meta.uid_validity) : null;
+      const markComplete = async () => {
+        if (!observedValidity) return; // no epoch: a marker would be unverifiable
+        await query(
+          `INSERT INTO account_maintenance_state (account_id, key, completed_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (account_id, key) DO UPDATE SET completed_at = NOW()`,
+          [account.id, backfillCompleteKey(folder, observedValidity)]
+        );
+      };
+      if (observedValidity) {
+        const marker = await query(
+          'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND completed_at IS NOT NULL',
+          [account.id, backfillCompleteKey(folder, observedValidity)]
+        );
+        if (marker.rows.length) {
+          logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
+          return 'complete';
+        }
+      }
       if (meta?.uid_validity && Number(meta.total_count) > 0) {
         const countRow = await query(
           'SELECT COUNT(*) AS n FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
@@ -4189,6 +4340,7 @@ export class ImapManager {
         );
         if (Number(countRow.rows[0].n) >= Number(meta.total_count)) {
           logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — DB pre-check: ${countRow.rows[0].n} msgs ≥ cached total ${meta.total_count}`);
+          await markComplete();
           return 'complete';
         }
       }
@@ -4208,10 +4360,12 @@ export class ImapManager {
           const totalExists = openMailbox(bf)?.exists || 0;
           if (totalExists === 0) {
             logger.debug(`Backfill ${logAccount(account)}: mailbox empty`);
+            observedValidity = openMailbox(bf)?.uidValidity ? Number(openMailbox(bf)?.uidValidity) : observedValidity;
             await query(
               'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
               [account.id, folder]
             );
+            await markComplete();
             return 'complete';
           }
           serverUids = await searchUids(bf, { all: true });
@@ -4220,6 +4374,7 @@ export class ImapManager {
           // what is stored, purge stale rows so the diff below re-fetches everything.
           const box = openMailbox(bf);
           const currentValidity = box?.uidValidity ? Number(box.uidValidity) : null;
+          if (currentValidity) observedValidity = currentValidity;
           if (currentValidity) {
             const foldRow = await query(
               'SELECT uid_validity FROM folders WHERE account_id = $1 AND path = $2',
@@ -4266,6 +4421,7 @@ export class ImapManager {
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
       if (maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
+        await markComplete();
         return 'complete';
       }
 
@@ -4297,6 +4453,7 @@ export class ImapManager {
            WHERE account_id = $1 AND path = $2`,
           [account.id, folder]
         );
+        await markComplete();
         return 'complete';
       }
 
@@ -4444,7 +4601,9 @@ export class ImapManager {
       // affected folder (backfillAllFolders loops here); the client debounces. Gated cheaply
       // on gtd_enabled + changedCount>0 only.
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
-      return hadMessageErrors ? 'failed' : 'complete';
+      if (hadMessageErrors) return 'failed';
+      await markComplete();
+      return 'complete';
     } catch (caught) {
       const err = toAppError(caught);
       console.error(`Backfill failed for ${logAccount(account)}/${folder}:`, err.message);
@@ -5152,7 +5311,10 @@ export class ImapManager {
       ? (message, immutableIds) => immutableIds === undefined
         ? readNativePrefetchBody(account, message)
         : readNativePrefetchBody(account, message, immutableIds)
-      : message => this.fetchMessageBody(account, message.uid, message.folder));
+      : message => this.fetchMessageBody(account, message.uid, message.folder),
+      // Speculative warming must yield to the account's mail sync instead of
+      // competing with it for provider connections.
+      { isSyncRunning: () => this.syncingAccounts.has(accountId) || isGmailAccountSyncRunning(accountId) });
   }
 
   // Uses a fresh connection to avoid lock contention with sync connection.
@@ -6620,11 +6782,21 @@ export class ImapManager {
     if (marker.rows.length > 0 && marker.rows[0]?.completed_at) {
       return { foldersRefreshed: 0, uidsRecovered: 0 };
     }
-    const foldersResult = await query<{ path: string; no_select?: boolean | null }>(
-      `SELECT path, no_select FROM folders WHERE account_id = $1 AND no_select IS NOT true ORDER BY path`,
+    const foldersResult = await query<{ path: string; no_select?: boolean | null; special_use?: string | null }>(
+      `SELECT path, no_select, special_use FROM folders WHERE account_id = $1 ORDER BY path`,
       [account.id],
     );
-    const selectable = foldersResult.rows.filter(r => !r.no_select).map(r => r.path);
+    // Which folders the app actually stores mail in. A duplicate-view folder
+    // (Gmail All Mail / Starred / Important) that was never populated must not be
+    // "repaired" by ingesting the whole mailbox into it.
+    const populatedResult = await query<{ folder: string }>(
+      'SELECT DISTINCT folder FROM messages WHERE account_id = $1',
+      [account.id],
+    );
+    const selectable = planRelocateRepairFolders(
+      foldersResult.rows,
+      new Set(populatedResult.rows.map(row => row.folder)),
+    );
     // An empty local folder list proves nothing (e.g. a LIST that has not
     // succeeded yet): it must retry later, never record "repaired forever".
     if (selectable.length === 0) {
@@ -6642,12 +6814,13 @@ export class ImapManager {
     try {
       for (const folder of selectable) {
         try {
-          const recovered = await this.repairFolderMissingUids(account, folder);
+          // The repair reports what the SAME SEARCH ALL result still misses
+          // after ingest, so verification costs no second pass.
+          const { recovered, remaining } = await this.repairFolderMissingUids(account, folder);
           uidsRecovered += recovered;
           // A folder counts as refreshed only when its post-repair UID diff is
-          // empty: ingest failures (parse errors) return normally but leave the
-          // UID missing, and must NOT mark the repair complete.
-          const remaining = await this.remainingRepairUids(account, folder);
+          // empty: ingest failures (parse errors) leave the UID missing, and must
+          // NOT mark the repair complete.
           if (remaining.length === 0) {
             foldersRefreshed += 1;
           } else {
@@ -6678,11 +6851,13 @@ export class ImapManager {
   }
 
   // Repair one folder: diff the server UID set against local rows and fetch
-  // only the missing UIDs (metadata-only). Returns the recovered UID count.
-  // Note: a false return from ingestRepairMessage (parse failure) does NOT
-  // fail the folder here — runPostRelocateRepair re-diffs afterwards and
-  // withholds the durable marker until the UID set is actually complete.
-  async repairFolderMissingUids(account: EmailAccountRow, folder: string): Promise<number> {
+  // only the missing UIDs (metadata-only). Returns the recovered UID count and
+  // the UIDs that the SAME server result still lacks locally afterwards, so
+  // verification needs no second SEARCH ALL pass. A false return from
+  // ingestRepairMessage (parse failure) leaves its UID in `remaining`; a UID the
+  // server no longer returns from FETCH (vanished/phantom) is not counted as
+  // missing, matching the previous re-SEARCH verification.
+  async repairFolderMissingUids(account: EmailAccountRow, folder: string): Promise<{ recovered: number; remaining: number[] }> {
     return withFreshClient(account, async (client) => {
       const lock = await client.getMailboxLock(folder);
       let serverUids: number[];
@@ -6691,18 +6866,19 @@ export class ImapManager {
       } finally {
         lock.release();
       }
-      if (!serverUids.length) return 0;
+      if (!serverUids.length) return { recovered: 0, remaining: [] };
       const existing = await query<{ uid: number | string }>(
         'SELECT uid FROM messages WHERE account_id = $1 AND folder = $2',
         [account.id, folder],
       );
       const have = new Set(existing.rows.map(r => Number(r.uid)));
       const missing = serverUids.filter(uid => !have.has(Number(uid)));
-      if (!missing.length) return 0;
+      if (!missing.length) return { recovered: 0, remaining: [] };
       // Reuse the normal ingest path in small UID batches so parsing,
       // threading, conversation persistence and spam tagging all apply.
       // Metadata-only (no bodies): repair must not stall on slow servers.
       let recovered = 0;
+      const fetchedUids = new Set<number>();
       for (let i = 0; i < missing.length; i += REPAIR_BATCH_SIZE) {
         const batch = missing.slice(i, i + REPAIR_BATCH_SIZE);
         const lock2 = await client.getMailboxLock(folder);
@@ -6711,6 +6887,7 @@ export class ImapManager {
             uid: true, flags: true, envelope: true, bodyStructure: true,
             size: true, internalDate: true, headers: true,
           }, { uid: true })) {
+            if (msg.uid) fetchedUids.add(Number(msg.uid));
             const inserted = await this.ingestRepairMessage(account, folder, msg);
             if (inserted) recovered += 1;
           }
@@ -6718,30 +6895,15 @@ export class ImapManager {
           lock2.release();
         }
       }
-      return recovered;
-    });
-  }
-
-  // Post-repair verification for one folder: SEARCH ALL on the server minus
-  // local UIDs. Only an empty diff means the folder is actually complete —
-  // this also covers UIDs that vanished from the server mid-repair (no longer
-  // missing, so the folder still verifies clean).
-  async remainingRepairUids(account: EmailAccountRow, folder: string): Promise<number[]> {
-    return withFreshClient(account, async (client) => {
-      const lock = await client.getMailboxLock(folder);
-      let serverUids: number[];
-      try {
-        serverUids = await searchUids(client, { all: true });
-      } finally {
-        lock.release();
-      }
-      if (!serverUids.length) return [];
-      const existing = await query<{ uid: number | string }>(
+      // Verify against the UID set already fetched: only a UID the server
+      // actually returned and that is still absent locally is a real gap.
+      const after = await query<{ uid: number | string }>(
         'SELECT uid FROM messages WHERE account_id = $1 AND folder = $2',
         [account.id, folder],
       );
-      const have = new Set(existing.rows.map(r => Number(r.uid)));
-      return serverUids.filter(uid => !have.has(Number(uid)));
+      const haveAfter = new Set(after.rows.map(r => Number(r.uid)));
+      const remaining = serverUids.filter(uid => fetchedUids.has(uid) && !haveAfter.has(uid));
+      return { recovered, remaining };
     });
   }
 
@@ -6916,6 +7078,48 @@ export class ImapManager {
     }
   }
 
+  // Phase 1 of reconcileDeletes: read each folder's mailbox metadata and run UID
+  // SEARCH ALL only when it can have changed. UIDNEXT is deliberately not used —
+  // an expunge does not move it. CONDSTORE's HIGHESTMODSEQ is preferred because it
+  // moves on expunges too; without it, MESSAGES + UIDVALIDITY gate the pass and the
+  // scheduled daily sweep is the safety net. The baseline is recorded only after
+  // a successful SEARCH ALL, so a failed folder is retried on the next cycle.
+  async _collectReconcileServerUids(
+    account: EmailAccountRow,
+    client: ImapClient,
+    folders: string[],
+    now = Date.now(),
+  ): Promise<Map<string, Set<number>>> {
+    const serverUidsByFolder = new Map<string, Set<number>>();
+    for (const folder of folders) {
+      let serverUids: number[];
+      try {
+        const lock = await client.getMailboxLock(folder);
+        try {
+          const box = openMailbox(client);
+          const uidValidity = box?.uidValidity != null ? Number(box.uidValidity) : null;
+          const messages = box?.exists != null ? Number(box.exists) : 0;
+          // NOMODSEQ means the mailbox does not support mod-sequences, so a
+          // HIGHESTMODSEQ value (if any) is not a reliable change signal.
+          const highestModseq = !box?.noModseq && box?.highestModseq != null ? String(box.highestModseq) : null;
+          const key = `${account.id}:${folder}`;
+          const baseline = this._reconcileState.get(key);
+          if (decideReconcileSearch({ baseline, uidValidity, messages, highestModseq, now }) === 'skip') continue;
+          serverUids = await searchUids(client, { all: true });
+          this._reconcileState.set(key, { uidValidity, messages, highestModseq, fullSweepAt: now });
+        } finally {
+          lock.release();
+        }
+      } catch (err) {
+        // Folder may no longer exist on server or be temporarily inaccessible — skip it.
+        console.warn(`Reconcile: could not open ${logAccount(account)}/${folder}: ${extractImapError(err)}`);
+        continue;
+      }
+      serverUidsByFolder.set(folder, new Set(serverUids));
+    }
+    return serverUidsByFolder;
+  }
+
   // Compare the server's UID set for every folder that has local messages against our DB
   // and hard-delete rows whose UIDs no longer exist on the server (deleted by another
   // client). Phase 1: collect all server UID sets via one pool connection (IMAP-only, no
@@ -6946,21 +7150,8 @@ export class ImapManager {
     const serverUidsByFolder = new Map(); // folder -> Set<number>
     try {
       await withFreshClient(account, async (client) => {
-        for (const folder of folders) {
-          let serverUids;
-          try {
-            const lock = await client.getMailboxLock(folder);
-            try {
-              serverUids = await searchUids(client, { all: true });
-            } finally {
-              lock.release();
-            }
-          } catch (err) {
-            // Folder may no longer exist on server or be temporarily inaccessible — skip it.
-            console.warn(`Reconcile: could not open ${logAccount(account)}/${folder}: ${extractImapError(err)}`);
-            continue;
-          }
-          serverUidsByFolder.set(folder, new Set(serverUids));
+        for (const [folder, uids] of await this._collectReconcileServerUids(account, client, folders)) {
+          serverUidsByFolder.set(folder, uids);
         }
       });
     } catch (err) {
@@ -7077,6 +7268,46 @@ export function evaluateFolderStatusChange({
     totalChanged: serverMessages != null && serverMessages !== cachedTotal,
     unseenChanged: serverUnseen != null && serverUnseen !== cachedUnseen,
   };
+}
+
+/**
+ * Folders the one-time post-relocate repair should walk.
+ *
+ * Without an All Mail mailbox every selectable folder is repaired, exactly as
+ * before. With one, All Mail is the single corpus for the common folders (it
+ * contains every message except Spam and Trash) but only when the account
+ * already stores mail there: Inboxora deliberately never populates All Mail
+ * from sync/backfill, and repairing it would duplicate the whole mailbox under
+ * a view the app keeps empty. Spam and Trash are always covered separately
+ * because All Mail excludes them. Folders holding local rows are covered when
+ * All Mail is not, since that is where a collapsed copy can be missing.
+ */
+export function planRelocateRepairFolders(
+  rows: Array<{ path: string; special_use?: string | null; no_select?: boolean | null }>,
+  populatedFolders: ReadonlySet<string>,
+): string[] {
+  const selectable = rows.filter(row => !row.no_select);
+  const special = (row: { special_use?: string | null }) => String(row.special_use || '').toLowerCase();
+  const allMail = selectable.find(row => special(row) === '\\all');
+  // No All Mail mailbox: repair every selectable folder, exactly as before.
+  if (!allMail) return selectable.map(row => row.path);
+  const repairAllMail = populatedFolders.has(allMail.path);
+  const planned: string[] = [];
+  const add = (path: string) => { if (!planned.includes(path)) planned.push(path); };
+  if (repairAllMail) add(allMail.path);
+  // All Mail excludes Spam and Trash, so they always get their own pass.
+  for (const row of selectable) {
+    if (special(row) === '\\junk' || special(row) === '\\trash') add(row.path);
+  }
+  if (!repairAllMail) {
+    for (const row of selectable) {
+      if (!populatedFolders.has(row.path)) continue;
+      // Duplicate views are only worth repairing through All Mail above.
+      if (['\\all', '\\starred', '\\important'].includes(special(row))) continue;
+      add(row.path);
+    }
+  }
+  return planned;
 }
 
 /** Parsed message shape the ingest upsert consumes (subset of parseMessage output). */

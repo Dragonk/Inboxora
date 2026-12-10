@@ -225,6 +225,44 @@ describe('reading a Gmail message body and its attachments', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('reuses the fetched MIME tree for part references instead of re-reading the message', async () => {
+    const message: GmailMessage = {
+      id: 'm1',
+      payload: {
+        mimeType: 'multipart/mixed',
+        parts: [{ partId: '1', mimeType: 'text/plain', filename: 'note.txt', body: { size: 3, data: base64url('abc') } }],
+      },
+    };
+    const fetchMock = vi.fn(async () => jsonResponse(message));
+    vi.stubGlobal('fetch', fetchMock);
+    const content = await fetchGmailMessageContent(OPTIONS, 'm1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const attachments = collectGmailAttachments({ ...message, payload: content.payload ?? null });
+    expect(attachments).toMatchObject([{ part: 'gmail-part:1' }]);
+    expect((await fetchGmailAttachmentBytes(OPTIONS, 'm1', attachments[0]!.part, 1024, content.payload)).toString('utf8')).toBe('abc');
+    // The whole message was not fetched a second time for the part.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches inline images with bounded concurrency', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      inFlight--;
+      return jsonResponse({ size: 4, data: base64url('PNG!') });
+    }));
+    const inline = Array.from({ length: 6 }, (_, index) => ({
+      part: `att-${index}`, filename: `i${index}.png`, type: 'image/png', size: 4, isInline: true, contentId: `cid-${index}`,
+    }));
+    const collected = await collectGmailInlineImages(OPTIONS, 'm1', inline);
+    expect(collected).toHaveLength(6);
+    expect(maxInFlight).toBeGreaterThan(1); // overlapped
+    expect(maxInFlight).toBeLessThanOrEqual(3); // but bounded
+  });
+
   it('reads the source headers from the provider and folds them onto one line each', async () => {
     const message: GmailMessage = {
       id: 'm1',

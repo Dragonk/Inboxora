@@ -120,6 +120,12 @@ export function gmailMaintenanceDue(
  */
 const gmailAccountQueues = new Map<string, Promise<unknown>>();
 
+/** Whether this process is currently running a Gmail sync (label or message pass)
+ * for the account. Used to pause speculative body prefetch while sync owns the mailbox. */
+export function isGmailAccountSyncRunning(accountId: string): boolean {
+  return gmailAccountQueues.has(accountId);
+}
+
 export async function withGmailAccountLock<T>(accountId: string, run: () => Promise<T>): Promise<T> {
   const previous = gmailAccountQueues.get(accountId) ?? Promise.resolve();
   let release!: () => void;
