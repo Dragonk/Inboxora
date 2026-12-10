@@ -6,8 +6,6 @@ import { applyTheme, getInitialTheme } from './themes.ts';
 import { applyFontSet, effectiveFontSet } from './fonts.ts'; // still used for the instant localStorage apply on mount
 import { applyLayout } from './layouts.ts';
 import { savedPanelWidth } from './utils/panelWidth.ts';
-import LoginPage from './components/LoginPage.tsx';
-import MailApp from './components/MailApp.tsx';
 import LockScreen from './components/LockScreen.tsx';
 import RecoveryEmailConfirm from './components/RecoveryEmailConfirm.tsx';
 import DesktopTitleBar from './components/desktop/DesktopTitleBar.tsx';
@@ -19,6 +17,28 @@ import { pendingMcpReturn, rememberMcpReturn } from './utils/mcp.ts';
 // preview stack. They are only reachable on two routes, so keeping them out of
 // the entry chunk removes ~126 KB gzip from the first load.
 const McpPage = lazy(() => import('./components/mcp/McpPage.tsx'));
+// The mail workspace and the login form are route-level trees. Splitting them
+// keeps the signed-out screen from downloading the whole workspace (and vice
+// versa); each chunk is loaded only when its route actually renders.
+const MailApp = lazy(() => import('./components/MailApp.tsx'));
+const LoginPage = lazy(() => import('./components/LoginPage.tsx'));
+
+// Neutral full-screen placeholder for a route chunk. It reads the already
+// applied theme variables, so a split route never flashes a different surface.
+function RouteFallback() {
+  return (
+    <div style={{
+      height: 'var(--app-height, 100svh)', display: 'flex', alignItems: 'center',
+      justifyContent: 'center', background: 'var(--bg-primary)'
+    }}>
+      <div style={{
+        width: 40, height: 40, borderRadius: '50%',
+        border: '2px solid var(--border)', borderTopColor: 'var(--accent)',
+        animation: 'spin 0.8s linear infinite'
+      }} />
+    </div>
+  );
+}
 
 function McpLogin() {
   const location = useLocation();
@@ -133,7 +153,7 @@ export default function App() {
     }
 
     api.me()
-      .then(async (data) => {
+      .then((data) => {
         setUser(data.user);
         // Server is authoritative for the screen lock (#235). Reconcile the overlay:
         // show it if the session is locked; clear a stale client lock otherwise. Skip
@@ -143,9 +163,14 @@ export default function App() {
           return;
         }
         if (localStorage.getItem('mailflow_locked') === '1') setLocked(false);
-        // Load server preferences after confirming auth — overwrites localStorage so
-        // settings survive cache clears and stay consistent across devices.
-        await loadPreferences();
+        // Server preferences overwrite localStorage so settings survive cache clears
+        // and stay consistent across devices, but the locally stored values are
+        // already applied, so the shell must not wait for this request: accounts,
+        // unread counts and the scheduled queue start fetching as soon as /auth/me
+        // resolves, in parallel with /auth/preferences.
+        void loadPreferences().catch((err: unknown) => {
+          console.warn('Failed to load preferences:', err);
+        });
       })
       .catch(() => {
         const params = new URLSearchParams(window.location.search);
@@ -171,30 +196,23 @@ export default function App() {
         {/* No in-app toolbar exists yet, but the hidden-title-bar Electron window
             still needs a draggable strip while the session is checked. */}
         <DesktopTitleBar variant="drag" />
-        <div style={{
-          height: 'var(--app-height, 100svh)', display: 'flex', alignItems: 'center',
-          justifyContent: 'center', background: 'var(--bg-primary)'
-        }}>
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16 }}>
-          <div style={{
-            width: 40, height: 40, borderRadius: '50%',
-            border: '2px solid var(--border)',
-            borderTopColor: 'var(--accent)',
-            animation: 'spin 0.8s linear infinite'
-          }} />
-          <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-        </div>
-      </div>
+        <RouteFallback />
       </>
     );
   }
 
+  // The lock screen is deliberately NOT lazy: it must render synchronously from
+  // the entry chunk, even offline or after a failed chunk fetch, or a locked
+  // session could be delayed or left unlocked. The mail workspace is never
+  // mounted underneath it - the branches below replace it, they do not overlay
+  // it - and the lock transition is a plain render, never a startTransition
+  // (which could keep the mail UI interactive while the lock is pending).
   return (
     <>
       {/* Login and lock screens have no app toolbar, but the Electron window still
           needs a draggable strip because its native title bar is hidden. */}
       {(!user || isLocked) && <DesktopTitleBar variant="drag" />}
-      <Suspense fallback={null}>
+      <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route path="/ai/mcp/authorize" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
           <Route path="/ai/mcp/confirm/:id" element={user ? (isLocked ? <LockScreen/> : <McpPage key={authEpoch}/>) : <McpLogin/>}/>
