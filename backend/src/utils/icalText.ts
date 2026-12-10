@@ -22,19 +22,43 @@ export function escapeICalendarParameter(value: unknown): string {
   return /[;:,]/.test(text) ? `"${text.replace(/"/g, '')}"` : text;
 }
 
-/** Fold one logical line into physical lines of at most 75 octets. */
-export function foldICalendarLine(line: string): string {
+/** UTF-8 octet length of one code point, without allocating. */
+function utf8Length(character: string): number {
+  const code = character.codePointAt(0) ?? 0;
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+}
+
+/**
+ * Fold one logical line into physical lines of at most `firstLimit` octets
+ * (first line) and `continuationLimit` octets (every line after the CRLF and
+ * its leading space). One pass with a running octet count: each character is
+ * measured once, so the cost is linear in the line length.
+ */
+export function foldICalendarLineWithLimits(line: string, firstLimit: number, continuationLimit: number): string {
   if (Buffer.byteLength(line, 'utf8') <= 75) return line;
   const chunks: string[] = [];
   let chunk = '';
+  let chunkBytes = 0;
+  let limit = firstLimit;
   for (const character of line) {
-    if (Buffer.byteLength(chunk + character, 'utf8') > 74) {
+    const bytes = utf8Length(character);
+    if (chunkBytes + bytes > limit) {
       chunks.push(chunk);
       chunk = character;
-    } else chunk += character;
+      chunkBytes = bytes;
+      limit = continuationLimit;
+    } else {
+      chunk += character;
+      chunkBytes += bytes;
+    }
   }
   chunks.push(chunk);
   return chunks.join('\r\n ');
+}
+
+/** Fold one logical line into physical lines of at most 75 octets. */
+export function foldICalendarLine(line: string): string {
+  return foldICalendarLineWithLimits(line, 74, 74);
 }
 
 /** A `Date` as an iCalendar UTC date-time (`YYYYMMDDTHHMMSSZ`). */

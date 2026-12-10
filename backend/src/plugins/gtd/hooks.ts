@@ -13,7 +13,7 @@ import { runGtdTransitions, threadKeysForMessageIds, threadKeysInFolders, runTra
 import type { TransitionMailEngine } from './gtdTransitions.js';
 import { emitGtdIfRelevant } from './gtdSections.js';
 import { deleteUserPet } from './gtdPet.js';
-import { logger, getThreadKeyForUid, listUserAccounts, getAccountConfig, setAccountConfig, toAppError } from '../api.js';
+import { logger, getThreadKeyForUid, listUserAccounts, getAccountConfig, getAccountConfigs, setAccountConfig, toAppError } from '../api.js';
 import type { PluginContext } from '../api.js';
 
 // Pure helper: candidate INBOX ids minus the ones a rule genuinely deleted.
@@ -247,6 +247,27 @@ export async function enrichAccount({ account }: { account: GtdAccount }): Promi
     gtd_enabled: cfg?.enabled === true,
     gtd_folders: (cfg?.folders && typeof cfg.folders === 'object') ? cfg.folders : {},
   };
+}
+
+// collectHook('enrichAccounts'): the batched form of enrichAccount for the accounts
+// list endpoint. One plugin-config read covers every account id instead of one
+// query per account; the result maps account id -> field patch (same fields as
+// enrichAccount, defaults included).
+export async function enrichAccounts({ accounts }: { accounts: GtdAccount[] }): Promise<Record<string, Record<string, unknown>>> {
+  const ids = [...new Set((accounts ?? [])
+    .map(account => account?.id)
+    .filter((id): id is string => typeof id === 'string' && Boolean(id)))];
+  const patches: Record<string, Record<string, unknown>> = {};
+  if (!ids.length) return patches;
+  const configs = await getAccountConfigs('gtd', ids);
+  for (const id of ids) {
+    const cfg = configs[id] ?? {};
+    patches[id] = {
+      gtd_enabled: cfg?.enabled === true,
+      gtd_folders: (cfg?.folders && typeof cfg.folders === 'object') ? cfg.folders : {},
+    };
+  }
+  return patches;
 }
 
 // collectHook('validateAccountSettings'): the account-settings PATCH endpoint lets a plugin

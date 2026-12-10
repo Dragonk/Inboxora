@@ -8,10 +8,33 @@ import { THEMES } from '../themes.ts';
 import { FONT_SETS } from '../fonts.ts';
 import { LAYOUTS } from '../layouts.ts';
 
+interface BootLink {
+  tagName: 'LINK';
+  rel: string;
+  href: string;
+  as: string;
+  type: string;
+  crossOrigin: string;
+  attributes: Map<string, string>;
+  setAttribute: (name: string, value: string) => void;
+  getAttribute: (name: string) => string | null;
+}
+
 interface BootEnvironment {
   attributes: Map<string, string>;
   styleProperties: Map<string, string>;
   styles: Array<{ id: string; textContent: string }>;
+  links: BootLink[];
+}
+
+function createLink(): BootLink {
+  const attributes = new Map<string, string>();
+  return {
+    tagName: 'LINK', rel: '', href: '', as: '', type: '', crossOrigin: '',
+    attributes,
+    setAttribute: (name, value) => { attributes.set(name, value); },
+    getAttribute: name => attributes.get(name) ?? null,
+  };
 }
 
 // A minimal DOM/localStorage stand-in: the boot script is deliberately plain
@@ -21,6 +44,7 @@ function runBoot(stored: Record<string, string>, { prefersDark = false }: { pref
   const attributes = new Map<string, string>();
   const styleProperties = new Map<string, string>();
   const styles: Array<{ id: string; textContent: string }> = [];
+  const links: BootLink[] = [];
   const documentElement = {
     setAttribute: (name: string, value: string) => { attributes.set(name, value); },
     style: { setProperty: (name: string, value: string) => { styleProperties.set(name, value); } },
@@ -28,16 +52,20 @@ function runBoot(stored: Record<string, string>, { prefersDark = false }: { pref
   const document = {
     documentElement,
     head: {
-      appendChild: (element: { id: string; textContent: string }) => { styles.push(element); return element; },
+      appendChild: (element: { tagName?: string }) => {
+        if (element.tagName === 'LINK') links.push(element as BootLink);
+        else styles.push(element as { id: string; textContent: string });
+        return element;
+      },
     },
-    createElement: (tag: string) => ({ tagName: tag.toUpperCase(), id: '', textContent: '' }),
+    createElement: (tag: string) => (tag === 'link' ? createLink() : { tagName: tag.toUpperCase(), id: '', textContent: '' }),
   };
   const window = {
     localStorage: { getItem: (key: string) => (Object.hasOwn(stored, key) ? stored[key] : null) },
     matchMedia: (query: string) => ({ matches: prefersDark && query.includes('dark') }),
   };
   runInNewContext(buildAppearanceBootScript(), { document, window });
-  return { attributes, styleProperties, styles };
+  return { attributes, styleProperties, styles, links };
 }
 
 describe('appearance boot script', () => {
@@ -75,6 +103,36 @@ describe('appearance boot script', () => {
     assert.equal(saved.styleProperties.get('--font-sans'), FONT_SETS.editorial.vars['--font-sans']);
     const retro = runBoot({ mailflow_theme_mode: 'light', mailflow_theme_light: 'winxp', mailflow_font: 'editorial' });
     assert.equal(retro.styleProperties.get('--font-sans'), FONT_SETS.winxp.vars['--font-sans']);
+  });
+
+  it('loads only the active font set stylesheets and preloads its latin faces', () => {
+    const editorial = runBoot({ mailflow_font: 'editorial' });
+    const sheets = editorial.links.filter(link => link.rel === 'stylesheet');
+    assert.deepEqual(
+      sheets.map(link => link.attributes.get('data-font-family')),
+      ['Lato', 'Fira Code', 'Playfair Display', 'JetBrains Mono'],
+    );
+    assert.ok(sheets.every(link => /^\/fonts\/families\/[a-z0-9-]+\.css\?v=[0-9a-f]{8}$/.test(link.href)));
+    const preloads = editorial.links.filter(link => link.rel === 'preload');
+    assert.equal(preloads.length, 4);
+    for (const link of preloads) {
+      assert.equal(link.as, 'font');
+      assert.equal(link.type, 'font/woff2');
+      assert.equal(link.crossOrigin, 'anonymous');
+      assert.match(link.href, /^\/fonts\/[a-z0-9]+\/[^/]+\.woff2$/);
+    }
+    // Families of another set are not requested at boot.
+    const requested = editorial.links.map(link => link.href).join('\n');
+    assert.ok(!requested.includes('/fonts/families/dm-sans.css'));
+    assert.ok(!requested.includes('/fonts/families/fraunces.css'));
+  });
+
+  it('loads no bundled family for a system-font set beyond the chrome font', () => {
+    const windowsXp = runBoot({ mailflow_theme_mode: 'light', mailflow_theme_light: 'winxp', mailflow_font: 'editorial' });
+    const families = windowsXp.links
+      .filter(link => link.rel === 'stylesheet')
+      .map(link => link.attributes.get('data-font-family'));
+    assert.deepEqual(families, ['JetBrains Mono']);
   });
 
   it('applies the saved layout and list width', () => {

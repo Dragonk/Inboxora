@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // getGtdConfig reads per-account config from the plugin config store and folds in per-user plugin
 // activation; default activation on so the config/folder assertions exercise the enabled path. A
 // dedicated test flips it off.
-vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn() }));
+vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn(), getAccountConfigs: vi.fn() }));
 vi.mock('../activation.js', () => ({ isPluginActivatedForAccount: vi.fn() }));
 
 import { getAccountConfig as __mock_getAccountConfig } from '../accountConfig.js';

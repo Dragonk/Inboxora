@@ -140,7 +140,7 @@ describe('sendCalendarInvitation', () => {
     createAccountSmtpTransport.mockResolvedValue({ account: { email_address: 'organizer@example.test' }, transport });
 
     await sendCalendarInvitation({
-      account: { id: 'account-1' }, attendees: ['guest@example.test'], summary: 'Release ' + 'ż'.repeat(40),
+      account: { id: 'account-1' }, attendees: ['guest@example.test'], summary: 'Release ' + 'ż'.repeat(40) + ' 🚀'.repeat(30),
       uid: 'event-5', startsAt: new Date('2026-09-01T00:00:00.000Z'), endsAt: new Date('2026-09-02T00:00:00.000Z'),
     });
 
@@ -148,6 +148,10 @@ describe('sendCalendarInvitation', () => {
     expect(content).toContain('SUMMARY:Release ');
     expect(content).toContain('\r\n ');
     for (const line of content.split('\r\n')) expect(Buffer.byteLength(line, 'utf8')).toBeLessThanOrEqual(75);
+    // Unfolding restores the long UTF-8 summary exactly: no split code point, no loss.
+    const unfolded = content.replace(/\r\n[ \t]/g, '');
+    expect(unfolded).toContain(`SUMMARY:Release ${'ż'.repeat(40)}${' 🚀'.repeat(30)}`);
+    expect(unfolded).not.toContain('\uFFFD');
   });
 
   it('marks invitation revisions and cancellations with their iCalendar method and sequence', async () => {

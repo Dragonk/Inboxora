@@ -18,7 +18,7 @@ vi.mock('./gtdConfig.js', async (importOriginal) => {
 });
 // Per-account config store: the route reads the stored folders from here and persists the
 // reconciled effective paths back. Mocked at the source so the api.js barrel re-export resolves here.
-vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn(), setAccountConfig: vi.fn() }));
+vi.mock('../accountConfig.js', () => ({ getAccountConfig: vi.fn(), getAccountConfigs: vi.fn(), setAccountConfig: vi.fn() }));
 
 import express from 'express';
 import { query as __mock_query } from '../../services/db.js';

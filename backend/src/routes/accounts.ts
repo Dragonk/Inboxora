@@ -141,18 +141,18 @@ router.get('/', async (req, res) => {
   }
 
   // Let plugins re-attach their own account-scoped fields (GTD: gtd_enabled/gtd_folders, no longer
-  // columns) so the client sees them as before. Each enrichAccount handler returns a field patch.
-  const enriched = await Promise.all(result.rows.map(async (a: EmailAccountRow) => {
-    const patches = await pluginRegistry.collectHook<Record<string, unknown>>('enrichAccount', { account: a });
-    return {
-      ...a,
-      ...Object.assign({}, ...patches),
-      signature: a.signature ? sanitizeSignature(a.signature) : a.signature,
-      aliases: (aliasMap[a.id] || []).map(alias => ({
-        ...alias,
-        signature: alias.signature ? sanitizeSignature(alias.signature) : alias.signature,
-      })),
-    };
+  // columns) so the client sees them as before. The batched hook reads every account's plugin
+  // config in one query and returns a patch map keyed by account id.
+  const enrichments = await pluginRegistry.collectHook<Record<string, Record<string, unknown>>>('enrichAccounts', { accounts: result.rows });
+  const enrichmentsByAccount: Record<string, Record<string, unknown> | undefined> = Object.assign({}, ...enrichments);
+  const enriched = result.rows.map((a: EmailAccountRow) => ({
+    ...a,
+    ...enrichmentsByAccount[a.id],
+    signature: a.signature ? sanitizeSignature(a.signature) : a.signature,
+    aliases: (aliasMap[a.id] || []).map(alias => ({
+      ...alias,
+      signature: alias.signature ? sanitizeSignature(alias.signature) : alias.signature,
+    })),
   }));
   res.json(enriched);
 });
@@ -925,14 +925,21 @@ router.delete('/:id/aliases/:aliasId', async (req, res) => {
 
 router.get('/:id/folders', async (req, res) => {
   const { id } = req.params;
-  const check = await query<{ id: string }>('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
-
-  const result = await query(
-    'SELECT * FROM folders WHERE account_id = $1 ORDER BY path',
-    [id]
+  // Ownership and the folder list in one round trip. The LEFT JOIN keeps an owned
+  // account with no folders distinguishable from a missing/foreign one: it yields
+  // one row of NULL folder columns, while a missing account yields no row at all.
+  // No ETag: folders.updated_at exists, but unread/total counters and other
+  // mutations update the row without bumping it, so it cannot validate this body.
+  const result = await query<{ id: string | null }>(
+    `SELECT f.*
+       FROM email_accounts a
+       LEFT JOIN folders f ON f.account_id = a.id
+      WHERE a.id = $1 AND a.user_id = $2
+      ORDER BY f.path`,
+    [id, req.session.userId]
   );
-  res.json(result.rows);
+  if (!result.rows.length) return res.status(404).json({ error: 'Account not found' });
+  res.json(result.rows.filter(row => row.id !== null));
 });
 
 router.get('/:id/index-status', async (req, res) => {
