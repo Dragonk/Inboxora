@@ -7,40 +7,35 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.9-informational" alt="Version 4.4.9">
+  <img src="https://img.shields.io/badge/version-4.4.10-informational" alt="Version 4.4.10">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.9.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.9)
+**Current release: 4.4.10.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.10)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.9
+## What's new in 4.4.10
 
-A performance pass across the whole application, driven by a full audit of the mail, calendar,
-contacts, search, MCP, sync and worker paths.
+A follow-up to the 4.4.9 performance release with the fixes that landed after it.
 
-- **Faster mailbox navigation.** Message lists stop after the requested page instead of counting
-  the whole mailbox on every page; folder membership uses an ordered indexed predicate; threads
-  page by keyset; views are cached and prefetched in memory; the message list is virtualized.
-- **Faster sync.** Gmail baselines skip already-seen threads and history deltas resume in bounded
-  pages; Graph batches page ingest and calendar expansion, resumes folder syncs from a cursor and
-  no longer blocks account creation on a baseline; IMAP persists a FETCH page in one transaction
-  and bounds new-mail fetches.
-- **Faster actions.** Bulk moves resolve provider metadata once and run bounded; rules batch their
-  provider actions and run in the background; unread counters are signed deltas instead of full
-  recounts.
-- **Faster rendering.** Only the active locale, the MCP route and the startup routes are loaded
-  initially; the frontend subscribes to store fields instead of the whole store; message bodies are
-  sanitized once, cached by size and measured in batched frames.
-- **Safer serving.** Attachment downloads and ZIPs stream with bounded memory, remote-image
-  blocking and ClamAV ordering are unchanged, and several quadratic HTML scanners were replaced by
-  linear passes.
+- **Attachment previews are bounded.** Thumbnails above 8 MB are never fetched and supported
+  images decode at chip size; only the PDF pages near the viewport are mounted (with exact geometry
+  placeholders), and search and print yield to the interface; DOCX re-zips in the attachment worker;
+  the HTML preview parses each style block once and caps its size.
+- **Gmail sync writes less.** Label changes are diffed and applied set-based, deleting a label
+  re-homes messages in bounded lease-fenced batches instead of one long lock, and flag-only history
+  entries no longer re-read the whole thread.
+- **The provider journal is pruned safely.** Storage maintenance removes terminal
+  `provider_operations` rows older than 90 days - never ones that could still be replayed or that a
+  pending intent, readback, removal or calendar receipt references.
+- **Conversation reads are lighter.** Alias resolution is one recursive query (previously up to 20)
+  and the conversation routes no longer hold a pooled connection across sequential reads.
 
-See the release notes for [4.4.9](docs/wiki/Release-notes-4.4.9.md) for the full changes and
+See the release notes for [4.4.10](docs/wiki/Release-notes-4.4.10.md) for the full changes and
 upgrade notes.
 
 ## Highlights
@@ -111,8 +106,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.9/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.9/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.10/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.10/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d
