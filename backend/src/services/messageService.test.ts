@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('./db.js', () => ({ query: vi.fn() }));
 
 const { query } = vi.mocked(await import('./db.js'));
-import { listMessages } from './messageService.js';
+import { decodeMailListCursor, encodeMailListCursor, listMessages } from './messageService.js';
 import { populatedMessageSql } from './messageVisibility.js';
 
 beforeEach(() => {
@@ -39,14 +39,14 @@ describe('listMessages — account scope', () => {
 
     const result = await listMessages({ userId: 'user-1' });
 
-    expect(result).toEqual({ messages: [], total: 0, hasMore: false });
+    expect(result).toEqual({ messages: [], total: 0, hasMore: false, nextCursor: null });
     expect(query).toHaveBeenCalledOnce();
   });
 
   it('returns no rows rather than another mailbox for an unavailable explicit account', async () => {
     query.mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] });
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-other' });
-    expect(result).toEqual({ messages: [], total: 0, hasMore: false });
+    expect(result).toEqual({ messages: [], total: 0, hasMore: false, nextCursor: null });
     expect(query).toHaveBeenCalledOnce();
   });
 
@@ -219,30 +219,31 @@ describe('listMessages — page totals and hasMore', () => {
 });
 
 
-// Threaded mode: 3 query calls at offset 0 — accounts, thread CTE, thread count
+// Threaded mode: 2 query calls at offset 0 — accounts, then one page query that
+// carries the thread count as a window over the shared membership CTE.
 describe('listMessages — threaded mode', () => {
   it('returns thread count as total, ignoring the cached folder count', async () => {
     query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })                       // accounts
-      .mockResolvedValueOnce({ rows: [{ id: 'msg-1' }] })                       // thread CTE
-      .mockResolvedValueOnce({ rows: [{ total: 5 }] });                          // thread count
+      .mockResolvedValueOnce({ rows: [{ id: 'msg-1', page_rank: 1, total_threads: 5 }] }); // thread page + count
 
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true });
 
     expect(result.total).toBe(5);
     expect(result.threaded).toBe(true);
     expect(result.messages).toHaveLength(1);
-    expect(query).toHaveBeenCalledTimes(3);
-    expect(String(query.mock.calls[1][0])).toContain('EXISTS (');
-    expect(String(query.mock.calls[1][0])).not.toContain('LEFT JOIN contacts');
-    expect(String(query.mock.calls[1][0])).not.toContain('COUNT(*)::int AS n');
+    expect(query).toHaveBeenCalledTimes(2);
+    const pageSql = String(query.mock.calls[1][0]);
+    expect(pageSql).toContain('EXISTS (');
+    expect(pageSql).not.toContain('LEFT JOIN contacts');
+    expect(pageSql).toContain('COUNT(*) OVER () AS total_threads');
     expect(result.hasMore).toBe(false);
   });
 
   it('does not run the thread count for a later page and derives hasMore from the extra thread', async () => {
     query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
-      .mockResolvedValueOnce({ rows: [{ id: 't-1' }, { id: 't-2' }, { id: 't-3' }] });
+      .mockResolvedValueOnce({ rows: [{ id: 't-1', page_rank: 3 }, { id: 't-2', page_rank: 4 }, { id: 't-3', page_rank: 5 }] });
 
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2, offset: 2 });
 
@@ -250,7 +251,7 @@ describe('listMessages — threaded mode', () => {
     expect(result.hasMore).toBe(true);
     expect(result.messages.map(row => row.id)).toEqual(['t-1', 't-2']);
     expect(query).toHaveBeenCalledTimes(2);
-    expect(String(query.mock.calls[1][0])).not.toContain('counted_threads');
+    expect(String(query.mock.calls[1][0])).not.toContain('COUNT(*) OVER ()');
     expect(query.mock.calls[1]?.[1]?.slice(-2)).toEqual([3, 2]);
   });
 
@@ -258,11 +259,10 @@ describe('listMessages — threaded mode', () => {
     query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
       .mockResolvedValueOnce({ rows: [
-        { id: 't-2', page_rank: 2 },
-        { id: 't-3', page_rank: 3 },
-        { id: 't-1', page_rank: 1 },
-      ] })
-      .mockResolvedValueOnce({ rows: [{ total: 5 }] });
+        { id: 't-2', page_rank: 2, total_threads: 5 },
+        { id: 't-3', page_rank: 3, total_threads: 5 },
+        { id: 't-1', page_rank: 1, total_threads: 5 },
+      ] });
 
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2 });
 
@@ -274,15 +274,14 @@ describe('listMessages — threaded mode', () => {
 
   it('reports hasMore false when the thread page is exactly the limit', async () => {    query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
-      .mockResolvedValueOnce({ rows: [{ id: 't-1' }, { id: 't-2' }] })
-      .mockResolvedValueOnce({ rows: [{ total: 2 }] });
+      .mockResolvedValueOnce({ rows: [{ id: 't-1', page_rank: 1, total_threads: 2 }, { id: 't-2', page_rank: 2, total_threads: 2 }] });
 
     const result = await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true, limit: 2 });
 
     expect(result.total).toBe(2);
     expect(result.hasMore).toBe(false);
     expect(result.messages).toHaveLength(2);
-    expect(query).toHaveBeenCalledTimes(3);
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
   it('uses stable message-id tie-breakers for threaded representatives and pages', async () => {
@@ -362,19 +361,17 @@ describe('listMessages — threaded mode', () => {
   it('keeps equal legacy thread keys separate per account in unified threaded view', async () => {
     query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }, { id: 'acc-2' }] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [{ total: 2 }] });
+      .mockResolvedValueOnce({ rows: [] });
 
     await listMessages({ userId: 'user-1', threaded: true });
 
     const cteSql = query.mock.calls[1][0];
-    const countSql = query.mock.calls[2][0];
     expect(cteSql).toContain("m.account_id::text || ':' || m.thread_key");
     expect(cteSql).toContain('SELECT m.account_id, m.thread_key AS thread_bucket');
     expect(cteSql).toContain('GROUP BY m.account_id, m.thread_key');
     expect(cteSql).toContain('pt.thread_bucket = m.thread_key');
     expect(cteSql).toContain('PARTITION BY d.thread_id');
-    expect(countSql).toContain('GROUP BY m.account_id, m.thread_key');
+    expect(cteSql).toContain('COUNT(*) OVER () AS total_threads');
     expect(cteSql).toContain('pt.account_id = m.account_id AND pt.thread_bucket = m.thread_key');
   });
 });
@@ -464,13 +461,119 @@ describe('listMessages — ghost row suppression (#407)', () => {
   it('excludes hollow placeholder rows in the threaded query too (consistent pagination)', async () => {
     query
       .mockResolvedValueOnce({ rows: [{ id: 'acc-1' }] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [{ total: 0 }] });
+      .mockResolvedValueOnce({ rows: [] });
 
     await listMessages({ userId: 'user-1', accountId: 'acc-1', threaded: true });
 
-    // CTE (call 1) and thread-count (call 2) both share `where`, so both exclude ghosts.
-    expect(query.mock.calls[1][0]).toContain(populatedMessageSql);
-    expect(query.mock.calls[2][0]).toContain(populatedMessageSql);
+    // The membership CTE and the per-thread totals both exclude ghosts; the
+    // thread count now runs in the same statement as the page.
+    const threadedSql = String(query.mock.calls[1][0]);
+    expect(threadedSql).toContain(populatedMessageSql);
+  });
+});
+
+describe('mail list cursor codec', () => {
+  const flat = { kind: 'flat' as const, date: '2026-09-01T10:00:00.123456Z', id: '00000000-0000-4000-8000-000000000001' };
+
+  it('round-trips a microsecond date and refuses the other list mode', () => {
+    const token = encodeMailListCursor(flat);
+    expect(decodeMailListCursor(token, 'flat')).toEqual(flat);
+    expect(decodeMailListCursor(token, 'thread')).toBeNull();
+  });
+
+  it('rejects malformed, truncated and millisecond-only cursors', () => {
+    expect(decodeMailListCursor('not-a-cursor', 'flat')).toBeNull();
+    const milliseconds = Buffer.from(JSON.stringify({ ...flat, date: '2026-09-01T10:00:00.123Z' })).toString('base64url');
+    expect(decodeMailListCursor(milliseconds, 'flat')).toBeNull();
+    const badId = Buffer.from(JSON.stringify({ ...flat, id: 'not-a-uuid' })).toString('base64url');
+    expect(decodeMailListCursor(badId, 'flat')).toBeNull();
+  });
+});
+
+describe('listMessages — keyset paging', () => {
+  const accountId = '00000000-0000-4000-8000-000000000001';
+  const firstId = '00000000-0000-4000-8000-000000000011';
+  const secondId = '00000000-0000-4000-8000-000000000012';
+  const thirdId = '00000000-0000-4000-8000-000000000013';
+
+  it('pages threads after the full (MAX(date), account, thread) key with a mixed-direction NULLS LAST predicate', async () => {
+    query.mockResolvedValueOnce({ rows: [{ id: accountId }] }).mockResolvedValueOnce({ rows: [] });
+
+    await listMessages({
+      userId: 'user-1', accountId, threaded: true, limit: 2,
+      cursor: { kind: 'thread', date: '2026-09-01T10:00:00.123456Z', accountId, threadKey: 'tk-1' },
+    });
+
+    const sql = String(query.mock.calls[1][0]);
+    expect(sql).toContain('HAVING');
+    expect(sql).toContain('MAX(m.date) <');
+    expect(sql).toContain('MAX(m.date) IS NULL');
+    expect(sql).toContain('(m.account_id, m.thread_key) >');
+    expect(sql).toContain('ORDER BY MAX(m.date) DESC NULLS LAST, m.account_id, thread_bucket');
+    expect(sql).not.toContain('OFFSET');
+    expect(query.mock.calls[1][1]).toContain('2026-09-01T10:00:00.123456Z');
+  });
+
+  it('builds the threaded cursor from the paged thread at the boundary, not the last re-sorted row', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: accountId }] })
+      .mockResolvedValueOnce({ rows: [
+        { id: 't-2', page_rank: 2, account_id: accountId, thread_key: 'tk-2', thread_max_date_cursor: '2026-09-01T09:00:00.000001Z' },
+        { id: 't-1', page_rank: 1, account_id: accountId, thread_key: 'tk-1', thread_max_date_cursor: '2026-09-02T09:00:00.000001Z' },
+        { id: 't-3', page_rank: 3, account_id: accountId, thread_key: 'tk-3', thread_max_date_cursor: '2026-09-01T08:00:00.000001Z' },
+      ] });
+
+    const result = await listMessages({ userId: 'user-1', accountId, threaded: true, limit: 2 });
+
+    expect(result.hasMore).toBe(true);
+    expect(decodeMailListCursor(result.nextCursor, 'thread')).toEqual({
+      kind: 'thread', date: '2026-09-01T09:00:00.000001Z', accountId, threadKey: 'tk-2',
+    });
+  });
+
+  it('pages a flat list after (date, id), keeps microsecond text and drops it from the rows', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: accountId }] })
+      .mockResolvedValueOnce({ rows: [{ n: 3 }] })
+      .mockResolvedValueOnce({ rows: [
+        { id: firstId, sort_date_cursor: '2026-09-01T10:00:00.000003Z' },
+        { id: secondId, sort_date_cursor: '2026-09-01T10:00:00.000002Z' },
+        { id: thirdId, sort_date_cursor: '2026-09-01T10:00:00.000001Z' },
+      ] });
+
+    const result = await listMessages({ userId: 'user-1', accountId, limit: 2 });
+
+    expect(result.hasMore).toBe(true);
+    expect(result.messages).toEqual([{ id: firstId }, { id: secondId }]);
+    expect(decodeMailListCursor(result.nextCursor, 'flat')).toEqual({
+      kind: 'flat', date: '2026-09-01T10:00:00.000002Z', id: secondId,
+    });
+
+    query.mockReset()
+      .mockResolvedValueOnce({ rows: [{ id: accountId }] })
+      .mockResolvedValueOnce({ rows: [] });
+    await listMessages({
+      userId: 'user-1', accountId, limit: 2,
+      cursor: { kind: 'flat', date: '2026-09-01T10:00:00.000002Z', id: secondId },
+    });
+    const sql = String(query.mock.calls[1][0]);
+    expect(sql).toContain('m.date <');
+    expect(sql).toContain('m.date IS NULL');
+    expect(sql).not.toContain('OFFSET');
+  });
+
+  it('keeps a NULL-dated flat page boundary addressable', async () => {
+    query
+      .mockResolvedValueOnce({ rows: [{ id: accountId }] })
+      .mockResolvedValueOnce({ rows: [{ n: 3 }] })
+      .mockResolvedValueOnce({ rows: [
+        { id: firstId, sort_date_cursor: null },
+        { id: secondId, sort_date_cursor: null },
+        { id: thirdId, sort_date_cursor: null },
+      ] });
+
+    const result = await listMessages({ userId: 'user-1', accountId, limit: 2 });
+
+    expect(decodeMailListCursor(result.nextCursor, 'flat')).toEqual({ kind: 'flat', date: null, id: secondId });
   });
 });
