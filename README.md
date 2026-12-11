@@ -7,35 +7,33 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.10-informational" alt="Version 4.4.10">
+  <img src="https://img.shields.io/badge/version-4.4.11-informational" alt="Version 4.4.11">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.10.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.10)
+**Current release: 4.4.11.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.11)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.10
+## What's new in 4.4.11
 
-A follow-up to the 4.4.9 performance release with the fixes that landed after it.
+A corrective release for two issues found by reviewing real production statistics and measurements.
 
-- **Attachment previews are bounded.** Thumbnails above 8 MB are never fetched and supported
-  images decode at chip size; only the PDF pages near the viewport are mounted (with exact geometry
-  placeholders), and search and print yield to the interface; DOCX re-zips in the attachment worker;
-  the HTML preview parses each style block once and caps its size.
-- **Gmail sync writes less.** Label changes are diffed and applied set-based, deleting a label
-  re-homes messages in bounded lease-fenced batches instead of one long lock, and flag-only history
-  entries no longer re-read the whole thread.
-- **The provider journal is pruned safely.** Storage maintenance removes terminal
-  `provider_operations` rows older than 90 days - never ones that could still be replayed or that a
-  pending intent, readback, removal or calendar receipt references.
-- **Conversation reads are lighter.** Alias resolution is one recursive query (previously up to 20)
-  and the conversation routes no longer hold a pooled connection across sequential reads.
+- **Unused database indexes removed.** Nine indexes on the busiest tables had zero scans in the
+  production statistics (in a window where the messages primary key alone served 80 million
+  scans) and were either unreferenced by any query or covered by a longer index. They are dropped
+  concurrently, which reduces write amplification and disk use without removing any lookup.
+- **Body-cache retention resumes after a scan cursor.** Retention used to re-scan a protected
+  prefix on every batch: 930 ms per batch behind 500 000 protected rows, and the fixed 15 s
+  timeout could cancel every pass forever once the prefix grew large enough. It now persists a
+  cursor, saves it with the evictions and wraps it at the end of a sweep. At the same 500 000-row
+  prefix the index reads 1 row after the first batch instead of 500 001; the task gets its own
+  2-minute budget and failures are recorded instead of silently deferred.
 
-See the release notes for [4.4.10](docs/wiki/Release-notes-4.4.10.md) for the full changes and
+See the release notes for [4.4.11](docs/wiki/Release-notes-4.4.11.md) for the full changes and
 upgrade notes.
 
 ## Highlights
@@ -106,8 +104,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.10/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.10/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.11/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.11/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d
