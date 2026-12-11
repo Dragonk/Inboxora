@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   query: vi.fn<(...args: unknown[]) => Promise<{ rows: Record<string,unknown>[]; rowCount: number }>>(),
@@ -9,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./db.js', () => ({ pool: { connect: mocks.connect }, query: vi.fn() }));
 vi.mock('./conversationHeaderRepair.js', () => ({ repairConversationHeadersWithClient: mocks.repair }));
 vi.mock('./conversationPersistence.js', () => ({ conversationSerializeKey: vi.fn() }));
-import { startStorageMaintenance, stopStorageMaintenance } from './storageMaintenance.js';
+import { runBodyCacheRetention, startStorageMaintenance, stopStorageMaintenance } from './storageMaintenance.js';
 describe('storage worker startup wiring',()=>{
   const source=readFileSync(new URL('../index.ts',import.meta.url),'utf8');
   it('loads dotenv before the new service can initialize the DB pool',()=>{
@@ -103,6 +104,42 @@ it('readStorageMaintenanceStatus queries detailed breakdown for messages and ing
   expect(source).toContain("pg_indexes_size('messages')::text AS messages_index_bytes");
   expect(source).toContain("pg_total_relation_size('conversation_ingest_failures')::text AS ingest_failures_bytes");
   expect(source).toContain("(SELECT count(*)::text FROM conversation_ingest_failures WHERE resolved_at IS NULL) AS ingest_failures_unresolved_count");
+});
+
+const CURSOR = { ts: '2026-01-02 03:04:05.123456+00', id: '11111111-2222-3333-4444-555555555555' };
+
+it('resumes body-cache retention from the saved cursor and stores the advanced key', async () => {
+  const next = { ts: '2026-02-03 04:05:06.654321+00', id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' };
+  const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+    const text = String(sql);
+    if (text.startsWith('SELECT progress,next_run_at')) return { rows: [{ progress: { cursor_ts: CURSOR.ts, cursor_id: CURSOR.id, evicted: 4 }, deferred: false }], rowCount: 1 };
+    if (text.includes('FROM system_settings')) return { rows: [], rowCount: 0 };
+    if (text.includes('WITH candidates')) return { rows: [{ evicted: 100, logical_bytes: '10', cursor_ts: next.ts, cursor_id: next.id }], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  });
+  expect(await runBodyCacheRetention({ query } as unknown as PoolClient)).toBe(true);
+  const calls = query.mock.calls.map(([sql]) => String(sql));
+  // The 2-minute budget is set inside this transaction, after the pass default.
+  expect(calls).toContain("SET LOCAL statement_timeout = '2min'");
+  expect(calls.lastIndexOf("SET LOCAL statement_timeout = '2min'")).toBeGreaterThan(calls.indexOf("SET LOCAL statement_timeout = '10s'"));
+  expect(query.mock.calls.find(([sql]) => String(sql).includes('WITH candidates'))?.[1]).toEqual([30, 100, CURSOR.ts, CURSOR.id]);
+  const saved = query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO storage_maintenance'));
+  expect(JSON.parse(String(saved?.[1]?.[1]))).toEqual({ cursor_ts: next.ts, cursor_id: next.id, evicted: 104, logical_bytes_saved: 10, evicted_last_batch: 100 });
+});
+
+it('records a body-cache timeout and keeps the previous cursor for the retry', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+    const text = String(sql);
+    if (text.startsWith('SELECT progress,next_run_at')) return { rows: [{ progress: { cursor_ts: CURSOR.ts, cursor_id: CURSOR.id, evicted: 4 }, deferred: false }], rowCount: 1 };
+    if (text.includes('FROM system_settings')) return { rows: [], rowCount: 0 };
+    if (text.includes('WITH candidates')) throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+    return { rows: [], rowCount: 0 };
+  });
+  expect(await runBodyCacheRetention({ query } as unknown as PoolClient)).toBe(false);
+  const saved = query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO storage_maintenance'));
+  expect(saved?.[1]?.slice(2)).toEqual([false, 300]);
+  expect(JSON.parse(String(saved?.[1]?.[1]))).toEqual({ cursor_ts: CURSOR.ts, cursor_id: CURSOR.id, evicted: 4, last_error_code: '57014' });
 });
 
 it('storageMaintenanceStatus calculates delta and exposes detailed relation sizes', () => {
