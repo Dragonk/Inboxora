@@ -1,9 +1,27 @@
 import { api } from './api.ts';
 import { useStore } from '../store/index.ts';
+
+export interface OpenNotificationMessageOptions {
+  /**
+   * Put the unified inbox under the reader before opening the message, so Back
+   * returns to the combined inbox instead of the message's own account folder.
+   * Used by the Android notification tap.
+   */
+  returnToUnifiedInbox?: boolean;
+}
+
 let navigation = 0;
-export async function openNotificationMessage(messageId: string, accountId: string, authEpoch: number): Promise<void> {
+
+export async function openNotificationMessage(
+  messageId: string,
+  accountId: string | null | undefined,
+  authEpoch: number,
+  options: OpenNotificationMessageOptions = {},
+): Promise<void> {
   const serial = ++navigation;
   const initial = useStore.getState();
+  if (initial.authEpoch !== authEpoch || !initial.user || initial.isLocked) return;
+
   // The refresh token also records a repeated click on the same mailbox. Other
   // module/message/search choices must likewise win over a pending lookup.
   const navigationKeys = ['selectedAccountId', 'selectedFolder', 'selectedMessageId',
@@ -18,18 +36,29 @@ export async function openNotificationMessage(messageId: string, accountId: stri
   let message: Awaited<ReturnType<typeof api.resolveMessage>>;
   try {
     if (!current()) return;
-    message = await api.resolveMessage(messageId, accountId);
+    message = await api.resolveMessage(messageId, accountId || undefined);
   } catch (error) {
     if (current()) throw error;
     return;
   } finally {
     unsubscribe();
   }
-  if (!current() || !message || typeof message.id !== 'string' || message.account_id !== accountId) return;
+  if (!current() || !message || typeof message.id !== 'string') return;
+  if (accountId && message.account_id !== accountId) return;
+
   const state = useStore.getState();
-  state.setShowAdmin(false); state.setSearchQuery('');
-  state.setSelectedAccount(accountId, typeof message.folder === 'string' ? message.folder : 'INBOX');
-  useStore.setState(state => ({ messages: [message, ...state.messages.filter(item => item.id !== message.id)] }));
+  state.setShowAdmin(false);
+  state.setShowContacts(false);
+  state.setShowCalendar(false);
+  state.setShowScheduled(false);
+  state.setSearchQuery('');
+  if (options.returnToUnifiedInbox) state.setSelectedAccount(null, 'INBOX');
+  else state.setSelectedAccount(message.account_id, typeof message.folder === 'string' ? message.folder : 'INBOX');
+  // The list reload triggered by setSelectedAccount() replaces `messages`; the
+  // reader must still find the target afterwards. `threadMessages` survives that
+  // reload (and is kept by the account-scoped eviction), so park a copy there.
+  state.setThreadMessages(`__dl_${message.id}`, [message]);
+  useStore.setState(currentState => ({ messages: [message, ...currentState.messages.filter(item => item.id !== message.id)] }));
   state.setSelectedMessage(message.id);
   window.dispatchEvent(new Event('inboxora:refresh'));
 }

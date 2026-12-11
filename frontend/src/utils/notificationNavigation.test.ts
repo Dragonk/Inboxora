@@ -44,12 +44,36 @@ for (const module of ['showCalendar', 'showContacts', 'showScheduled'] as const)
     assert.equal(state.selectedFolder, 'Inbox/Alerts');
     assert.equal(state.selectedMessageId, 'physical-b');
     assert.equal(state.messages[0].id, 'physical-b');
+    assert.deepEqual(state.threadMessages['__dl_physical-b'].map(row => row.id), ['physical-b']);
     assert.equal(state.showAdmin, false);
     assert.equal(state.showCalendar || state.showContacts || state.showScheduled, false);
     assert.equal(state.searchQuery, '');
     assert.equal(refreshes, 1);
   });
 }
+
+test('a notification open can leave the unified inbox under the reader for Back', async () => {
+  api.resolveMessage = async id => row(id);
+  await openNotificationMessage('physical-b', 'account-b', 12, { returnToUnifiedInbox: true });
+  const state = useStore.getState();
+  assert.equal(state.selectedAccountId, null);
+  assert.equal(state.selectedFolder, 'INBOX');
+  assert.equal(state.selectedMessageId, 'physical-b');
+  // The mail-list reload after the navigation replaces `messages`; the parked
+  // thread copy must survive so the reader does not close itself.
+  useStore.getState().setMessages([]);
+  assert.equal(useStore.getState().selectedMessageId, 'physical-b');
+  assert.deepEqual(useStore.getState().threadMessages['__dl_physical-b'].map(row => row.id), ['physical-b']);
+});
+
+test('a notification without an account id still resolves by its durable reference', async () => {
+  const requests: unknown[] = [];
+  api.resolveMessage = async (id, accountId) => { requests.push([id, accountId]); return row(id); };
+  await openNotificationMessage('physical-b', null, 12);
+  assert.deepEqual(requests, [['physical-b', undefined]]);
+  assert.equal(useStore.getState().selectedMessageId, 'physical-b');
+  assert.equal(useStore.getState().selectedAccountId, 'account-b');
+});
 
 test('a stale session, locked application or signed-out user cannot resolve a notification', async () => {
   let reads = 0;
