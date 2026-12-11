@@ -782,3 +782,18 @@ it('matches every CE supporting index to the query predicate it serves', () => {
     for (const predicate of entry.query) expect(persistence).toContain(predicate);
   }
 });
+
+it('drops only zero-usage redundant indexes concurrently in 0192 after 0191', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0192_drop_unused_indexes.sql')).toBeGreaterThan(files.indexOf('0191_provider_operation_retention.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0192_drop_unused_indexes.sql'), 'utf8');
+  expect(sql).toMatch(/^--\s*no-transaction/m);
+  for (const index of [
+    'idx_messages_threaded_dedup', 'idx_messages_thread_count', 'idx_messages_category',
+    'idx_messages_thread_id', 'idx_messages_provider_thread', 'idx_messages_body',
+    'idx_messages_norm_subject', 'idx_messages_graph_attachment_metadata_incomplete',
+    'idx_logical_messages_user_account_message',
+  ]) expect(sql).toContain(`DROP INDEX CONCURRENTLY IF EXISTS ${index};`);
+  // Drops only: no rebuild that would block writes, no data change.
+  expect(sql).not.toMatch(/CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+TABLE|DELETE\s+FROM|UPDATE\s+\w+/i);
+});
