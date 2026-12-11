@@ -2,9 +2,10 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pool, query } from './db.js';
-import { DAV_MAX_CHANGES, PROVIDER_RULE_DEFERRED_TERMINAL_DAYS, pruneDavJournal, pruneOperationalHistory, pruneProviderOperations, releaseRetiredDavJournals, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
+import { DAV_MAX_CHANGES, PROVIDER_RULE_DEFERRED_TERMINAL_DAYS, pruneDavJournal, pruneOperationalHistory, pruneProviderOperations, releaseRetiredDavJournals, runBodyCacheRetention, runStorageMaintenancePass, runOperationalRetentionPass } from './storageMaintenance.js';
 import { conversationSerializeKey } from './conversationPersistence.js';
 import { readDavSyncSnapshot } from './davSyncSnapshot.js';
+import { BODY_CACHE_RETENTION_BATCH } from './mailBodyCacheRetention.js';
 const enabled = Boolean(process.env.DB_HOST && process.env.DB_NAME);
 if (process.env.REQUIRE_STORAGE_POSTGRES === '1' && !enabled) throw new Error('Storage regressions require PostgreSQL');
 const raw = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:storage-event\r\nDTSTART:20260927T090000Z\r\nSUMMARY:Original\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n';
@@ -23,7 +24,7 @@ describe.skipIf(!enabled)('automatic storage maintenance with real PostgreSQL', 
   afterEach(async () => {
     vi.restoreAllMocks();
     await query('DELETE FROM users WHERE id=$1',[user]);
-    await query("DELETE FROM storage_maintenance WHERE task LIKE '%'||$1 OR task LIKE '%'||$2 OR task LIKE '%'||$3",[calendar,book,account]);
+    await query("DELETE FROM storage_maintenance WHERE task LIKE '%'||$1 OR task LIKE '%'||$2 OR task LIKE '%'||$3 OR task='body-cache'",[calendar,book,account]);
   });
   afterAll(async () => { await pool.end(); });
   for (const kind of ['calendar','contacts'] as const) {
@@ -249,6 +250,26 @@ describe.skipIf(!enabled)('automatic storage maintenance with real PostgreSQL', 
     expect(states[0].completed_at).toBeNull();expect(states[2].completed_at).not.toBeNull();
     expect(states[2].progress).toMatchObject({repaired:0,cursor:null});
     expect(states[2].progress).not.toHaveProperty('last_error_code');
+  });
+
+  it('saves the body-cache cursor in the eviction transaction and resumes from it', async () => {
+    await query("INSERT INTO folders(account_id,path,name,uid_validity) VALUES($1,'INBOX','INBOX',1)",[account]);
+    await query(`INSERT INTO messages(account_id,uid,folder,body_text)
+      SELECT $1,n,'INBOX','Cached' FROM generate_series(1,$2) n`,[account,BODY_CACHE_RETENTION_BATCH+2]);
+    await query("UPDATE messages SET body_cache_refreshed_at=NOW()-INTERVAL '40 days' WHERE account_id=$1",[account]);
+    const client=await pool.connect();
+    try{
+      expect(await runBodyCacheRetention(client)).toBe(true);
+      const first=(await query<{progress:{cursor_ts:string;cursor_id:string;evicted_last_batch:number}}>(
+        "SELECT progress FROM storage_maintenance WHERE task='body-cache'")).rows[0].progress;
+      expect(first).toMatchObject({evicted_last_batch:BODY_CACHE_RETENTION_BATCH});
+      expect(first.cursor_ts).toEqual(expect.any(String));expect(first.cursor_id).toEqual(expect.any(String));
+      expect(await runBodyCacheRetention(client)).toBe(false);
+      const second=(await query<{progress:{cursor_ts:string|null;cursor_id:string|null;evicted_last_batch:number}}>(
+        "SELECT progress FROM storage_maintenance WHERE task='body-cache'")).rows[0].progress;
+      expect(second).toMatchObject({cursor_ts:null,cursor_id:null,evicted_last_batch:2});
+      expect((await query("SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1 AND body_text IS NOT NULL",[account])).rows[0].n).toBe(0);
+    }finally{client.release();}
   });
 
   it('prunes only terminal, unreferenced provider operations after retention', async () => {

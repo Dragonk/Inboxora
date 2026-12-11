@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- Body-cache retention resumes from a durable scan cursor instead of re-scanning a protected prefix on every batch (performance audit I19). The `body-cache` task stores `{cursor_ts, cursor_id}` in its `storage_maintenance.progress` in the same transaction as the eviction, advances to the key of the last evicted row and wraps to `NULL` when a batch is short (end of sweep, with the existing one-hour backoff). Only this retention transaction raises `statement_timeout` to 2 minutes - the maintenance pass keeps 15 s - because a sweep after wraparound can walk a large protected prefix once. A failed batch keeps its cursor and records `last_error_code` (for example `57014` after a timeout) instead of deferring silently. Eviction eligibility and protection rules are unchanged.
+
 ## [4.4.10] - 2026-12-10
 
 ### Changed

@@ -22,6 +22,9 @@ const RETIRED = ['calendar_sync_changes_legacy_0146', 'contact_sync_changes_lega
 
 interface Progress extends Record<string, unknown> {
   cursor?: string | null;
+  /** Resume key of the body-cache sweep: the last evicted row's ordering tuple. */
+  cursor_ts?: string | null;
+  cursor_id?: string | null;
   repaired?: number;
   logical_bytes_saved?: number;
   skipped_in_sweep?: number;
@@ -329,24 +332,38 @@ async function runDueOperationalRetention(client: PoolClient): Promise<number> {
   }
 }
 
-async function runBodyCacheRetention(client: PoolClient): Promise<boolean> {
+export async function runBodyCacheRetention(client: PoolClient): Promise<boolean> {
   const previous = await client.query<{ progress: Progress; deferred: boolean }>(
     "SELECT progress,next_run_at>NOW() AS deferred FROM storage_maintenance WHERE task='body-cache'");
   if (previous.rows[0]?.deferred) return false;
+  const prior = previous.rows[0]?.progress ?? {};
+  const cursor = typeof prior.cursor_ts === 'string' && typeof prior.cursor_id === 'string'
+    ? { ts: prior.cursor_ts, id: prior.cursor_id } : null;
   try {
     return await transaction(client, async () => {
-      const result = await expireMailBodyCache(client);
-      const prior = previous.rows[0]?.progress ?? {};
+      // A wrapped cursor restarts the sweep, which can walk a large protected
+      // prefix once before it reaches eligible rows. The 15-second pass budget
+      // would cancel that walk and defer the task forever; this task gets its own
+      // longer, still finite budget. The surrounding pass keeps its 15 seconds.
+      await client.query("SET LOCAL statement_timeout = '2min'");
+      const result = await expireMailBodyCache(client, cursor);
       await save(client, 'body-cache', { evicted: Number(prior.evicted ?? 0) + result.evicted,
         logical_bytes_saved: Number(prior.logical_bytes_saved ?? 0) + result.logicalBytes,
-        evicted_last_batch: result.evicted }, result.evicted < BODY_CACHE_RETENTION_BATCH,
+        evicted_last_batch: result.evicted,
+        cursor_ts: result.cursor?.ts ?? null, cursor_id: result.cursor?.id ?? null },
+        result.evicted < BODY_CACHE_RETENTION_BATCH,
         result.evicted < BODY_CACHE_RETENTION_BATCH ? 3600 : 0);
       // Autovacuum handles ordinary cache eviction; do not force one VACUUM per
       // hundred evictions or mix this periodic task with initial repair completion.
       return result.evicted === BODY_CACHE_RETENTION_BATCH;
     });
   } catch (error) {
-    await deferTask(client, 'body-cache', previous.rows[0]?.progress ?? {}, error);
+    // The failed transaction rolled back the eviction and the cursor advance
+    // together. Keep the old cursor and counters, but record why the batch failed
+    // (for example 57014 after a timeout) instead of losing it in a log line.
+    const failure = toAppError(error);
+    console.warn('[storage-maintenance] body-cache retention deferred:', failure.code ?? 'MAINTENANCE_FAILED', failure.message);
+    await deferTask(client, 'body-cache', prior, error);
     return false;
   }
 }
