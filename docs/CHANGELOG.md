@@ -18,6 +18,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
+## [Unreleased]
+
+### Changed
+- Nine unused or redundant indexes on `messages`, `message_labels` and `logical_messages` are dropped (`0192_drop_unused_indexes.sql`, after `0191`). The choice comes from the production `pg_stat_user_indexes` (zero scans in a window in which the `messages` primary key alone served 80M scans), not from a guess: the old threaded de-duplication/count shapes, the thread-id, provider-thread and category indexes have no runtime query left, the body GIN is superseded by the 0180 search indexes, `normalized_subject` is not queried, the Graph attachment partial index is covered by `(account_id, id)`, and the logical-message index is a prefix of its unique counterpart. The migration is `-- no-transaction` with `DROP INDEX CONCURRENTLY` only: no data is changed and no query capability is removed. Every index can be recreated concurrently if a rare path ever needs it.
+
 ## [4.4.10] - 2026-12-10
 
 ### Changed
