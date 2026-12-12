@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.12](wiki/Release-notes-4.4.12.md). Older release notes are collected in
+[Release notes 4.4.13](wiki/Release-notes-4.4.13.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -17,6 +17,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
+
+## [4.4.13] - 2026-12-12
+
+### Fixed
+- Tapping a new-mail notification on Android now reliably reaches the announced message. The Android shell persists the tapped target in shared preferences before the in-memory action can be lost to a process death, a WebView reload or the lock screen, and the web app retries it on the next bridge mount until it acknowledges the open (the record expires after 30 minutes and a newer notification replaces it). An explicit notification open also wins over boot-time or incidental store navigation during its lookup, while a newer notification still wins through the shared serial and a changed session still cancels; the lookup is aborted when its workspace unmounts. A missing or no-longer-resolvable target reports the localized "target unavailable" notice instead of failing silently. No migration or configuration change.
 
 ## [4.4.12] - 2026-12-12
 
