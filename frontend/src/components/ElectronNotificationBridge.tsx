@@ -7,6 +7,7 @@ import { mailMutationStatus, mailMutationFailure, mutationNotice } from '../util
 import { requestMailRefresh } from '../utils/mailRefresh.ts';
 import { installCapacitorNativeBridge } from '../utils/capacitorNativeBridge.ts';
 import { createBoundedActionIdTracker, isNativeActionSessionActive, isTrustedNativeMessage } from '../utils/nativeActionSecurity.ts';
+import { openNotificationMessage } from '../utils/notificationNavigation.ts';
 import type { StoreMessageRow, StoreState } from '../store/index.ts';
 import { toAppError } from '../utils/errors.ts';
 
@@ -119,9 +120,6 @@ export default function ElectronNotificationBridge() {
   const { t, i18n } = useTranslation();
   const addNotification = useStore((state: StoreState) => state.addNotification);
   const openCompose = useStore((state: StoreState) => state.openCompose);
-  const setSelectedAccount = useStore((state: StoreState) => state.setSelectedAccount);
-  const setSelectedMessage = useStore((state: StoreState) => state.setSelectedMessage);
-  const setSearchQuery = useStore((state: StoreState) => state.setSearchQuery);
   const totalUnread = useStore((state: StoreState) => state.unreadCounts.total);
   const lastActionRef = useRef<{ action: NativeAction | null; time: number }>({ action: null, time: 0 });
   const processedActionIdsRef = useRef(createBoundedActionIdTracker());
@@ -264,6 +262,10 @@ export default function ElectronNotificationBridge() {
 
   useEffect(() => {
     if (!nativeBridgeReady) return undefined;
+    // Locking unmounts this bridge but keeps the auth epoch and the navigation
+    // keys unchanged; the controller makes an in-flight lookup from the old
+    // workspace permanently cancelled, even after the next unlock.
+    const lookup = new AbortController();
     const getPayloadMessage = (payload: NativeActionPayload) => {
       if (payload.message) return payload.message;
       if (!payload.messageId) return null;
@@ -272,26 +274,20 @@ export default function ElectronNotificationBridge() {
 
     const openMessageFromPayload = (payload: NativeActionPayload) => {
       const { messageId } = payload;
-      if (!messageId) return null;
+      if (!messageId) return;
 
-      const folder = payload.folder || 'INBOX';
-      const message = getPayloadMessage(payload);
-      const state = useStore.getState();
-
-      setSearchQuery('');
-      if (payload.accountId) {
-        setSelectedAccount(payload.accountId, folder);
-      }
-
-      if (message && !state.messages.some((item: Record<string, unknown>) => item.id === message.id)) {
-        useStore.setState((current) => ({
-          messages: [message, ...current.messages],
-        }));
-      }
-
-      window.dispatchEvent(new CustomEvent('inboxora:refresh'));
-      window.setTimeout(() => setSelectedMessage(messageId), 0);
-      return message;
+      const authEpoch = useStore.getState().authEpoch;
+      // On Android the notification tap should open the message with the
+      // unified inbox underneath it, so Back returns to the combined inbox
+      // instead of the message's own account folder.
+      const returnToUnifiedInbox = window.inboxoraNative?.platform === 'android';
+      void openNotificationMessage(messageId, payload.accountId, authEpoch, { returnToUnifiedInbox, signal: lookup.signal })
+        .catch(() => {
+          if (lookup.signal.aborted) return;
+          const state = useStore.getState();
+          if (state.authEpoch !== authEpoch || !state.user || state.isLocked) return;
+          addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
+        });
     };
 
     const isRecipient = (value: unknown): value is { email: string; name?: string | null } => {
@@ -469,12 +465,13 @@ export default function ElectronNotificationBridge() {
     window.addEventListener('inboxora:native-actions-ready', drainInjectedActions);
     window.addEventListener('message', handleNativeMessage);
     return () => {
+      lookup.abort();
       window.removeEventListener('inboxora:native-action', handleNativeAction);
       window.removeEventListener('inboxora:native-actions-ready', drainInjectedActions);
       window.removeEventListener('message', handleNativeMessage);
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [addNotification, nativeBridgeReady, openCompose, setSearchQuery, setSelectedAccount, setSelectedMessage, t]);
+  }, [addNotification, nativeBridgeReady, openCompose, t]);
 
   return null;
 }

@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.11](wiki/Release-notes-4.4.11.md). Older release notes are collected in
+[Release notes 4.4.12](wiki/Release-notes-4.4.12.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -17,6 +17,11 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
+
+## [4.4.12] - 2026-12-12
+
+### Fixed
+- Tapping a new-mail notification on Android opens that exact message instead of the mail list, and Back returns to the unified inbox. The native open-message action now resolves the message through the same durable lookup as other deep links (stable Message-ID first, row id as fallback), parks a copy in `threadMessages` where the mail-list reload cannot evict it, and selects it. On Android the combined inbox is placed under the reader before it opens, so leaving the message lands there rather than in the message's account folder. The action keeps the existing session, auth-generation and last-click-wins guards, and the lookup is cancelled when its workspace unmounts so a lock/unlock cycle cannot replay it. A target that can no longer be resolved shows the localized "target unavailable" notice. No migration or configuration change.
 
 ## [4.4.11] - 2026-12-11
 
