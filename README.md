@@ -7,29 +7,30 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.12-informational" alt="Version 4.4.12">
+  <img src="https://img.shields.io/badge/version-4.4.13-informational" alt="Version 4.4.13">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.12.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.12)
+**Current release: 4.4.13.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.13)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.12
+## What's new in 4.4.13
 
-A corrective release for opening mail from an Android notification.
+A follow-up for Android notification taps that still did not open the message on 4.4.12.
 
-- **A notification tap opens the message it announced.** The Android open-message action used to
-  navigate to the message's account folder and then lose the selection while that folder
-  reloaded, so the app showed a mail list. It now resolves the message through the same durable
-  lookup as other deep links, keeps a copy that the list reload cannot evict and selects it.
-- **Back returns to the unified inbox.** On Android the combined inbox is placed underneath the
-  reader, so leaving the message lands there instead of in the message's own account folder.
+- **The tapped target survives a lost action.** The Android shell now persists the notification's
+  message target until the web app confirms it opened it, so a process death, WebView reload or
+  lock screen no longer drops the tap silently. The target is retried on the next bridge mount.
+- **The explicit tap wins.** Boot-time or incidental store navigation during the lookup no longer
+  cancels it; a newer notification still wins, and a changed session still cancels.
+- **Failures are visible.** A missing or no-longer-resolvable target shows the localized
+  "target unavailable" notice instead of doing nothing. Back still returns to the unified inbox.
 
-See the release notes for [4.4.12](docs/wiki/Release-notes-4.4.12.md) for the full changes and
+See the release notes for [4.4.13](docs/wiki/Release-notes-4.4.13.md) for the full changes and
 upgrade notes.
 
 ## Highlights
@@ -100,8 +101,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.12/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.12/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.13/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.13/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d

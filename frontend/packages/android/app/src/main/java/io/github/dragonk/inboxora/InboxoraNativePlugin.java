@@ -84,6 +84,11 @@ public class InboxoraNativePlugin extends Plugin {
     private static final String PREFS_NAME = "inboxora-native";
     private static final String PREF_HOST = "host";
     private static final String PREF_INTENT_SECRET = "intent_secret";
+    private static final String PREF_PENDING_OPEN_MESSAGE = "pending_open_message";
+    // A notification target is a short-lived handoff: long enough to survive a
+    // cold start or a WebView reload, short enough not to reopen old mail later.
+    private static final long PENDING_OPEN_MESSAGE_TTL_MS = 30L * 60 * 1000;
+    private static final Object PENDING_OPEN_LOCK = new Object();
     private static final String PREF_UPDATE_APK_PATH = "update_apk_path";
     private static final String PREF_UPDATE_VERSION = "update_version";
     private static final String PREF_UPDATE_RELEASE_NAME = "update_release_name";
@@ -725,6 +730,108 @@ public class InboxoraNativePlugin extends Plugin {
         String generated = UUID.randomUUID().toString();
         prefs.edit().putString(PREF_INTENT_SECRET, generated).apply();
         return generated;
+    }
+
+    /**
+     * Keeps a tapped notification's target until the web app confirms it opened
+     * it. The in-memory action queue is lost on process death or a WebView reload,
+     * and the notification itself is auto-cancelled on tap, so without this the
+     * target would disappear silently.
+     */
+    static void rememberPendingOpenMessage(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String messageId = intent.getStringExtra("messageId");
+        if (messageId == null || messageId.isEmpty()) return;
+
+        try {
+            JSObject record = pendingOpenRecord(
+                messageId,
+                intent.getStringExtra("accountId"),
+                intent.getStringExtra("folder"),
+                intent.getStringExtra("message"),
+                System.currentTimeMillis()
+            );
+            synchronized (PENDING_OPEN_LOCK) {
+                getPrefs(context).edit().putString(PREF_PENDING_OPEN_MESSAGE, record.toString()).apply();
+            }
+        } catch (JSONException ignored) {}
+    }
+
+    /** One serialized target; kept separate from storage so it can be unit-tested. */
+    static JSObject pendingOpenRecord(String messageId, String accountId, String folder, String messageJson, long at) throws JSONException {
+        JSObject record = new JSObject();
+        record.put("messageId", messageId);
+        if (accountId != null) record.put("accountId", accountId);
+        if (folder != null) record.put("folder", folder);
+        if (messageJson != null) {
+            try { record.put("message", new JSObject(messageJson)); } catch (JSONException ignored) {}
+        }
+        record.put("at", at);
+        return record;
+    }
+
+    static boolean pendingOpenIsFresh(JSObject record, long now) {
+        long at = record == null ? 0 : record.optLong("at", 0);
+        // A timestamp from the "future" (clock moved backwards) is not trusted.
+        return at > 0 && now >= at && now - at <= PENDING_OPEN_MESSAGE_TTL_MS;
+    }
+
+    static JSObject readPendingOpenMessage(Context context) {
+        if (context == null) return null;
+        synchronized (PENDING_OPEN_LOCK) {
+            SharedPreferences prefs = getPrefs(context);
+            String raw = prefs.getString(PREF_PENDING_OPEN_MESSAGE, null);
+            if (raw == null || raw.isEmpty()) return null;
+            try {
+                JSObject record = new JSObject(raw);
+                if (!pendingOpenIsFresh(record, System.currentTimeMillis())) {
+                    prefs.edit().remove(PREF_PENDING_OPEN_MESSAGE).apply();
+                    return null;
+                }
+                return record;
+            } catch (JSONException malformed) {
+                prefs.edit().remove(PREF_PENDING_OPEN_MESSAGE).apply();
+                return null;
+            }
+        }
+    }
+
+    /** Clears the handoff only when it still names the same message. */
+    static void clearPendingOpenMessage(Context context, String messageId) {
+        if (context == null) return;
+        synchronized (PENDING_OPEN_LOCK) {
+            SharedPreferences prefs = getPrefs(context);
+            String raw = prefs.getString(PREF_PENDING_OPEN_MESSAGE, null);
+            if (raw == null) return;
+            if (messageId == null) {
+                prefs.edit().remove(PREF_PENDING_OPEN_MESSAGE).apply();
+                return;
+            }
+            try {
+                JSObject record = new JSObject(raw);
+                if (messageId.equals(record.optString("messageId", null))) {
+                    prefs.edit().remove(PREF_PENDING_OPEN_MESSAGE).apply();
+                }
+            } catch (JSONException malformed) {
+                prefs.edit().remove(PREF_PENDING_OPEN_MESSAGE).apply();
+            }
+        }
+    }
+
+    @PluginMethod
+    public void getPendingOpenMessage(PluginCall call) {
+        JSObject pending = readPendingOpenMessage(getContext());
+        if (pending == null) {
+            call.resolve();
+            return;
+        }
+        call.resolve(pending);
+    }
+
+    @PluginMethod
+    public void ackPendingOpenMessage(PluginCall call) {
+        clearPendingOpenMessage(getContext(), call.getString("messageId", null));
+        call.resolve();
     }
 
     static void injectPendingActions(WebView webView, Context context) {

@@ -131,10 +131,22 @@ interface InboxoraNativeAttachments {
   saveBlob?(blob: Blob, filename: string): Promise<{ ok?: boolean; filename?: string; path?: string } | null>;
 }
 
+interface InboxoraNativePendingOpenMessage {
+  messageId?: string;
+  accountId?: string;
+  folder?: string;
+  message?: unknown;
+  at?: number;
+  [key: string]: unknown;
+}
+
 interface InboxoraNativeActions {
   ack?(id: string): Promise<unknown>;
   onAction?(callback: (payload: unknown) => void): () => void;
   getPending?(): Promise<Array<{ id?: string; type?: string; [key: string]: unknown }>>;
+  /** The last tapped notification target, kept until acknowledged (Android). */
+  getPendingOpenMessage?(): Promise<InboxoraNativePendingOpenMessage | null>;
+  ackPendingOpenMessage?(messageId: string): Promise<unknown>;
 }
 
 interface InboxoraNativeSession {

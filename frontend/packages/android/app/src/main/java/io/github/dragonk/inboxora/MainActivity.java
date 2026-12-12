@@ -117,6 +117,9 @@ public class MainActivity extends BridgeActivity {
         if (!markIntentHandled(intent)) return;
 
         if (InboxoraNativePlugin.ACTION_OPEN_MESSAGE.equals(action)) {
+            // Persist the target before the in-memory action can be lost with the
+            // WebView; the web app acknowledges it once the message is opened.
+            InboxoraNativePlugin.rememberPendingOpenMessage(this, intent);
             InboxoraNativePlugin.sendOpenMessageAction(intent);
             return;
         }

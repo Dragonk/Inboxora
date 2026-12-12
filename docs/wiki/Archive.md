@@ -1,13 +1,14 @@
 # Archive
 
 Historical Inboxora release notes. For the current release and upgrade instructions, see
-[Release notes 4.4.12](Release-notes-4.4.12.md) and [Upgrading](Upgrading.md).
+[Release notes 4.4.13](Release-notes-4.4.13.md) and [Upgrading](Upgrading.md).
 
 These pages describe their original versions, not the current feature set. Their page names
 and URLs are unchanged so existing release links and bookmarks keep working.
 
 ## Previous releases
 
+- [4.4.12](Release-notes-4.4.12.md)
 - [4.4.11](Release-notes-4.4.11.md)
 - [4.4.10](Release-notes-4.4.10.md)
 - [4.4.9](Release-notes-4.4.9.md)
