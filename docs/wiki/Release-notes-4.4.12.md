@@ -20,9 +20,10 @@ folder also remained underneath, so Back did not lead to the combined inbox.
 The open-message action now goes through the same navigation used for in-app notifications and
 deep links:
 
-- The message is resolved on the server by its durable reference (the stable RFC Message-ID
-  first, the row id as the legacy fallback), so a message that moved to another folder still
-  opens.
+- The message is resolved on the server by the reference the notification carries: the stable
+  RFC Message-ID when present, otherwise the row id (Android notifications carry the row UUID).
+  A link that carries the Message-ID survives a folder move; a row UUID may stop resolving once
+  an IMAP move deletes and re-inserts the row under a new id.
 - The resolved row is parked in the reader's thread cache, which the mail-list reload does not
   evict, and only then selected. The list can load a different page without closing the reader.
 - On Android the unified inbox is placed underneath the reader first. Leaving the message with
@@ -39,6 +40,10 @@ Android-specific.
 
 - The message must still exist on the server. A notification for a deleted message shows the
   unavailable notice and leaves the current view intact.
+- Android notifications carry the row UUID, not the RFC Message-ID. After an IMAP move that
+  re-creates the row with a new id, the old notification may no longer resolve and shows the
+  unavailable notice. The move-survival guarantee applies only to links that carry the stable
+  Message-ID.
 - The reader can show a message from an account that is excluded from the unified inbox; the list
   underneath simply does not contain that row.
 - No migration or configuration change is required.
@@ -46,9 +51,10 @@ Android-specific.
 ### Validation
 
 - `notificationNavigation.test.ts`: an Android-style open puts the unified inbox underneath,
-  the parked row survives a mail-list reload (`setMessages([])`) and the selection stays, and a
-  payload without an account id still resolves by its durable reference.
+  the parked row survives a mail-list reload (`setMessages([])`) and the selection stays, a
+  payload without an account id still resolves by its reference, and a caller-cancelled lookup
+  cannot navigate after the workspace unlocks.
 - `ElectronNotificationBridge.test.tsx`: the native action queue event that the Android shell
   injects opens the target message with `selectedAccountId === null` and the row parked in
-  `threadMessages`.
+  `threadMessages`; unmounting the bridge cancels an in-flight lookup.
 - Frontend type checking and ESLint pass on the changed files.

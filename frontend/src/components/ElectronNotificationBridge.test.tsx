@@ -64,3 +64,29 @@ test('an Android notification tap opens its message with the unified inbox under
   // The reader's row is parked where the mail-list reload cannot evict it.
   assert.deepEqual(state.threadMessages['__dl_physical-b'].map(message => message.id), ['physical-b']);
 });
+
+test('unmounting the bridge cancels its in-flight notification lookup', async () => {
+  let release!: (value: ReturnType<typeof row>) => void;
+  api.resolveMessage = () => new Promise(resolve => { release = resolve; });
+
+  const view = render(<ElectronNotificationBridge />);
+  await waitFor(() => assert.equal(window.__inboxoraNativeBridgeReady, true));
+
+  window.__inboxoraPendingNativeActions = [{
+    action: 'open-message',
+    messageId: 'physical-b',
+    accountId: 'account-b',
+    folder: 'Inbox/Alerts',
+  }];
+  window.dispatchEvent(new window.Event('inboxora:native-actions-ready'));
+  await waitFor(() => assert.equal(typeof release, 'function'));
+
+  // Locking unmounts the workspace; the lookup must stay cancelled even after
+  // the next unlock clears isLocked again.
+  view.unmount();
+  release(row('physical-b'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  assert.equal(useStore.getState().selectedMessageId, null);
+  assert.equal(useStore.getState().selectedAccountId, 'account-a');
+});

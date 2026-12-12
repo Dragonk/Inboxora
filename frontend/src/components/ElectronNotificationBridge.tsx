@@ -262,6 +262,10 @@ export default function ElectronNotificationBridge() {
 
   useEffect(() => {
     if (!nativeBridgeReady) return undefined;
+    // Locking unmounts this bridge but keeps the auth epoch and the navigation
+    // keys unchanged; the controller makes an in-flight lookup from the old
+    // workspace permanently cancelled, even after the next unlock.
+    const lookup = new AbortController();
     const getPayloadMessage = (payload: NativeActionPayload) => {
       if (payload.message) return payload.message;
       if (!payload.messageId) return null;
@@ -277,8 +281,9 @@ export default function ElectronNotificationBridge() {
       // unified inbox underneath it, so Back returns to the combined inbox
       // instead of the message's own account folder.
       const returnToUnifiedInbox = window.inboxoraNative?.platform === 'android';
-      void openNotificationMessage(messageId, payload.accountId, authEpoch, { returnToUnifiedInbox })
+      void openNotificationMessage(messageId, payload.accountId, authEpoch, { returnToUnifiedInbox, signal: lookup.signal })
         .catch(() => {
+          if (lookup.signal.aborted) return;
           const state = useStore.getState();
           if (state.authEpoch !== authEpoch || !state.user || state.isLocked) return;
           addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
@@ -460,6 +465,7 @@ export default function ElectronNotificationBridge() {
     window.addEventListener('inboxora:native-actions-ready', drainInjectedActions);
     window.addEventListener('message', handleNativeMessage);
     return () => {
+      lookup.abort();
       window.removeEventListener('inboxora:native-action', handleNativeAction);
       window.removeEventListener('inboxora:native-actions-ready', drainInjectedActions);
       window.removeEventListener('message', handleNativeMessage);

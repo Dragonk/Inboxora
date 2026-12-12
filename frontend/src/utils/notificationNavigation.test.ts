@@ -75,6 +75,25 @@ test('a notification without an account id still resolves by its durable referen
   assert.equal(useStore.getState().selectedAccountId, 'account-b');
 });
 
+test('a lookup cancelled by its caller cannot navigate after the workspace unlocks', async () => {
+  useStore.setState({ searchQuery: '' });
+  let release!: (value: ReturnType<typeof row>) => void;
+  api.resolveMessage = () => new Promise(resolve => { release = resolve; });
+  const controller = new AbortController();
+  const pending = openNotificationMessage('late', 'account-b', 12, { signal: controller.signal });
+
+  // Locking keeps the auth epoch and, on an idle unified inbox, changes none of
+  // the watched navigation keys; unlocking then makes the old request look current.
+  useStore.setState({ isLocked: true, selectedMessageId: null, messages: [], threadMessages: {} });
+  controller.abort();
+  useStore.setState({ isLocked: false });
+
+  release(row('late'));
+  await pending;
+  assert.equal(useStore.getState().selectedMessageId, null);
+  assert.deepEqual(useStore.getState().messages, []);
+});
+
 test('a stale session, locked application or signed-out user cannot resolve a notification', async () => {
   let reads = 0;
   api.resolveMessage = async id => { reads++; return row(id); };

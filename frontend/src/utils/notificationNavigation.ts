@@ -8,6 +8,13 @@ export interface OpenNotificationMessageOptions {
    * Used by the Android notification tap.
    */
   returnToUnifiedInbox?: boolean;
+  /**
+   * Cancels the lookup and its navigation when the caller's effect goes away.
+   * A lock/unlock keeps the auth epoch and every watched navigation key
+   * unchanged, so the signal is what stops a request from the old workspace
+   * from acting in the new one.
+   */
+  signal?: AbortSignal;
 }
 
 let navigation = 0;
@@ -31,7 +38,8 @@ export async function openNotificationMessage(
   const unsubscribe = useStore.subscribe(state => {
     if (navigationKeys.some(key => state[key] !== initial[key])) navigated = true;
   });
-  const current = () => !navigated && serial === navigation && useStore.getState().authEpoch === authEpoch
+  const current = () => !navigated && options.signal?.aborted !== true
+    && serial === navigation && useStore.getState().authEpoch === authEpoch
     && Boolean(useStore.getState().user) && !useStore.getState().isLocked;
   let message: Awaited<ReturnType<typeof api.resolveMessage>>;
   try {
