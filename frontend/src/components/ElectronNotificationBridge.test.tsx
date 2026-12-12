@@ -90,3 +90,20 @@ test('unmounting the bridge cancels its in-flight notification lookup', async ()
   assert.equal(useStore.getState().selectedMessageId, null);
   assert.equal(useStore.getState().selectedAccountId, 'account-a');
 });
+
+test('a persisted notification target is consumed and acknowledged', async () => {
+  const acknowledged: string[] = [];
+  window.inboxoraNative = {
+    platform: 'android',
+    actions: {
+      ack: async () => ({}),
+      getPendingOpenMessage: async () => ({ messageId: 'physical-b', accountId: 'account-b', folder: 'Inbox/Alerts' }),
+      ackPendingOpenMessage: async (messageId: string) => { acknowledged.push(messageId); return {}; },
+    },
+  };
+
+  render(<ElectronNotificationBridge />);
+  await waitFor(() => assert.equal(useStore.getState().selectedMessageId, 'physical-b'));
+  await waitFor(() => assert.deepEqual(acknowledged, ['physical-b']));
+  assert.equal(useStore.getState().selectedAccountId, null);
+});

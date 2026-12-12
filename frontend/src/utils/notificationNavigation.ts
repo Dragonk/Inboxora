@@ -15,6 +15,13 @@ export interface OpenNotificationMessageOptions {
    * from acting in the new one.
    */
   signal?: AbortSignal;
+  /**
+   * Keeps opening the target when the store changed while it was being looked
+   * up. A notification tap is an explicit request: boot-time restores or an
+   * incidental list refresh must not cancel it. A newer notification still
+   * wins through the shared serial, and a changed session still cancels.
+   */
+  ignoreInterveningNavigation?: boolean;
 }
 
 let navigation = 0;
@@ -24,10 +31,10 @@ export async function openNotificationMessage(
   accountId: string | null | undefined,
   authEpoch: number,
   options: OpenNotificationMessageOptions = {},
-): Promise<void> {
+): Promise<boolean> {
   const serial = ++navigation;
   const initial = useStore.getState();
-  if (initial.authEpoch !== authEpoch || !initial.user || initial.isLocked) return;
+  if (initial.authEpoch !== authEpoch || !initial.user || initial.isLocked) return false;
 
   // The refresh token also records a repeated click on the same mailbox. Other
   // module/message/search choices must likewise win over a pending lookup.
@@ -38,21 +45,22 @@ export async function openNotificationMessage(
   const unsubscribe = useStore.subscribe(state => {
     if (navigationKeys.some(key => state[key] !== initial[key])) navigated = true;
   });
-  const current = () => !navigated && options.signal?.aborted !== true
+  const current = () => (options.ignoreInterveningNavigation || !navigated)
+    && options.signal?.aborted !== true
     && serial === navigation && useStore.getState().authEpoch === authEpoch
     && Boolean(useStore.getState().user) && !useStore.getState().isLocked;
   let message: Awaited<ReturnType<typeof api.resolveMessage>>;
   try {
-    if (!current()) return;
+    if (!current()) return false;
     message = await api.resolveMessage(messageId, accountId || undefined);
   } catch (error) {
     if (current()) throw error;
-    return;
+    return false;
   } finally {
     unsubscribe();
   }
-  if (!current() || !message || typeof message.id !== 'string') return;
-  if (accountId && message.account_id !== accountId) return;
+  if (!current() || !message || typeof message.id !== 'string') return false;
+  if (accountId && message.account_id !== accountId) return false;
 
   const state = useStore.getState();
   state.setShowAdmin(false);
@@ -69,4 +77,5 @@ export async function openNotificationMessage(
   useStore.setState(currentState => ({ messages: [message, ...currentState.messages.filter(item => item.id !== message.id)] }));
   state.setSelectedMessage(message.id);
   window.dispatchEvent(new Event('inboxora:refresh'));
+  return true;
 }

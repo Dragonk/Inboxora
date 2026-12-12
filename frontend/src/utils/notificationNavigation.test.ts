@@ -75,6 +75,17 @@ test('a notification without an account id still resolves by its durable referen
   assert.equal(useStore.getState().selectedAccountId, 'account-b');
 });
 
+test('an explicit notification open wins over a navigation that happened during the lookup', async () => {
+  let release!: (value: ReturnType<typeof row>) => void;
+  api.resolveMessage = () => new Promise(resolve => { release = resolve; });
+  const pending = openNotificationMessage('late', 'account-b', 12, { ignoreInterveningNavigation: true });
+  useStore.getState().setSelectedAccount('account-c');
+  release(row('late'));
+  await pending;
+  assert.equal(useStore.getState().selectedAccountId, 'account-b');
+  assert.equal(useStore.getState().selectedMessageId, 'late');
+});
+
 test('a lookup cancelled by its caller cannot navigate after the workspace unlocks', async () => {
   useStore.setState({ searchQuery: '' });
   let release!: (value: ReturnType<typeof row>) => void;

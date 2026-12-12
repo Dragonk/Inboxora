@@ -155,6 +155,8 @@ export async function installCapacitorNativeBridge(): Promise<boolean> {
           const result = await callNative<{ actions?: Array<{ id?: string; type?: string; [key: string]: unknown }> }>('getPendingActions', undefined, {});
           return result?.actions || [];
         },
+        getPendingOpenMessage: async () => callNative<{ messageId?: string; accountId?: string; folder?: string; message?: unknown }>('getPendingOpenMessage', undefined, null),
+        ackPendingOpenMessage: async (messageId: string) => callNative('ackPendingOpenMessage', { messageId }),
         ack: async (id: string) => callNative('ackAction', { id }),
         onAction: (callback) => {
           if (pluginUnavailable) return () => {};

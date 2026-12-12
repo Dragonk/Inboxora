@@ -123,6 +123,9 @@ export default function ElectronNotificationBridge() {
   const totalUnread = useStore((state: StoreState) => state.unreadCounts.total);
   const lastActionRef = useRef<{ action: NativeAction | null; time: number }>({ action: null, time: 0 });
   const processedActionIdsRef = useRef(createBoundedActionIdTracker());
+  // One notification tap can arrive both as an in-memory action and from the
+  // persisted handoff; open it once.
+  const claimedOpenIdsRef = useRef(createBoundedActionIdTracker());
   const [nativeBridgeReady, setNativeBridgeReady] = useState(() => Boolean(window.inboxoraNative));
 
   useEffect(() => {
@@ -272,22 +275,40 @@ export default function ElectronNotificationBridge() {
       return useStore.getState().messages.find((item) => item.id === payload.messageId) || null;
     };
 
-    const openMessageFromPayload = (payload: NativeActionPayload) => {
+    const ackPendingOpen = (messageId: string) => {
+      window.inboxoraNative?.actions?.ackPendingOpenMessage?.(messageId)?.catch?.(() => {});
+    };
+
+    const openMessageFromPayload = async (payload: NativeActionPayload) => {
       const { messageId } = payload;
-      if (!messageId) return;
+      if (!messageId) {
+        addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
+        return;
+      }
+      if (!claimedOpenIdsRef.current.remember(messageId)) return;
 
       const authEpoch = useStore.getState().authEpoch;
       // On Android the notification tap should open the message with the
       // unified inbox underneath it, so Back returns to the combined inbox
       // instead of the message's own account folder.
       const returnToUnifiedInbox = window.inboxoraNative?.platform === 'android';
-      void openNotificationMessage(messageId, payload.accountId, authEpoch, { returnToUnifiedInbox, signal: lookup.signal })
-        .catch(() => {
-          if (lookup.signal.aborted) return;
-          const state = useStore.getState();
-          if (state.authEpoch !== authEpoch || !state.user || state.isLocked) return;
-          addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
+      try {
+        const opened = await openNotificationMessage(messageId, payload.accountId, authEpoch, {
+          returnToUnifiedInbox,
+          signal: lookup.signal,
+          ignoreInterveningNavigation: true,
         });
+        // A cancelled or stale-session lookup stays pending for the next mount.
+        if (opened) ackPendingOpen(messageId);
+      } catch {
+        // The target no longer exists: retrying it on every launch would only
+        // repeat the same failure.
+        ackPendingOpen(messageId);
+        if (lookup.signal.aborted) return;
+        const state = useStore.getState();
+        if (state.authEpoch !== authEpoch || !state.user || state.isLocked) return;
+        addNotification({ type: 'error', title: t('accountUi.targetUnavailable') });
+      }
     };
 
     const isRecipient = (value: unknown): value is { email: string; name?: string | null } => {
@@ -365,7 +386,7 @@ export default function ElectronNotificationBridge() {
         }
 
         if (action === 'open-message') {
-          openMessageFromPayload(payload);
+          await openMessageFromPayload(payload);
           return;
         }
 
@@ -448,6 +469,19 @@ export default function ElectronNotificationBridge() {
         .find(candidate => Array.isArray(candidate));
       const actions = queue ? queue.splice(0) : [];
       actions.forEach(runNativeAction);
+      consumePendingOpen();
+    };
+
+    // Android keeps the tapped target in shared preferences until the app
+    // acknowledges it. This is the retry path for a tap whose in-memory action
+    // was lost to a process death, a WebView reload or a lock screen.
+    const consumePendingOpen = () => {
+      window.inboxoraNative?.actions?.getPendingOpenMessage?.()
+        .then((pending) => {
+          if (!pending || typeof pending.messageId !== 'string' || !pending.messageId) return;
+          runNativeAction({ ...pending, action: 'open-message', id: `pending:${pending.messageId}` });
+        })
+        .catch(() => {});
     };
 
     const unsubscribe = window.inboxoraNative?.actions?.onAction?.((payload) => {
