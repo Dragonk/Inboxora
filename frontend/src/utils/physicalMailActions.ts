@@ -5,6 +5,7 @@ import { clearReadGuards, setPending, setCompletedRead } from './pendingReads.ts
 import { queueReadStateMutation, pendingReadState, isLatestReadStateMutation } from './readStateMutation.ts';
 import { queueStarStateMutation, pendingStarState, isLatestStarStateMutation } from './starStateMutation.ts';
 import { mailMutationStatus, mailMutationFailure, mutationNotice, type MailMutationStatus } from './mailMutationOutcome.ts';
+import { dismissMessageNotifications } from './nativeNotificationDismiss.ts';
 
 type ActionState = Pick<StoreState, 'authEpoch' | 'isLocked' | 'selectedAccountId' | 'selectedFolder'
   | 'updateMessage' | 'decrementUnread' | 'incrementUnread' | 'adjustCategoryCount' | 'adjustFolderUnread' | 'addNotification'>;
@@ -44,6 +45,9 @@ export function createPhysicalMailActions(ports: ActionPorts) {
       const mutation = queueReadStateMutation(message.id, read, value => ports.read
         ? ports.read(message.id, value, message.account_id) : api.bulkRead([message.id], value, [message.account_id]));
       state.updateMessage(message.id, { is_read: read }, message.account_id);
+      // The user read it in the interface: the native notification no longer
+      // needs to be there, even before the server readback arrives.
+      if (read) dismissMessageNotifications([message.id]);
       if (before !== read) adjustReadCounts(message, read ? -1 : 1);
       if (read && isInboxPhysicalMessage(message)) setPending(message.id, message.account_id);
       else clearReadGuards(message.id);

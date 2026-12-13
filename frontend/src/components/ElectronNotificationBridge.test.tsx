@@ -65,6 +65,30 @@ test('an Android notification tap opens its message with the unified inbox under
   assert.deepEqual(state.threadMessages['__dl_physical-b'].map(message => message.id), ['physical-b']);
 });
 
+test('a camelCase mail row in the native action does not discard the open', async () => {
+  const requested: Array<[string, string | undefined]> = [];
+  api.resolveMessage = async (id, accountId) => {
+    requested.push([id, accountId]);
+    return row(id);
+  };
+
+  render(<ElectronNotificationBridge />);
+  await waitFor(() => assert.equal(window.__inboxoraNativeBridgeReady, true));
+
+  // The WebSocket mail event carries `accountId`/`fromEmail`, not the store's
+  // snake_case row. It must not invalidate the whole open-message action.
+  window.__inboxoraPendingNativeActions = [{
+    action: 'open-message',
+    messageId: 'physical-b',
+    accountId: 'account-b',
+    message: { id: 'physical-b', accountId: 'account-b', fromEmail: 'sender@example.com', subject: 'Hello' },
+  }];
+  window.dispatchEvent(new window.Event('inboxora:native-actions-ready'));
+
+  await waitFor(() => assert.equal(useStore.getState().selectedMessageId, 'physical-b'));
+  assert.deepEqual(requested, [['physical-b', 'account-b']]);
+});
+
 test('unmounting the bridge cancels its in-flight notification lookup', async () => {
   let release!: (value: ReturnType<typeof row>) => void;
   api.resolveMessage = () => new Promise(resolve => { release = resolve; });

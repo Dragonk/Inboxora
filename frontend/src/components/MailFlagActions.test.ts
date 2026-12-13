@@ -194,6 +194,7 @@ function listFixture(request: (id: string) => Promise<unknown>, membershipGate: 
   let unread = 3;
   const notices: Array<{ title: string }> = [];
   const categoryChanges: Array<[string | null | undefined, number]> = [];
+  const dismissed: string[][] = [];
   const pending = new Map<string, string>();
   const completed = new Map<string, string>();
   const context = {
@@ -220,11 +221,12 @@ function listFixture(request: (id: string) => Promise<unknown>, membershipGate: 
     setTimeout: () => {}, requestMailRefresh: () => {},
     addNotification: (notice: { title: string }) => notices.push(notice),
     window: { dispatchEvent: () => {} }, CustomEvent: class {}, Event: class {},
+    dismissMessageNotifications: (ids: string[]) => dismissed.push(ids),
     sendMailRead: (id: string) => request(id),
     api: { bulkRead: (ids: string[]) => request(ids[0]), markStarred: (id: string) => request(id) },
     console, toAppError: (error: Error) => error,
   };
-  return { row, state, notices, pending, completed, categoryChanges, unread: () => unread,
+  return { row, state, notices, pending, completed, categoryChanges, dismissed, unread: () => unread,
     read: callback<(row: StoreMessageRow, read: boolean) => Promise<void>>('./MessageList.tsx', 'setMessagesReadState', context),
     star: callback<(row: StoreMessageRow, star: boolean) => Promise<void>>('./MessageList.tsx', 'setMessagesStarredState', context),
   };
@@ -303,6 +305,7 @@ test('thread read badges count INBOX membership and each child category, excludi
   Object.assign(archived, { folder: 'INBOX', is_archived: true, is_read: false, category: 'primary' });
   Object.assign(labeledInbox, { folder: '[Gmail]/All Mail', folder_paths: ['INBOX', '[Gmail]/All Mail'], category: 'promotion' });
   await fixture.read(fixture.row, true);
+  assert.deepEqual(fixture.dismissed.map(ids => Array.from(ids)), [['a', 'b', 'c', 'd']], 'every physical copy read in the interface drops its notification');
   assert.equal(fixture.unread(), 2, 'only the successfully changed inbox copy decrements the account badge');
   assert.equal(fixture.state.messages[0].unread_count, 0, 'the failed promotion copy is outside the primary list category');
   assert.deepEqual(fixture.categoryChanges, [['primary', -1], ['promotion', -1], ['promotion', 1]]);

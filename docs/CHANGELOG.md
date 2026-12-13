@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.13](wiki/Release-notes-4.4.13.md). Older release notes are collected in
+[Release notes 4.4.14](wiki/Release-notes-4.4.14.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -17,6 +17,14 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
+
+## [4.4.14] - 2026-12-13
+
+### Changed
+- Reading a message or a whole thread in the interface now cancels the matching Android new-mail notification immediately (`cancelMessageNotifications`), instead of waiting for a readback from another device. Both the reader/deep-link read path and the list/thread read path dismiss every physical copy that was just marked read; marking unread does not touch the notification. No migration or configuration change.
+
+### Fixed
+- An Android notification tap is no longer discarded because of an optional field. The mail event forwarded from the running app carries its row in camelCase (`accountId`, `fromEmail`, ...), which failed the store-row validation in the native action parser and silently dropped the whole open-message action before any API lookup. The row is now normalized field by field (`account_id`, `from_email`, `from_name`, `message_id`, `reply_to`), a row that still cannot be used is ignored instead of invalidating the action, and a missing `messageId` falls back to the row id. No migration or configuration change.
 
 ## [4.4.13] - 2026-12-12
 
