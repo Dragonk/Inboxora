@@ -78,6 +78,36 @@ function isStoreMessageRow(value: unknown): value is StoreMessageRow {
   return isRecord(value) && typeof value.id === 'string' && typeof value.account_id === 'string';
 }
 
+/**
+ * The native mail event can carry the row the WebSocket broadcasts, which uses
+ * camelCase field names (`accountId`, `fromEmail`, ...) instead of the store's
+ * snake_case. Missing extras must never invalidate the whole action: the
+ * message id alone is enough to open the message.
+ */
+function normalizeNativeMessage(value: Record<string, unknown>, payloadAccountId?: string): StoreMessageRow | null {
+  const id = typeof value.id === 'string' ? value.id : null;
+  if (!id) return null;
+  const accountId = typeof value.account_id === 'string' ? value.account_id
+    : typeof value.accountId === 'string' ? value.accountId
+      : payloadAccountId;
+  if (typeof accountId !== 'string' || !accountId) return null;
+
+  const text = (snake: string, camel: string) => {
+    const raw = value[snake] ?? value[camel];
+    return typeof raw === 'string' ? raw : undefined;
+  };
+  return {
+    ...value,
+    id,
+    account_id: accountId,
+    from_email: text('from_email', 'fromEmail'),
+    from_name: text('from_name', 'fromName'),
+    message_id: text('message_id', 'messageId'),
+    reply_to: value.reply_to ?? value.replyTo,
+    subject: typeof value.subject === 'string' ? value.subject : undefined,
+  } as StoreMessageRow;
+}
+
 function nativeActionFrom(value: unknown): NativeAction | null {
   switch (value) {
     case 'new-mail':
@@ -102,7 +132,6 @@ function parseNativeActionPayload(value: unknown): NativeActionPayload | null {
     || (value.messageId !== undefined && typeof value.messageId !== 'string')
     || (value.accountId !== undefined && typeof value.accountId !== 'string')
     || (value.folder !== undefined && typeof value.folder !== 'string')
-    || (value.message !== undefined && !isStoreMessageRow(value.message))
     || (value.composeData !== undefined && !isNativeComposeData(value.composeData))
   ) return null;
 
@@ -112,6 +141,11 @@ function parseNativeActionPayload(value: unknown): NativeActionPayload | null {
   if (typeof value.accountId === 'string') payload.accountId = value.accountId;
   if (typeof value.folder === 'string') payload.folder = value.folder;
   if (isStoreMessageRow(value.message)) payload.message = value.message;
+  else if (isRecord(value.message)) {
+    const message = normalizeNativeMessage(value.message, payload.accountId);
+    if (message) payload.message = message;
+  }
+  if (!payload.messageId && payload.message) payload.messageId = payload.message.id;
   if (isNativeComposeData(value.composeData)) payload.composeData = value.composeData;
   return payload;
 }

@@ -47,6 +47,7 @@ import { queueStarStateMutation, isLatestStarStateMutation, pendingStarState, cu
 import { applyDeleteGuard, clearDeleteGuard, clearPendingDelete, setCompletedDelete, setPendingDelete, threadDeleteGuardKey } from '../utils/pendingDeletes.ts';
 import { isInboxPhysicalMessage, scopedThreadUnreadCount } from '../utils/mailFlagIntents.ts';
 import { mailMutationStatus, mailMutationFailure, mutationNotice } from '../utils/mailMutationOutcome.ts';
+import { dismissMessageNotifications } from '../utils/nativeNotificationDismiss.ts';
 import { toAppError } from '../utils/errors.ts';
 import { createSessionOperationGuard } from '../utils/sessionOperationGuard.ts';
 import { legacySignatureHtmlToText } from '../utils/legacySignatureText.ts';
@@ -1248,6 +1249,10 @@ function MessageList() {
       useStore.getState().adjustFolderUnread(msg.account_id, 'INBOX', targetRead ? -1 : 1);
       adjustCategoryCount(msg.category, targetRead ? -1 : 1);
     });
+
+    // The whole thread was just read in the interface: drop every native
+    // notification it covers instead of waiting for another device's readback.
+    if (read) dismissMessageNotifications(eligibleMessages.map(msg => msg.id));
 
     // Register each physical intent before cache setters project pending flags.
     const mutations = eligibleMessages.map(msg => ({ msg, mutation: queueReadStateMutation(

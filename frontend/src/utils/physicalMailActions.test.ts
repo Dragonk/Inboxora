@@ -60,6 +60,27 @@ test('a pending read is not marked confirmed and opposite readback releases opti
   assert.equal(completedMarkReadMap.has('copy'), false);
 });
 
+test('reading a message dismisses its native notification, marking unread does not', async () => {
+  const f = fixture();
+  const cancelled: string[][] = [];
+  Reflect.set(globalThis, 'window', {
+    inboxoraNative: {
+      notifications: {
+        cancelMessageNotifications: async (ids: string[]) => { cancelled.push(ids); return {}; },
+      },
+    },
+  });
+  try {
+    const actions = createPhysicalMailActions({ ...f.ports, read: async () => ({ updated: ['copy'] }) });
+    assert.equal(await actions.read(f.message, true), 'confirmed');
+    assert.deepEqual(cancelled, [['copy']]);
+    assert.equal(await actions.read({ ...f.message, is_read: true }, false), 'confirmed');
+    assert.deepEqual(cancelled, [['copy']]);
+  } finally {
+    Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('a per-item permanent refusal restores exact state and affected counts', async () => {
   const f = fixture();
   const actions = createPhysicalMailActions({ ...f.ports, read: async () => ({ ok: true, outcomes: [{ id: 'copy', status: 'permanent' }] }) });
