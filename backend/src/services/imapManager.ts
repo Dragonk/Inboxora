@@ -632,12 +632,16 @@ export async function requireUidEpochRecheck(accountId: string, folder: string):
 export function planUidEpochRecoveryFolders(
   rows: Array<{ path: string; has_mail: boolean }>,
   { skipFolderPatterns = [], skipFolderNames = [] }: { skipFolderPatterns?: string[]; skipFolderNames?: string[] } = {},
+  extraFolders: Iterable<string> = [],
 ): string[] {
+  const extra = new Set([...extraFolders].map(path => String(path).toLowerCase()));
   return rows
     .filter(row => {
       const lower = row.path.toLowerCase();
       const skipped = skipFolderPatterns.some(pattern => lower.includes(pattern)) || skipFolderNames.includes(lower);
-      return !skipped || row.has_mail;
+      // An actively syncing folder is recovered even when it is still empty:
+      // its writer was observed, not guessed.
+      return !skipped || row.has_mail || extra.has(lower);
     })
     .map(row => row.path);
 }
@@ -651,7 +655,7 @@ export function planUidEpochRecoveryFolders(
  * backfill run a forced diff per folder, which restores what the purge removed.
  * See planUidEpochRecoveryFolders for the folder selection.
  */
-export async function requireUidEpochRecheckForAllFolders(accountId: string): Promise<void> {
+export async function requireUidEpochRecheckForAllFolders(accountId: string, { extraFolders = [] }: { extraFolders?: Iterable<string> } = {}): Promise<void> {
   const account = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [accountId])).rows[0];
   if (!account) return;
   const profile = providerProfile(account);
@@ -662,7 +666,7 @@ export async function requireUidEpochRecheckForAllFolders(accountId: string): Pr
       WHERE f.account_id = $1 AND f.no_select IS NOT true`,
     [accountId],
   )).rows;
-  const paths = planUidEpochRecoveryFolders(rows, profile);
+  const paths = planUidEpochRecoveryFolders(rows, profile, extraFolders);
   if (!paths.length) return;
   await query(
     `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
@@ -2965,6 +2969,19 @@ export class ImapManager {
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     return true;
+  }
+
+  /**
+   * Folders with work in flight for this account, used when a removal drain
+   * times out: they are the folders an in-flight write can still touch, so
+   * their recovery markers must not depend on the current row counts.
+   */
+  activeRecoveryFolders(accountId: string): string[] {
+    const paths = new Set<string>();
+    for (const key of [...this.onDemandSyncing, ...this.backfillRunning]) {
+      if (key.startsWith(`${accountId}:`)) paths.add(key.slice(accountId.length + 1));
+    }
+    return [...paths];
   }
 
   async disconnectAccount(accountId: string) {

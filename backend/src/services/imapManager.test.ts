@@ -2699,8 +2699,7 @@ describe('account removal quiescence', () => {
     }
   });
 
-  it('treats an on-demand folder sync and an initial connect as busy', async () => {
-    vi.useFakeTimers();
+  it('treats an on-demand folder sync and an initial connect as busy', async () => {    vi.useFakeTimers();
     try {
       const m = makeManager();
       // On-demand sync alone keeps the wait pending.
@@ -2778,6 +2777,14 @@ describe('account removal quiescence', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('names the folders with in-flight work for a timed-out drain', () => {
+    const m = makeManager();
+    m.onDemandSyncing.add('a1:INBOX');
+    m.backfillRunning.add('a1:[Gmail]/All Mail');
+    m.backfillRunning.add('a2:INBOX');
+    expect(m.activeRecoveryFolders('a1').sort()).toEqual(['INBOX', '[Gmail]/All Mail'].sort());
   });
 });
 
@@ -3029,6 +3036,14 @@ describe('planUidEpochRecoveryFolders', () => {
 
   it('never marks a non-selectable namespace container', () => {
     expect(planUidEpochRecoveryFolders([{ path: '[Gmail]', has_mail: false }], gmail)).toEqual([]);
+  });
+
+  it('recovers an actively syncing duplicate view even while it is still empty', () => {
+    expect(planUidEpochRecoveryFolders(
+      [{ path: '[Gmail]/All Mail', has_mail: false }],
+      gmail,
+      ['[Gmail]/All Mail'],
+    )).toEqual(['[Gmail]/All Mail']);
   });
 });
 

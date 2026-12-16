@@ -410,10 +410,6 @@ router.delete('/:id', async (req, res) => {
     )).rows[0];
     if (!fenceRow?.deletion_generation) return res.status(404).json({ error: 'Account not found' });
     const deletionGeneration = fenceRow.deletion_generation;
-    // A later cancellation (re-enable) must restore history the purge removed:
-    // IMAP does not consume reindex_requested_at, so mark every folder for a
-    // forced UID diff. The markers disappear with the account if removal finishes.
-    await requireUidEpochRecheckForAllFolders(id);
 
     // Stop provider-side push while the credentials/connection still exist.
     // Only connections that become unused are released; shared connections are
@@ -432,9 +428,19 @@ router.delete('/:id', async (req, res) => {
     );
     // A backfill that passed its enabled check before the fence may still
     // commit one batch; let it drain before the purge starts.
-    if (!(await imapManager.waitForAccountQuiescence(id))) {
+    const quiescent = await imapManager.waitForAccountQuiescence(id);
+    if (!quiescent) {
       console.warn(`Account ${id} still had running sync/backfill work after disconnect; continuing with the bounded purge`);
     }
+
+    // A later cancellation (re-enable) must restore history the purge removed:
+    // IMAP does not consume reindex_requested_at, so mark folders for a forced
+    // UID diff. This runs after the drain on purpose: a folder that an in-flight
+    // sync (for example an opened Gmail All Mail) populated meanwhile is seen as
+    // populated and recovered, while a still-empty duplicate view is not marked.
+    // If the drain timed out, the folders still active are marked explicitly.
+    // The markers disappear with the account if removal finishes.
+    await requireUidEpochRecheckForAllFolders(id, quiescent ? {} : { extraFolders: imapManager.activeRecoveryFolders(id) });
 
     // The message rows are the bulk of the cascade. Removing them in bounded
     // batches keeps every transaction well under the statement timeout and
