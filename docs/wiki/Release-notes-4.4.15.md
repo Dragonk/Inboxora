@@ -64,7 +64,8 @@ backfill is already running. A pending recheck overrides a completion marker at 
 every observation gets a fresh token so an older run cannot clear a newer one, a forced
 recovery that loses the race with a running backfill waits for it and runs again, and a
 forced run that ends with a newer token retries with bounded backoff (one pending retry
-per folder; a failed token read is unknown, not clear). A searched UID
+per folder, and the budget belongs to the token so an overlapping wrapper cannot restart
+it; a failed token read is unknown, not clear). A searched UID
 omitted from a FETCH answer is re-checked (a failed SEARCH is not an empty mailbox) and
 defers completion while the server still lists it. Rows the server no longer has are
 removed by the ordinary reconcile.

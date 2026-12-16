@@ -2873,6 +2873,23 @@ describe('account removal quiescence', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps the retry bound across overlapping wrappers until the token changes', () => {
+    const m = makeManager();
+    const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+    try {
+      m._folderRecoveryRetries.set('a1:INBOX', { token: 't1', attempt: 6 });
+      m._scheduleFolderRecoveryRetry(account, 'INBOX', 't1');
+      // Exhausted for this token: an overlapping wrapper cannot restart it.
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(false);
+      // A new observation carries a new token and a fresh budget.
+      m._scheduleFolderRecoveryRetry(account, 'INBOX', 't2');
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
+    } finally {
+      const timer = m._folderRecoveryTimers.get('a1:INBOX');
+      if (timer) clearTimeout(timer);
+    }
+  });
 });
 
 describe('syncMessages — empty mailbox still stamps last_sync', () => {

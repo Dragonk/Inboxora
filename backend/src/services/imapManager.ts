@@ -2302,7 +2302,7 @@ export class ImapManager {
   declare _pendingInboxSync: Set<string>;
   declare _pendingMoveUids: Map<string, number>;
   declare _queuedFolderBackfills: Set<string>;
-  declare _folderRecoveryRetries: Map<string, number>;
+  declare _folderRecoveryRetries: Map<string, { token: string | null; attempt: number }>;
   declare _folderRecoveryTimers: Map<string, ReturnType<typeof setTimeout>>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
@@ -2388,7 +2388,7 @@ export class ImapManager {
     this._reconcileState = new Map(); // `${accountId}:${folder}` -> last reconciled mailbox metadata (see decideReconcileSearch)
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
     this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
-    this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> bounded retry attempt
+    this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> { token, bounded retry attempt }
     this._folderRecoveryTimers = new Map(); // `${accountId}:${folder}` -> the one pending retry timer
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
@@ -3347,7 +3347,7 @@ export class ImapManager {
             const retryTimer = this._folderRecoveryTimers.get(key);
             if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
           } else {
-            this._scheduleFolderRecoveryRetry(account, folder);
+            this._scheduleFolderRecoveryRetry(account, folder, pending ?? null);
           }
         }
         return result;
@@ -3364,22 +3364,26 @@ export class ImapManager {
    * the latest recheck token. The attempt counter is per folder and resets on a
    * run without a pending token; the delay doubles up to 30 minutes.
    */
-  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string): void {
+  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string, token: string | null): void {
     const key = `${account.id}:${folder}`;
     // One pending retry per folder: a later queue request must not shorten or
     // extend the bound through a second timer.
     if (this._folderRecoveryTimers.has(key)) return;
-    const attempt = (this._folderRecoveryRetries.get(key) ?? 0) + 1;
+    const previous = this._folderRecoveryRetries.get(key);
+    // A new recheck token is a new requirement and gets a fresh budget. The
+    // same token (or an unknown read, null) keeps the existing one, so an
+    // overlapping wrapper cannot restart the chain after exhaustion.
+    const attempt = (previous && previous.token === token ? previous.attempt : 0) + 1;
     if (attempt > 6) {
-      this._folderRecoveryRetries.delete(key);
+      this._folderRecoveryRetries.set(key, { token, attempt });
       console.warn(`Folder recovery retries exhausted for ${logAccount(account)}/${folder}`);
       return;
     }
-    this._folderRecoveryRetries.set(key, attempt);
+    this._folderRecoveryRetries.set(key, { token, attempt });
     const delay = Math.min(60_000 * 2 ** (attempt - 1), 30 * 60_000);
     const timer = setTimeout(() => {
       this._folderRecoveryTimers.delete(key);
-      // Resolved or exhausted since this timer was armed: it is stale.
+      // Resolved since this timer was armed: it is stale.
       if (!this._folderRecoveryRetries.has(key)) return;
       this._queueFolderBackfill(account, folder, { force: true });
     }, delay);
