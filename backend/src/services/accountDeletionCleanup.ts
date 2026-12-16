@@ -24,6 +24,7 @@ interface AccountRow {
   email_address: string;
   provider_connection_id: string | null;
   deletion_requested_at?: string | null;
+  deletion_generation?: string | null;
 }
 
 /**
@@ -135,24 +136,23 @@ export const MAIL_PURGE_BATCH = 5000;
  * re-enabled while the removal was running), so the caller can stop instead of
  * deleting a mailbox the user asked to keep.
  */
-export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH, expectedFence = null }: { batchSize?: number; expectedFence?: Date | string | null } = {}): Promise<number> {
+export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH, expectedGeneration = null }: { batchSize?: number; expectedGeneration?: string | null } = {}): Promise<number> {
   const size = Math.min(Math.max(Number(batchSize) || MAIL_PURGE_BATCH, 1), 20000);
-  const expected = expectedFence == null ? null : new Date(expectedFence).getTime();
   let deleted = 0;
   for (;;) {
     const removed = await withTransaction(async client => {
       // Lock the account row: a concurrent re-enable clears the fence in its
       // own UPDATE, and this row lock makes the two serialized instead of
       // letting a batch delete messages after the cancellation committed.
-      const owner = await client.query<{ deletion_requested_at: Date | null }>(
-        'SELECT deletion_requested_at FROM email_accounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      const owner = await client.query<{ fenced: boolean; deletion_generation: string | null }>(
+        'SELECT deletion_requested_at IS NOT NULL AS fenced, deletion_generation FROM email_accounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
         [accountId, userId],
       );
-      const fence = owner.rows[0]?.deletion_requested_at ?? null;
-      if (fence == null) return -1;
-      // A newer deletion request has a newer fence stamp: an old in-flight
-      // purge must not continue under it.
-      if (expected !== null && new Date(fence).getTime() !== expected) return -1;
+      const row = owner.rows[0];
+      if (!row?.fenced) return -1;
+      // The generation identifies this exact request. A newer deletion request
+      // has a different one: an old in-flight purge must not continue under it.
+      if (expectedGeneration !== null && row.deletion_generation !== expectedGeneration) return -1;
       const result = await client.query(
         `DELETE FROM messages
           WHERE id IN (SELECT id FROM messages WHERE account_id = $1 ORDER BY id LIMIT $2)`,
@@ -182,12 +182,11 @@ export async function deleteAccountWithProviderArtifacts(
   userId: string,
   accountId: string,
   plan: AccountDeletionPlan,
-  { expectedFence = null }: { expectedFence?: Date | string | null } = {},
+  { expectedGeneration = null }: { expectedGeneration?: string | null } = {},
 ): Promise<AccountDeletionResult | null> {
-  const expected = expectedFence == null ? null : new Date(expectedFence).getTime();
   return withTransaction(async client => {
     const locked = await client.query<AccountRow>(
-      `SELECT id, user_id, email_address, provider_connection_id, deletion_requested_at
+      `SELECT id, user_id, email_address, provider_connection_id, deletion_requested_at, deletion_generation
          FROM email_accounts
         WHERE id = $1 AND user_id = $2
         FOR UPDATE`,
@@ -196,10 +195,12 @@ export async function deleteAccountWithProviderArtifacts(
     if (!locked.rows[0]) return null;
     // The fence is the user's decision. A concurrent re-enable (PUT clears it)
     // either committed before this row lock - then the removal is cancelled -
-    // or waits until this transaction ends, so the two are serialized.
+    // or waits until this transaction ends, so the two are serialized. The
+    // generation, not the timestamp, identifies the request exactly.
     const fence = locked.rows[0].deletion_requested_at ?? null;
+    const generation = locked.rows[0].deletion_generation ?? null;
     if (!fence) return { calendars: 0, addressBooks: 0, cancelled: true };
-    if (expected !== null && new Date(fence).getTime() !== expected) return { calendars: 0, addressBooks: 0, cancelled: true };
+    if (expectedGeneration !== null && generation !== expectedGeneration) return { calendars: 0, addressBooks: 0, cancelled: true };
     // This transaction deletes the mailbox graph; the pool's 30 s statement
     // timeout is too short for the remaining Conversation Engine rows on a
     // large account. It still holds the same per-account advisory lock as the

@@ -91,20 +91,22 @@ and bounds LOGOUT so an unresponsive server cannot hold the request.
 The message rows are then removed in bounded batches (each a short transaction under the same
 per-account advisory lock the conversation projection uses), the mapping/alias/override rows
 are removed before the final cascade, and that remaining Conversation Engine cascade runs with
-a longer statement timeout. Every purge batch locks the account row and checks that the fence
-stamp is still the one the request started with, so re-enabling the account (or starting a newer
-deletion) really cancels the cleanup. Re-enabling also requests a reindex, so a native account
+a longer statement timeout. Every purge batch locks the account row and checks
+that the request's deletion generation (a UUID, not the timestamp) is still the
+current one, so re-enabling the account - or starting a newer deletion - really
+cancels the cleanup. Re-enabling also requests a reindex, so a native account
 rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
 
 ### Upgrade requirements
 
 - Migrations `0193_imap_provider_identity_normalization.sql`,
-  `0194_provider_mapping_conversation_cascade.sql` and
-  `0195_account_deletion_fence.sql` run on startup, in that order after `0192`.
-  Apply all three before rolling out the application. They change no column
+  `0194_provider_mapping_conversation_cascade.sql`,
+  `0195_account_deletion_fence.sql` and
+  `0196_account_deletion_generation.sql` run on startup, in that order after `0192`.
+  Apply all four before rolling out the application. They change no column
   destructively, delete no row and are safe to run on an existing database;
   `0193` only clears an id column for IMAP accounts, `0194` re-creates one
-  foreign key on a small table and `0195` adds one nullable column.
+  foreign key on a small table and `0195`/`0196` add nullable columns.
 - No configuration change is required.
 - Rows left unprojected by an older build are picked up by the existing retry worker after the
   upgrade; running a conversation rebuild (Settings → Accounts → Diagnostics) also re-projects

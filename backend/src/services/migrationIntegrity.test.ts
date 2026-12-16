@@ -828,3 +828,13 @@ it('adds a nullable account deletion fence in 0195 after 0194', () => {
   expect(statements).toContain('ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS deletion_requested_at TIMESTAMPTZ;');
   expect(statements).not.toMatch(/DELETE\s+FROM|DROP\s+|UPDATE\s+\w+|NOT NULL/i);
 });
+
+it('adds a nullable per-request deletion generation in 0196 after 0195', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0196_account_deletion_generation.sql')).toBeGreaterThan(files.indexOf('0195_account_deletion_fence.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0196_account_deletion_generation.sql'), 'utf8');
+  const statements = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  // The generation is assigned by the delete request, not by a migration default.
+  expect(statements).toContain('ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS deletion_generation UUID;');
+  expect(statements).not.toMatch(/DELETE\s+FROM|DROP\s+|UPDATE\s+\w+|NOT NULL|DEFAULT/i);
+});

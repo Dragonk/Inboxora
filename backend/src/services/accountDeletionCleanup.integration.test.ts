@@ -73,7 +73,7 @@ beforeAll(async () => {
      VALUES($1,1,'INBOX','<del-1@example.test>','One'),($1,2,'INBOX','<del-2@example.test>','Two')`,
     [accountId],
   );
-  await query('UPDATE email_accounts SET deletion_requested_at = NOW() WHERE id=$1', [accountId]);
+  await query('UPDATE email_accounts SET deletion_requested_at = NOW(), deletion_generation = gen_random_uuid() WHERE id=$1', [accountId]);
 });
 
 afterAll(async () => {
@@ -83,20 +83,23 @@ afterAll(async () => {
 
 describeOrSkip('native account deletion cleanup', () => {
   it('removes exclusive provider connection and legacy calendar/contact projections', async () => {
-    const fence = (await query<{ deletion_requested_at: Date }>(
-      'SELECT deletion_requested_at FROM email_accounts WHERE id=$1', [accountId],
-    )).rows[0].deletion_requested_at;
+    const readFence = async () => (await query<{ deletion_requested_at: string; deletion_generation: string }>(
+      'SELECT deletion_requested_at::text AS deletion_requested_at, deletion_generation FROM email_accounts WHERE id=$1', [accountId],
+    )).rows[0];
+    const fence = await readFence();
     // A cleared fence cancels the purge: the account was re-enabled.
-    await query('UPDATE email_accounts SET deletion_requested_at = NULL WHERE id=$1', [accountId]);
-    await expect(purgeAccountMailRows(userId, accountId, { expectedFence: fence })).resolves.toBe(-1);
-    // A new deletion request is a new generation: cleanup of the first one must
-    // not continue under it.
-    const newerFence = new Date(new Date(fence).getTime() + 60_000);
-    await query('UPDATE email_accounts SET deletion_requested_at = $2 WHERE id=$1', [accountId, newerFence]);
-    await expect(purgeAccountMailRows(userId, accountId, { expectedFence: fence })).resolves.toBe(-1);
+    await query('UPDATE email_accounts SET deletion_requested_at = NULL, deletion_generation = NULL WHERE id=$1', [accountId]);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toBe(-1);
+    // A replacement request can carry the same timestamp (same millisecond or
+    // lost microseconds); the generation, not the timestamp, must decide.
+    await query('UPDATE email_accounts SET deletion_requested_at = $2, deletion_generation = gen_random_uuid() WHERE id=$1', [accountId, fence.deletion_requested_at]);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toBe(-1);
+    const current = await readFence();
+    expect(current.deletion_requested_at).toBe(fence.deletion_requested_at);
+    expect(current.deletion_generation).not.toBe(fence.deletion_generation);
 
     // Message rows go first, in bounded batches, while the account row stays.
-    const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1, expectedFence: newerFence });
+    const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1, expectedGeneration: current.deletion_generation });
     expect(purged).toBe(2);
     expect((await query('SELECT id FROM messages WHERE account_id=$1',[accountId])).rows).toHaveLength(0);
     expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(1);
@@ -105,7 +108,7 @@ describeOrSkip('native account deletion cleanup', () => {
     const plan = await accountDeletionPlan(userId, accountId);
     expect(plan).not.toBeNull();
     expect(plan!.connectionsToDelete).toContain(connectionId);
-    const result = await deleteAccountWithProviderArtifacts(userId, accountId, plan!, { expectedFence: newerFence });
+    const result = await deleteAccountWithProviderArtifacts(userId, accountId, plan!, { expectedGeneration: current.deletion_generation });
     expect(result).toEqual({ calendars: 1, addressBooks: 1 });
 
     expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(0);
