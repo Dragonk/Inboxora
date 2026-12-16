@@ -3206,8 +3206,10 @@ export class ImapManager {
         [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`, `${UID_EPOCH_RECHECK_PREFIX}%`]
       );
       const keys = new Set(markers.rows.map(row => row.key));
-      // A pending stale-watermark recheck outranks a completion marker.
-      if ([...keys].some(key => key.startsWith(UID_EPOCH_RECHECK_PREFIX))) return true;
+      // A pending stale-watermark recheck outranks a completion marker - but
+      // only for folders this backfill actually walks (All Mail is skipped and
+      // would otherwise force a backfill on every connect forever).
+      if (relevant.some(row => keys.has(uidEpochRecheckKey(row.path)))) return true;
       if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
         logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);
         return false;
