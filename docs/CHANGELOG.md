@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.14](wiki/Release-notes-4.4.14.md). Older release notes are collected in
+[Release notes 4.4.15](wiki/Release-notes-4.4.15.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -17,6 +17,17 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
+
+## [4.4.15] - 2026-12-16
+
+### Fixed
+- Gmail over IMAP keeps one physical row per folder/label copy without violating the provider-identity index. The conversation projection wrote Gmail's mailbox-wide X-GM-MSGID into `messages.provider_message_id` (`UNIQUE (account_id, provider_message_id)`), so the second copy of a self-sent or labelled message failed its whole projection transaction with `23505` (`messages_provider_identity_key`) and stayed unattached. Provider identity is now written only for the native transports (`gmail_api`, `microsoft_graph`), which really have one row per message; IMAP keeps `(account_id, uid, folder)` as physical identity, X-GM-THRID in `provider_thread_id` and the RFC Message-ID as logical identity. Migration `0193_imap_provider_identity_normalization.sql` (after `0192`) clears values written by older builds.
+- An automatic conversation merge or duplicate consolidation no longer fails on `fk_provider_mapping_conversation_account`. A provider thread mapping that referenced a conversation being deleted now follows the surviving conversation (or is dropped when none survives), and migration `0194_provider_mapping_conversation_cascade.sql` (after `0193`) re-creates the constraint with `ON DELETE CASCADE` so every other deletion path is safe too.
+- The conversation reconcile no longer plants or aborts on cross-conversation parent edges. A message is linked to its RFC parent only when that parent belongs to the same conversation; a pre-existing crossing edge is detached during reconcile instead of throwing `delayed parent reconcile left a cross-conversation parent edge` and discarding the ingest transaction. The override check that decides whether a subtree may move now also reads the message-level lock it was meant to read.
+- A local UID watermark at or above the server's UIDNEXT is treated as a stale UIDVALIDITY epoch: the folder's rows are purged and re-synced instead of the watermark permanently hiding every new message above it. IMAP guarantees every valid UID is below UIDNEXT (RFC 9051), and the backfill's count/max-UID shortcuts no longer trust such rows.
+- Backfill completion markers are written only when the fetched rows were also projected into conversations. A failed projection (recorded in `conversation_ingest_failures`) now makes the folder's backfill report failure instead of completing, and an older marker no longer hides a later unresolved failure.
+- A conversation rebuild isolates a failing row in a savepoint, records it for the retry worker and continues with the rest of the batch instead of failing the whole rebuild.
+- Deleting a large account no longer runs one unbounded cascade against live sync. The mailbox is disconnected first, its message rows are purged in bounded batches under the same per-account advisory lock as the conversation projection, mapping/alias/override rows are removed before the final cascade, and that remaining cascade is allowed enough time rather than the pool's 30-second statement timeout.
 
 ## [4.4.14] - 2026-12-13
 

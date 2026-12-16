@@ -7,29 +7,37 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.14-informational" alt="Version 4.4.14">
+  <img src="https://img.shields.io/badge/version-4.4.15-informational" alt="Version 4.4.15">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.14.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.14)
+**Current release: 4.4.15.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.15)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.14
+## What's new in 4.4.15
 
-A corrective release for notification taps and notification cleanup.
+A reliability release for Gmail over IMAP.
 
-- **A notification tap is no longer discarded by an optional field.** The mail event forwarded
-  from the running app carries its row in camelCase (`accountId`, `fromEmail`), which failed the
-  store-row validation and silently dropped the whole open-message action. The row is now
-  normalized field by field, and an unusable optional row can never invalidate the action.
-- **Reading mail clears its notification.** Reading a message or a whole thread in the interface
-  cancels the matching Android notification immediately, without tapping the notification first.
+- **One message, several folders, one identity.** Gmail's message id is the same for every
+  folder/label copy, so storing it as the unique provider identity made the second copy fail and
+  stay unattached. It is now stored only for the native Gmail API and Microsoft Graph transports;
+  IMAP keeps physical `(account, uid, folder)` identity and RFC Message-ID threading.
+- **Conversations survive their own cleanup.** Automatic merges move provider thread mappings to
+  the surviving conversation, the schema cascades them, and cross-conversation parent edges are no
+  longer written or allowed to abort a reconcile.
+- **Missing mail behind a stale UID watermark.** Local rows whose UID is at or above the server's
+  UIDNEXT belong to an old UIDVALIDITY epoch; they are now purged and re-synced instead of hiding
+  every new message above them forever.
+- **Backfill completion means persisted.** A folder is marked complete only when its messages
+  were also projected into conversations, and a rebuild keeps going past a failing row.
+- **Large account removal.** Message rows are purged in bounded batches against a disconnected
+  mailbox instead of one cascade that could time out or deadlock.
 
-See the release notes for [4.4.14](docs/wiki/Release-notes-4.4.14.md) for the full changes and
+See the release notes for [4.4.15](docs/wiki/Release-notes-4.4.15.md) for the full changes and
 upgrade notes.
 
 ## Highlights
@@ -100,8 +108,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.14/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.14/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.15/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.15/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d
