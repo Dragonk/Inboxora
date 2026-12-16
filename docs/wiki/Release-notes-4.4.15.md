@@ -154,3 +154,5 @@ history the purge removed without populating a deliberately empty view.
   exclusive; the account purge removes message rows in batches while leaving the account and its
   thread mapping for the final delete, a cleared fence stops it, and a two-session case observes
   the cancellation waiting on a batch's account row lock before asserting that the purge stops.
+  A populated Gmail All Mail is partially purged, cancelled and then recovered: the connect gate
+  honours its marker and the backfill pass visits the normally skipped view.
