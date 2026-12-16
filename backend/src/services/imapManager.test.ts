@@ -1311,7 +1311,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE folders SET highest_modseq'))).toBe(false);
   });
 
-  it('purges a stale UID epoch when the local watermark is above every server UID', async () => {
+  it('recovers from a possible stale UID epoch without deleting the folder', async () => {
     const account = {
       id: 'acct-sync-stale-epoch',
       user_id: 'user-1',
@@ -1322,10 +1322,9 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     };
     const client = mockImapClient({
       getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
-      // UIDNEXT 10 suggests an old epoch, but only the server's actual UID set
-      // proves it: UID 999 in the DB is above every UID the server has.
+      // UIDNEXT 10 is below the stored max UID 999. That can be an old epoch,
+      // but it can also be a concurrent arrival, so it must never delete rows.
       mailbox: { exists: 5, uidValidity: 200, highestModseq: 700n, uidNext: 10 },
-      search: vi.fn().mockResolvedValue([5, 6, 9]),
       fetch: vi.fn(async function* () {}),
     });
     query.mockImplementation((sql) => {
@@ -1342,55 +1341,16 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
       return Promise.resolve({ rows: [] });
     });
 
-    const emitSections = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
-    try {
-      await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined, _queueFolderBackfill: vi.fn() }, account, client, 'INBOX', 50, false, true);
-    } finally {
-      emitSections.mockRestore();
-    }
+    const queueBackfill = vi.fn();
+    await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined, _queueFolderBackfill: queueBackfill }, account, client, 'INBOX', 50, false, true);
 
-    const purgeCall = query.mock.calls.find(([sql]) => String(sql).includes('DELETE FROM messages WHERE account_id = $1 AND folder = $2'));
-    expect(purgeCall).toBeTruthy();
-    expect(purgeCall?.[1]).toEqual([account.id, 'INBOX']);
-    // The stale epoch is not trusted as a watermark: a full metadata scan runs.
-    expect(client.fetch).toHaveBeenCalledWith('1:*', expect.anything());
-  });
-
-  it('keeps rows when the local watermark is a UID the server still has', async () => {
-    const account = {
-      id: 'acct-sync-uid-race',
-      user_id: 'user-1',
-      email_address: 'me@example.com',
-      gtd_enabled: false,
-      categorization_enabled: false,
-      imap_host: 'imap.example.com',
-    };
-    const client = mockImapClient({
-      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
-      // UIDNEXT 10 was observed before a concurrent arrival took UID 1200; the
-      // server's actual UID set still contains the local maximum 999.
-      mailbox: { exists: 5, uidValidity: 200, highestModseq: 700n, uidNext: 10 },
-      search: vi.fn().mockResolvedValue([5, 999, 1200]),
-      fetch: vi.fn(async function* () {}),
-    });
-    query.mockImplementation((sql) => {
-      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
-        return Promise.resolve({ rows: [{ uid_validity: 200, highest_modseq: '700' }] });
-      }
-      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
-      if (sql.includes('INSERT INTO folders')) return Promise.resolve({ rows: [] });
-      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 999 }] });
-      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) {
-        return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
-      }
-      if (sql.includes('UPDATE email_accounts SET last_sync')) return Promise.resolve({ rows: [] });
-      return Promise.resolve({ rows: [] });
-    });
-
-    await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined, _queueFolderBackfill: vi.fn() }, account, client, 'INBOX', 50, false, true);
-
-    // A UIDNEXT observation alone never authorizes deleting a folder.
+    // Nothing is deleted: a folder-wide purge would also remove a concurrent
+    // arrival and cascade its pending flag intents away.
     expect(query.mock.calls.some(([sql]) => String(sql).includes('DELETE FROM messages WHERE account_id = $1 AND folder = $2'))).toBe(false);
+    // The watermark is not trusted: the full recent sequence scan runs...
+    expect(client.fetch).toHaveBeenCalledWith('1:*', expect.anything());
+    // ...and the historical gap is handed to one background backfill.
+    expect(queueBackfill).toHaveBeenCalledWith(account, 'INBOX', { once: true });
   });
 
   it('hands a newly-inserted INBOX row to the inboxIngest hook when a plugin is active', async () => {

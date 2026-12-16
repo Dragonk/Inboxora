@@ -52,7 +52,13 @@ it, that row belongs to an older UIDVALIDITY epoch - typically because the epoch
 new-mail phase and the staleness probe both trust the highest local UID, so every new message
 below it was invisible forever, and a manual sync could not help.
 
-Both the live sync and the backfill now detect that state - the UIDNEXT observation alone is not enough, because a concurrent arrival can take exactly that UID, so the server's actual UID set must prove that the local watermark is above every existing message. The folder's stale rows are then purged, its backfill completion markers are cleared and a recovery backfill is queued. The backfill's count/max-UID shortcuts and its completion-marker shortcut also refuse to treat such a folder as complete.
+Neither path deletes rows on that observation - a concurrent arrival can legitimately
+explain it, and a folder-wide purge would also cascade its pending flag intents.
+The live sync stops trusting the watermark (it re-scans the newest page by sequence)
+and queues one background backfill for the history, while the backfill's
+count/max-UID and completion-marker shortcuts refuse to treat such a folder as complete
+and fall back to the precise UID diff. Rows the server no longer has are removed by the
+ordinary reconcile.
 
 ## Backfill completion means persisted, not just retrieved
 
@@ -107,8 +113,8 @@ cascade, and that remaining Conversation Engine cascade runs with a longer state
 - If account removal fails after the message purge (for example because a calendar invitation
   appeared concurrently), the account stays fenced and empty and shows the reason. Cancel or
   transfer that invitation first; deleting the account again then completes the removal.
-- The stale-epoch purge re-downloads the folder metadata from the server, so a large affected
-  folder costs one backfill pass.
+- The recovery backfill re-downloads the folder metadata from the server, so a large
+  affected folder costs one backfill pass.
 
 ### Validation
 

@@ -2161,7 +2161,7 @@ export class ImapManager {
   declare _pendingFlagSync: Set<string>;
   declare _pendingInboxSync: Set<string>;
   declare _pendingMoveUids: Map<string, number>;
-  declare _pollOnlyAccounts: Set<string>;
+  declare _queuedFolderBackfills: Set<string>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
   declare _snoozeWakeupRunning: boolean;
@@ -2245,6 +2245,7 @@ export class ImapManager {
     this._pendingFolderSyncs = new Set(); // `${accountId}:${folder}` folders detected as changed, awaiting a sync tick
     this._reconcileState = new Map(); // `${accountId}:${folder}` -> last reconciled mailbox metadata (see decideReconcileSearch)
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
+    this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
     this._pendingFlagSync = new Set(); // accountId — flag sync was skipped because a full sync was running; drain after sync
@@ -3099,20 +3100,29 @@ export class ImapManager {
   }
 
   // Queue one folder's recovery backfill behind the per-host background budget.
-  // Used after a purge (UIDVALIDITY change or stale UID epoch): syncMessages only
-  // re-scans the newest page, so restoring the historical rows is backfill's job.
+  // Used after a purge (UIDVALIDITY change) or a suspected stale UID epoch:
+  // syncMessages only re-scans the newest page, so restoring the historical rows
+  // is backfill's job. `once` coalesces the per-tick attempts of a condition the
+  // database state keeps true until the ordinary reconcile removes the rows.
   // Fire-and-forget; the acquire stays at the call site so backfillAllFolders,
   // which already holds the slot, can never self-deadlock at the limit.
-  _queueFolderBackfill(account: EmailAccountRow, folder: string): void {
+  _queueFolderBackfill(account: EmailAccountRow, folder: string, { once = false }: { once?: boolean } = {}): void {
+    const key = `${account.id}:${folder}`;
+    if (once && this._queuedFolderBackfills.has(key)) return;
+    if (once) this._queuedFolderBackfills.add(key);
     const host = (account.imap_host || '').toLowerCase();
     setImmediate(async () => {
-      await this._bgConnSem.acquire(host);
       try {
-        await this.backfillMessages(account, folder);
+        await this._bgConnSem.acquire(host);
+        try {
+          await this.backfillMessages(account, folder);
+        } finally {
+          this._bgConnSem.release(host);
+        }
       } catch (caught) {
         console.error(`Post-purge backfill error for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
       } finally {
-        this._bgConnSem.release(host);
+        if (once) this._queuedFolderBackfills.delete(key);
       }
     });
   }
@@ -3900,28 +3910,21 @@ export class ImapManager {
           'SELECT COALESCE(MAX(uid), 0) as max_uid FROM messages WHERE account_id = $1 AND folder = $2',
           [account.id, folder]
         );
-        let maxKnownUid = Number(max_uid);
+        const maxKnownUid = Number(max_uid);
         // A local UID at or above the mailbox's UIDNEXT cannot belong to the
-        // current UIDVALIDITY epoch (RFC 9051), but the UIDNEXT was observed at
-        // SELECT time: a concurrent arrival may have taken exactly that UID
-        // since. Prove it against the server's actual UID set before deleting
-        // anything, so a healthy arrival is never mistaken for a stale epoch.
+        // current UIDVALIDITY epoch (RFC 9051), but that is only an observation:
+        // a concurrent arrival from another connection can legitimately explain
+        // it, and deleting the folder would also delete that arrival and its
+        // pending flag intents. Never purge on it. Treat the cache as
+        // untrustworthy for the watermark instead: force the full recent scan
+        // (which catches new arrivals by sequence, not by the stale watermark)
+        // and hand the historical gap to one background backfill. Rows the
+        // server no longer has are removed by the ordinary reconcile.
         if (mailboxUidNext != null && maxKnownUid >= mailboxUidNext) {
-          const currentUids = await searchUids(client, { all: true });
-          const maxServerUid = currentUids.length ? Number(currentUids[currentUids.length - 1]) : 0;
-          if (maxKnownUid > maxServerUid) {
-            console.warn(`Stale UID epoch for ${logAccount(account)}/${folder}: local max UID ${maxKnownUid} is above every server UID (UIDNEXT ${mailboxUidNext}). Purging and re-syncing.`);
-            const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
-            await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
-            // The folder is empty locally now: a completion marker from the
-            // same epoch would make the recovery backfill skip it.
-            await clearBackfillMarkers(account.id, folder);
-            storedModseq = null;
-            uidValidityChanged = true;
-            maxKnownUid = 0;
-            await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
-            this._queueFolderBackfill(account, folder);
-          }
+          console.warn(`Local UID watermark ${maxKnownUid} is at or above server UIDNEXT ${mailboxUidNext} for ${logAccount(account)}/${folder} — possible stale UIDVALIDITY epoch. Keeping rows, forcing a full recent scan and scheduling backfill.`);
+          recordSyncSignal('uid_watermark_above_uidnext', { accountId: account.id });
+          uidValidityChanged = true;
+          this._queueFolderBackfill(account, folder, { once: true });
         }
 
         const manager = this;
@@ -4487,29 +4490,19 @@ export class ImapManager {
         'SELECT COUNT(*) as count, COALESCE(MAX(uid), 0) as max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
         [account.id, folder]
       );
-      let dbCount = parseInt(dbSummaryResult.rows[0].count);
-      let maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
+      const dbCount = parseInt(dbSummaryResult.rows[0].count);
+      const maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
       // serverUids from UID SEARCH ALL are in ascending order per IMAP RFC 3501
       const maxServerUid = serverUids.length > 0 ? serverUids[serverUids.length - 1] : 0;
       // IMAP guarantees every UID is below UIDNEXT. A stored UID at or above it
       // *may* belong to a previous UIDVALIDITY epoch (the stored validity may
       // have been unknown when it changed), but a concurrent arrival can also
-      // take that UID after our UIDNEXT observation. Only the server's actual
-      // UID set proves it: a local UID above every existing server UID is stale.
-      // Ambiguous rows never trigger a purge; they only suppress the count
-      // shortcut below, so the precise UID diff still runs.
+      // take that UID after our UIDNEXT observation, and a folder-wide purge
+      // would delete that arrival and its pending flag intents. So the
+      // observation never authorizes deletion: it only suppresses the count
+      // shortcut below so the precise UID diff runs and fetches every missing
+      // server UID. Rows the server no longer has are removed by reconcile.
       const possibleStaleEpoch = observedUidNext != null && maxDbUid >= observedUidNext;
-      if (possibleStaleEpoch && maxDbUid > maxServerUid) {
-        console.warn(`Backfill: stale UID epoch for ${logAccount(account)}/${folder} (local max UID ${maxDbUid} is above every server UID ${maxServerUid}). Purging stale messages.`);
-        const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
-        await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
-        // The purge empties the folder: a same-epoch completion marker would
-        // make later runs skip exactly this folder.
-        await clearBackfillMarkers(account.id, folder);
-        await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
-        dbCount = 0;
-        maxDbUid = 0;
-      }
 
       // Both conditions must hold: we have the newest message (max UID matches) AND
       // we have at least as many messages as the server.  Checking only max UID is
