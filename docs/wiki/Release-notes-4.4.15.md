@@ -82,10 +82,12 @@ every message and child row under the pool's 30-second statement timeout, while 
 still connected and syncing. On a large mailbox that timed out or deadlocked.
 
 The mailbox is now fenced and disconnected first (`enabled = false` plus a durable
-`deletion_requested_at` marker, re-enabling the account cancels it), the message rows are removed
-in bounded batches (each a short transaction under the same per-account advisory lock the
-conversation projection uses), the mapping/alias/override rows are removed before the final
-cascade, and that remaining Conversation Engine cascade runs with a longer statement timeout.
+`deletion_requested_at` marker, re-enabling the account cancels it), waits for an in-flight
+sync/backfill to drain, and bounds LOGOUT so an unresponsive server cannot hold the request.
+The message rows are then removed in bounded batches (each a short transaction under the same
+per-account advisory lock the conversation projection uses), the mapping/alias/override rows
+are removed before the final cascade, and that remaining Conversation Engine cascade runs with
+a longer statement timeout.
 
 ### Upgrade requirements
 

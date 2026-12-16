@@ -124,6 +124,28 @@ function raceTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 /**
+ * Log out of an IMAP session with a hard deadline.
+ *
+ * `logout()` sends LOGOUT and waits for the server; on a half-open socket that
+ * wait can outlive any caller. The timeout destroys the socket instead (close
+ * aborts in-flight commands), so account removal and reconnects cannot be held
+ * by an unresponsive server. The abandoned logout promise is settled quietly.
+ */
+async function logoutWithDeadline(client: { logout(): Promise<void>; close(): unknown }, ms = 10000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`IMAP logout timeout (${ms}ms)`)), ms);
+  });
+  try {
+    await Promise.race([client.logout().catch(() => {}), deadline]);
+  } catch {
+    try { client.close(); } catch { /* already closed */ }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * Bound one sync tick against a half-open connection. A plain Promise.race would
  * return control while the abandoned FETCH iterator is still consuming responses:
  * the mailbox lock is released under it, and a later command on the same
@@ -2808,6 +2830,27 @@ export class ImapManager {
     }
   }
 
+  /**
+   * Wait until no sync or backfill is running for this account, bounded.
+   *
+   * Account removal fences the account (`enabled=false`) and disconnects it,
+   * but a backfill that already passed its check can still commit one fetched
+   * batch. The caller purges afterwards; waiting here keeps that purge from
+   * racing a writer it just fenced. A timeout is not fatal (the purge loop is
+   * idempotent and the final cascade handles leftovers) but it is reported.
+   */
+  async waitForAccountQuiescence(accountId: string, timeoutMs = 30000): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const isBusy = () => this.syncingAccounts.has(accountId)
+      || this.backfillAllRunning.has(accountId)
+      || [...this.backfillRunning].some(key => key.startsWith(`${accountId}:`));
+    while (isBusy()) {
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return true;
+  }
+
   async disconnectAccount(accountId: string) {
     this._pendingInboxSync.delete(accountId);
     const timer = this.syncIntervals.get(accountId);
@@ -2817,7 +2860,9 @@ export class ImapManager {
     this._stopPluginSyncTimers(accountId);
     const client = this.connections.get(accountId);
     if (client) {
-      try { await client.logout(); } catch { /* already disconnected */ }
+      // Bounded: an unresponsive server must not hold the caller (account
+      // removal, reconnects) in LOGOUT forever; the timeout closes the socket.
+      await logoutWithDeadline(client);
       this.connections.delete(accountId);
     }
     this.syncThrottleSkips.delete(accountId);

@@ -2622,6 +2622,65 @@ describe('_recordAccountError / _clearAccountError', () => {
   });
 });
 
+describe('account removal quiescence', () => {
+  const makeManager = () => {
+    const m = new ImapManager({ clients: new Set() });
+    clearInterval(m._healthCheckTimer);
+    clearInterval(m._snippetSchedulerTimer);
+    m.broadcast = vi.fn();
+    return m;
+  };
+
+  it('bounds LOGOUT on an unresponsive server and closes the socket', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const close = vi.fn();
+      const client = mockImapClient({
+        logout: vi.fn(() => new Promise<void>(() => {})), // never answers
+        close,
+      });
+      m.connections.set('a1', client);
+      const disconnected = m.disconnectAccount('a1');
+      await vi.advanceTimersByTimeAsync(10001);
+      await expect(disconnected).resolves.toBeUndefined();
+      expect(close).toHaveBeenCalled();
+      expect(m.connections.has('a1')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a running backfill before reporting quiescence', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      m.backfillRunning.add('a1:INBOX');
+      const waiting = m.waitForAccountQuiescence('a1', 5000);
+      // The loop has already observed the busy state and is waiting on its next
+      // poll; clearing it now must let that poll report quiescence.
+      m.backfillRunning.delete('a1:INBOX');
+      await vi.advanceTimersByTimeAsync(250);
+      await expect(waiting).resolves.toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a bounded timeout instead of waiting forever', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      m.syncingAccounts.add('a1');
+      const waiting = m.waitForAccountQuiescence('a1', 1000);
+      await vi.advanceTimersByTimeAsync(2000);
+      await expect(waiting).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('syncMessages — empty mailbox still stamps last_sync', () => {
   beforeEach(() => { query.mockReset(); query.mockResolvedValue({ rows: [] }); });
 

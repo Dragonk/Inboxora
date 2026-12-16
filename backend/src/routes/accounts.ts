@@ -416,6 +416,11 @@ router.delete('/:id', async (req, res) => {
     await imapManager.disconnectAccount(id).catch(error =>
       console.warn(`Disconnect error before delete for ${id}:`, error instanceof Error ? error.message : error)
     );
+    // A backfill that passed its enabled check before the fence may still
+    // commit one batch; let it drain before the purge starts.
+    if (!(await imapManager.waitForAccountQuiescence(id))) {
+      console.warn(`Account ${id} still had running sync/backfill work after disconnect; continuing with the bounded purge`);
+    }
 
     // The message rows are the bulk of the cascade. Removing them in bounded
     // batches keeps every transaction well under the statement timeout and
