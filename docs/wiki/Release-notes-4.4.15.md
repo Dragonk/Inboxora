@@ -57,8 +57,11 @@ explain it, and a folder-wide purge would also cascade its pending flag intents.
 The live sync stops trusting the watermark (it re-scans the newest page by sequence)
 and queues one background backfill for the history, while the backfill's
 count/max-UID and completion-marker shortcuts refuse to treat such a folder as complete
-and fall back to the precise UID diff. Rows the server no longer has are removed by the
-ordinary reconcile.
+and fall back to the precise UID diff. A durable per-folder recheck requirement keeps
+completion blocked until a run has really compared the server UID set - even if the
+ordinary reconcile removes the stale rows first, the process restarts, or a non-forced
+backfill is already running. Rows the server no longer has are removed by the ordinary
+reconcile.
 
 ## Backfill completion means persisted, not just retrieved
 
@@ -82,14 +85,16 @@ every message and child row under the pool's 30-second statement timeout, while 
 still connected and syncing. On a large mailbox that timed out or deadlocked.
 
 The mailbox is now fenced and disconnected first (`enabled = false` plus a durable
-`deletion_requested_at` marker, re-enabling the account cancels it), waits up to 30 seconds for
+`deletion_requested_at` marker), waits up to 30 seconds for
 an in-flight sync/backfill to drain (a warning is logged and the purge continues if work remains),
 and bounds LOGOUT so an unresponsive server cannot hold the request.
 The message rows are then removed in bounded batches (each a short transaction under the same
 per-account advisory lock the conversation projection uses), the mapping/alias/override rows
 are removed before the final cascade, and that remaining Conversation Engine cascade runs with
-a longer statement timeout. Re-enabling the account clears the fence and requests a reindex, so
-a native account rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
+a longer statement timeout. Every purge batch locks the account row and checks that the fence
+stamp is still the one the request started with, so re-enabling the account (or starting a newer
+deletion) really cancels the cleanup. Re-enabling also requests a reindex, so a native account
+rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
 
 ### Upgrade requirements
 

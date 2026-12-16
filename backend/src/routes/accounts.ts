@@ -399,12 +399,15 @@ router.delete('/:id', async (req, res) => {
 
     // Durable fence before any irreversible cleanup: enabled=false stops the
     // connect/sync/health paths, and the timestamp records that a removal is in
-    // progress if the final delete cannot finish. Re-enabling the account in the
-    // interface clears it (see PUT below).
-    await query(
-      'UPDATE email_accounts SET enabled = false, deletion_requested_at = COALESCE(deletion_requested_at, NOW()) WHERE id = $1 AND user_id = $2',
+    // progress if the final delete cannot finish. Its value is also the
+    // generation of this request: a later cancel + new delete gets a new stamp,
+    // so the cleanup of the first one cannot continue under the second.
+    const fenceRow = (await query<{ deletion_requested_at: Date | null }>(
+      'UPDATE email_accounts SET enabled = false, deletion_requested_at = COALESCE(deletion_requested_at, NOW()) WHERE id = $1 AND user_id = $2 RETURNING deletion_requested_at',
       [id, userId],
-    );
+    )).rows[0];
+    if (!fenceRow?.deletion_requested_at) return res.status(404).json({ error: 'Account not found' });
+    const deletionFence = fenceRow.deletion_requested_at;
 
     // Stop provider-side push while the credentials/connection still exist.
     // Only connections that become unused are released; shared connections are
@@ -432,12 +435,12 @@ router.delete('/:id', async (req, res) => {
     // makes a retry continue where the previous run stopped; the final account
     // delete then only has the Conversation Engine graph left.
     try {
-      const purged = await purgeAccountMailRows(userId, id);
-      // The fence disappeared mid-purge: the account was re-enabled, so stop
-      // instead of deleting a mailbox the user asked to keep.
+      const purged = await purgeAccountMailRows(userId, id, { expectedFence: deletionFence });
+      // The fence disappeared or was replaced mid-purge: the account was
+      // re-enabled (or deletion was requested again), so stop.
       if (purged < 0) return res.json({ ok: true, cancelled: true, removedMessages: 0 });
 
-      const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
+      const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan, { expectedFence: deletionFence });
       if (!deleted) return res.status(404).json({ error: 'Account not found' });
       if (deleted.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged });
 

@@ -583,6 +583,41 @@ export async function clearBackfillMarkers(accountId: string, folder: string): P
   );
 }
 
+// Durable "the local UID watermark looked stale" requirement. It must survive
+// the ordinary reconcile deleting the stale rows (which would make the count
+// shortcut valid again), a restart, and an already-running non-forced backfill:
+// until a run has actually compared the server UID set, no completion marker
+// may be recorded for the folder.
+const UID_EPOCH_RECHECK_PREFIX = 'uid_epoch_recheck:';
+
+export function uidEpochRecheckKey(folder: string): string {
+  return `${UID_EPOCH_RECHECK_PREFIX}${folder}`;
+}
+
+async function uidEpochRecheckRequired(accountId: string, folder: string): Promise<boolean> {
+  const result = await query(
+    'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 LIMIT 1',
+    [accountId, uidEpochRecheckKey(folder)],
+  );
+  return result.rows.length > 0;
+}
+
+async function requireUidEpochRecheck(accountId: string, folder: string): Promise<void> {
+  await query(
+    `INSERT INTO account_maintenance_state (account_id, key, completed_at)
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (account_id, key) DO UPDATE SET completed_at = NOW()`,
+    [accountId, uidEpochRecheckKey(folder)],
+  );
+}
+
+async function clearUidEpochRecheck(accountId: string, folder: string): Promise<void> {
+  await query(
+    'DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2',
+    [accountId, uidEpochRecheckKey(folder)],
+  );
+}
+
 export interface ReconcileBaseline {
   uidValidity: number | null;
   messages: number;
@@ -3971,6 +4006,10 @@ export class ImapManager {
           console.warn(`Local UID watermark ${maxKnownUid} is at or above server UIDNEXT ${mailboxUidNext} for ${logAccount(account)}/${folder} — possible stale UIDVALIDITY epoch. Keeping rows, forcing a full recent scan and scheduling backfill.`);
           recordSyncSignal('uid_watermark_above_uidnext', { accountId: account.id });
           uidValidityChanged = true;
+          // Durable: the queued backfill may find an already-running one, or
+          // reconcile may remove the stale rows before it runs. Until a run has
+          // compared the server UID set, completion stays blocked.
+          await requireUidEpochRecheck(account.id, folder);
           this._queueFolderBackfill(account, folder, { once: true, force: true });
         }
 
@@ -4405,6 +4444,12 @@ export class ImapManager {
         [account.id, folder]
       );
       const meta = folderMeta.rows[0];
+      // A durable recheck requirement (the local UID watermark looked stale at
+      // some point) makes this run behave like a forced one, even when the queued
+      // forced call was discarded as already_running or reconcile has already
+      // removed the rows that triggered it.
+      let forceBackfill = force;
+      if (await uidEpochRecheckRequired(account.id, folder)) forceBackfill = true;
       // The UIDVALIDITY this run is proving. Every successful completion below
       // records a durable marker for exactly this epoch, so a reconnect in the
       // same epoch never re-walks the folder (and a server rebuild, which changes
@@ -4425,6 +4470,10 @@ export class ImapManager {
       // conversation_ingest_failures. Never claim completion over those; the
       // retry worker resolves them and a later backfill re-checks.
       const completeIfProjected = async (): Promise<'complete' | 'failed'> => {
+        if (await uidEpochRecheckRequired(account.id, folder)) {
+          console.warn(`Backfill for ${logAccount(account)}/${folder} still needs a UID diff after a stale-watermark observation; completion not recorded`);
+          return 'failed';
+        }
         if (await hasUnresolvedConversationIngestFailures(account.id, folder)) {
           console.warn(`Backfill for ${logAccount(account)}/${folder} has unresolved conversation projections; completion not recorded`);
           return 'failed';
@@ -4432,7 +4481,7 @@ export class ImapManager {
         await markComplete();
         return 'complete';
       };
-      if (observedValidity && !force) {
+      if (observedValidity && !forceBackfill) {
         const marker = await query(
           'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND completed_at IS NOT NULL',
           [account.id, backfillCompleteKey(folder, observedValidity)]
@@ -4454,7 +4503,7 @@ export class ImapManager {
           console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: ${staleEpoch ? 'local UID epoch no longer matches the server' : 'unresolved conversation projections remain'}`);
         }
       }
-      if (!force && meta?.uid_validity && Number(meta.total_count) > 0) {
+      if (!forceBackfill && meta?.uid_validity && Number(meta.total_count) > 0) {
         const countRow = await query(
           'SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
           [account.id, folder]
@@ -4493,6 +4542,8 @@ export class ImapManager {
               'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
               [account.id, folder]
             );
+            // The server UID set is empty, so the UID comparison is trivially complete.
+            await clearUidEpochRecheck(account.id, folder);
             return await completeIfProjected();
           }
           serverUids = await searchUids(bf, { all: true });
@@ -4555,7 +4606,7 @@ export class ImapManager {
       // we have at least as many messages as the server.  Checking only max UID is
       // insufficient — syncMessages always fetches the most-recent N messages, so
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
-      if (!force && !possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
+      if (!forceBackfill && !possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
         return await completeIfProjected();
       }
@@ -4588,6 +4639,8 @@ export class ImapManager {
            WHERE account_id = $1 AND path = $2`,
           [account.id, folder]
         );
+        // The server UID set was compared with the stored UIDs and every one is present.
+        await clearUidEpochRecheck(account.id, folder);
         return await completeIfProjected();
       }
 
@@ -4738,6 +4791,8 @@ export class ImapManager {
       // on gtd_enabled + changedCount>0 only.
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
       if (hadMessageErrors) return 'failed';
+      // Every missing server UID was fetched and persisted in this walk.
+      await clearUidEpochRecheck(account.id, folder);
       return await completeIfProjected();
     } catch (caught) {
       const err = toAppError(caught);

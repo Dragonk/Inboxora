@@ -2976,9 +2976,9 @@ describe('backfill completion markers', () => {
     const mgr = new ImapManager({ clients: new Set() });
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
     query.mockReset();
-    query.mockImplementation(async sql => {
+    query.mockImplementation(async (sql, params) => {
       if (String(sql).includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
-      if (String(sql).includes('FROM account_maintenance_state')) return { rows: [{ exists: 1 }] };
+      if (String(sql).includes('FROM account_maintenance_state')) return { rows: String(params?.[1] ?? '').startsWith('uid_epoch_recheck:') ? [] : [{ exists: 1 }] };
       return { rows: [] };
     });
     const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
@@ -2986,6 +2986,25 @@ describe('backfill completion markers', () => {
     await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('complete');
     // A completed marker means no backfill connection was even attempted.
     expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT * FROM email_accounts WHERE id = $1'))).toBe(false);
+  });
+
+  it('does not record completion while a stale-epoch UID diff is still required', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    query.mockReset();
+    query.mockImplementation(async (sql, params) => {
+      const text = String(sql);
+      if (text.includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
+      // A recovery requirement outlives reconcile removing the stale rows.
+      if (text.includes('FROM account_maintenance_state')) return { rows: String(params?.[1] ?? '').startsWith('uid_epoch_recheck:') ? [{ exists: 1 }] : [] };
+      if (text.includes('SELECT COUNT(*) AS n')) return { rows: [{ n: 10 }] };
+      if (text.includes('conversation_ingest_failures')) return { rows: [] };
+      return { rows: [] };
+    });
+    const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
+
+    await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('failed');
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO account_maintenance_state') && String(sql).includes('backfill_complete'))).toBe(false);
   });
 
   it('records completion only when every row was projected into a conversation', async () => {
@@ -3867,7 +3886,9 @@ describe('manual IMAP reindex outcomes', () => {
     expect(manager.backfillRunning.size).toBe(0);
   });
   it('distinguishes verified cached coverage from an active folder backfill', async () => {
-    query.mockResolvedValueOnce({ rows: [{ uid_validity: 1, total_count: 5 }] }).mockResolvedValueOnce({ rows: [{ n: 5 }] });
+    query.mockResolvedValueOnce({ rows: [{ uid_validity: 1, total_count: 5 }] })
+      .mockResolvedValueOnce({ rows: [] }) // no stale-epoch recheck required
+      .mockResolvedValueOnce({ rows: [{ n: 5 }] });
     await expect(manager.backfillMessages(baseAccount)).resolves.toBe('complete');
     manager.backfillRunning.add(`${baseAccount.id}:INBOX`);
     await expect(manager.backfillMessages(baseAccount)).resolves.toBe('already_running');

@@ -83,13 +83,20 @@ afterAll(async () => {
 
 describeOrSkip('native account deletion cleanup', () => {
   it('removes exclusive provider connection and legacy calendar/contact projections', async () => {
+    const fence = (await query<{ deletion_requested_at: Date }>(
+      'SELECT deletion_requested_at FROM email_accounts WHERE id=$1', [accountId],
+    )).rows[0].deletion_requested_at;
     // A cleared fence cancels the purge: the account was re-enabled.
     await query('UPDATE email_accounts SET deletion_requested_at = NULL WHERE id=$1', [accountId]);
-    await expect(purgeAccountMailRows(userId, accountId)).resolves.toBe(-1);
-    await query('UPDATE email_accounts SET deletion_requested_at = NOW() WHERE id=$1', [accountId]);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedFence: fence })).resolves.toBe(-1);
+    // A new deletion request is a new generation: cleanup of the first one must
+    // not continue under it.
+    const newerFence = new Date(new Date(fence).getTime() + 60_000);
+    await query('UPDATE email_accounts SET deletion_requested_at = $2 WHERE id=$1', [accountId, newerFence]);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedFence: fence })).resolves.toBe(-1);
 
     // Message rows go first, in bounded batches, while the account row stays.
-    const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1 });
+    const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1, expectedFence: newerFence });
     expect(purged).toBe(2);
     expect((await query('SELECT id FROM messages WHERE account_id=$1',[accountId])).rows).toHaveLength(0);
     expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(1);
@@ -98,7 +105,7 @@ describeOrSkip('native account deletion cleanup', () => {
     const plan = await accountDeletionPlan(userId, accountId);
     expect(plan).not.toBeNull();
     expect(plan!.connectionsToDelete).toContain(connectionId);
-    const result = await deleteAccountWithProviderArtifacts(userId, accountId, plan!);
+    const result = await deleteAccountWithProviderArtifacts(userId, accountId, plan!, { expectedFence: newerFence });
     expect(result).toEqual({ calendars: 1, addressBooks: 1 });
 
     expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(0);
