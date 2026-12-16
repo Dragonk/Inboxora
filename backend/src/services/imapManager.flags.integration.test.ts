@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn() }));
 
 import { pool, query } from './db.js';
-import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, type PreparedIngestMessage } from './imapManager.js';
+import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, clearUidEpochRecheck, type PreparedIngestMessage } from './imapManager.js';
 import { drainMailFlagReadbacks } from './mailFlagState.js';
 import type { EmailAccountRow } from './imapManager.js';
 import { mockImapClient, mockImapManager } from '../test/imapClient.js';
@@ -182,5 +182,22 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     await manager._applyFlagUpdates(account, 'INBOX', [{ uid: 1, isRead: false, isStarred: false }]);
     expect(await message()).toEqual({ is_read: true, is_starred: false });
     expect((await query('SELECT message_id FROM mail_flag_readbacks WHERE message_id = $1', [messageId])).rows).toHaveLength(1);
+  });
+
+  it('replaces the recheck token on every observation and clears only the matching one', async () => {
+    await requireUidEpochRecheck(accountId, 'INBOX');
+    const first = await readUidEpochRecheck(accountId, 'INBOX');
+    // A repeated observation (after an in-flight run's UID search) must not keep
+    // the token that run captured.
+    await requireUidEpochRecheck(accountId, 'INBOX');
+    const second = await readUidEpochRecheck(accountId, 'INBOX');
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
+
+    await clearUidEpochRecheck(accountId, 'INBOX', first);
+    expect(await readUidEpochRecheck(accountId, 'INBOX')).toBe(second);
+    await clearUidEpochRecheck(accountId, 'INBOX', second);
+    expect(await readUidEpochRecheck(accountId, 'INBOX')).toBeNull();
   });
 });

@@ -4022,7 +4022,7 @@ describe('IMAP synchronization persistence outcomes', () => {
         connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
         getMailboxLock: vi.fn(async () => ({ release })),
         mailbox: { path: 'INBOX', exists: path === 'empty' ? 0 : 1, uidValidity: 1 },
-        search: vi.fn(async () => [1]), capabilities: new Set<string>(),
+        search: vi.fn().mockResolvedValueOnce([1]).mockResolvedValue([]), capabilities: new Set<string>(),
         // The searched UID may be expunged before FETCH. The normal completion
         // path must still persist the reconciled counts before claiming success.
         fetch: vi.fn(async function* () { yield* []; }),
@@ -4066,7 +4066,7 @@ describe('IMAP synchronization persistence outcomes', () => {
       connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
       getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
       mailbox: { path: 'INBOX', exists: 1, uidValidity: 1, uidNext: 2 },
-      search: vi.fn(async () => [1]), capabilities: new Set<string>(),
+      search: vi.fn().mockResolvedValueOnce([1]).mockResolvedValue([]), capabilities: new Set<string>(),
       fetch: vi.fn(async function* () { yield* []; }),
     }));
     ImapFlow.mockImplementation(function () { return client; });
@@ -4084,6 +4084,43 @@ describe('IMAP synchronization persistence outcomes', () => {
     const { result, recheckToken } = await recheckHarness('token-1', true);
     expect(result).toBe('failed');
     expect(recheckToken).toBe('token-2');
+  });
+
+  it('re-checks UIDs omitted from a FETCH answer before completing', async () => {
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    decrypt.mockReturnValue('test-password');
+    query.mockImplementation(async sql => {
+      if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+      if (sql.includes('COUNT(*) as count')) return { rows: [{ count: '0', max_uid: 0 }] };
+      if (sql.startsWith('SELECT uid FROM messages')) return { rows: [] };
+      return { rows: [] };
+    });
+    parseMessage.mockResolvedValue({
+      deliveryAddresses: [], attributes: { emailId: null, threadId: null },
+      senderName: 'External', senderEmail: 'them@example.com',
+      uid: 1, messageId: '<partial-1@example.test>', subject: 'Partial', fromName: 'External', fromEmail: 'them@example.com',
+      to: [], cc: [], replyTo: [], inReplyTo: null, references: null, date: new Date('2026-01-01T00:00:00Z'),
+      snippet: 'hi', isRead: true, isStarred: false, hasAttachments: false, flags: ['\\Seen'], isBulk: false, parsedHeaders: {},
+    });
+    const search = vi.fn()
+      .mockResolvedValueOnce([1, 2]) // UID SEARCH ALL
+      .mockResolvedValueOnce([2]);   // follow-up for the UID FETCH omitted
+    const client = mockImapClient(Object.assign(new EventEmitter(), {
+      connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      mailbox: { path: 'INBOX', exists: 2, uidValidity: 1, uidNext: 3 },
+      search, capabilities: new Set<string>(),
+      // UID 2 is missing from the answer even though it was requested.
+      fetch: vi.fn(async function* () { yield { uid: 1 }; }),
+    }));
+    ImapFlow.mockImplementation(function () { return client; });
+
+    await expect(manager.backfillMessages(acct)).resolves.toBe('failed');
+    expect(search).toHaveBeenLastCalledWith({ uid: '2' }, { uid: true });
+    expect(query.mock.calls.some(([sql, params]) =>
+      String(sql).includes('INSERT INTO account_maintenance_state')
+      && JSON.stringify(params ?? []).includes('backfill_complete'))).toBe(false);
   });
 });
 

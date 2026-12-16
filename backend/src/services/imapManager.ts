@@ -595,7 +595,7 @@ export function uidEpochRecheckKey(folder: string): string {
 }
 
 /** The pending recheck's token, or null when no recheck is required. */
-async function readUidEpochRecheck(accountId: string, folder: string): Promise<string | null> {
+export async function readUidEpochRecheck(accountId: string, folder: string): Promise<string | null> {
   const result = await query<{ token: string | null }>(
     `SELECT details->>'token' AS token FROM account_maintenance_state WHERE account_id = $1 AND key = $2 LIMIT 1`,
     [accountId, uidEpochRecheckKey(folder)],
@@ -604,22 +604,24 @@ async function readUidEpochRecheck(accountId: string, folder: string): Promise<s
 }
 
 /**
- * Record the requirement once. A repeated observation keeps the first token:
- * a backfill that started after it may clear exactly that token, while one
- * that started earlier holds no token and cannot clear a requirement written
- * after its own UID snapshot.
+ * Record the requirement with a fresh token.
+ *
+ * Every observation replaces the token: a backfill that captured the previous
+ * one did its UID search before this observation, so it must not be able to
+ * clear the newer requirement with its older snapshot.
  */
-async function requireUidEpochRecheck(accountId: string, folder: string): Promise<void> {
+export async function requireUidEpochRecheck(accountId: string, folder: string): Promise<void> {
   await query(
     `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
      VALUES ($1, $2, NOW(), jsonb_build_object('token', gen_random_uuid()))
-     ON CONFLICT (account_id, key) DO NOTHING`,
+     ON CONFLICT (account_id, key) DO UPDATE
+       SET completed_at = NOW(), details = EXCLUDED.details`,
     [accountId, uidEpochRecheckKey(folder)],
   );
 }
 
 /** Clear only the requirement this run actually covered. */
-async function clearUidEpochRecheck(accountId: string, folder: string, token: string | null): Promise<void> {
+export async function clearUidEpochRecheck(accountId: string, folder: string, token: string | null): Promise<void> {
   if (token === null) return;
   await query(
     `DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND details->>'token' = $3`,
@@ -4685,6 +4687,12 @@ export class ImapManager {
       // can't see rows backfill already wrote (before==after). See emitSectionsChanged.
       let backfilledRows = 0;
       let hadMessageErrors = false;
+      // Every UID the server actually returned in a FETCH. A requested UID may
+      // be omitted (expunged concurrently, or a partial answer), and advancing
+      // by the requested batch size would then silently drop it.
+      const fetchedUids = new Set<number>();
+      // Requested UIDs that FETCH omitted but a follow-up search still lists.
+      const unfetchedStillPresent = new Set<number>();
 
       while (i < missingUids.length) {
         // Stop immediately if the account was deleted or fenced for removal while
@@ -4728,7 +4736,26 @@ export class ImapManager {
             // one transaction (SAVEPOINT per message), then run the per-message follow-ups
             // after it commits. Conversation projection opens its own transaction.
             const fetched: RawMessageInput[] = [];
-            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) fetched.push(msg);
+            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) {
+              fetched.push(msg);
+              if (msg.uid != null) fetchedUids.add(Number(msg.uid));
+            }
+            // A requested UID that FETCH never returned is not proof of an
+            // expunge. Ask the server once, under this same lock, for exactly
+            // those UIDs: only the ones it no longer lists are gone; a
+            // still-present UID defers completion instead of clearing the
+            // recheck over a gap.
+            const unfetched = batch.filter(uid => !fetchedUids.has(Number(uid)));
+            if (unfetched.length) {
+              try {
+                const still = await searchUids(bf, { uid: unfetched.join(',') });
+                for (const uid of still) unfetchedStillPresent.add(Number(uid));
+              } catch (caught) {
+                // Cannot prove they are gone: be conservative.
+                for (const uid of unfetched) unfetchedStillPresent.add(Number(uid));
+                console.warn(`Backfill ${logAccount(account)}/${folder}: could not re-check ${unfetched.length} unfetched UID(s): ${toAppError(caught).message}`);
+              }
+            }
             const { prepared, failed } = await prepareIngestPage(account, folder, fetched, {
               withBody: bodyParts.length > 0,
               errorLabel: 'Backfill parse error',
@@ -4797,6 +4824,15 @@ export class ImapManager {
             // Do NOT advance i — retry the same batch
           }
         }
+      }
+
+      // A requested UID that FETCH never returned is not proof of an expunge.
+      // The per-batch follow-up above recorded only the ones the server still
+      // lists; those defer completion (the next run fetches them again) instead
+      // of clearing the recheck over a gap.
+      if (unfetchedStillPresent.size > 0) {
+        hadMessageErrors = true;
+        console.warn(`Backfill ${logAccount(account)}/${folder}: ${unfetchedStillPresent.size} searched UID(s) were not returned by FETCH and still exist; completion deferred`);
       }
 
       console.log(`Backfill complete for ${logAccount(account)}/${folder}`);

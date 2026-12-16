@@ -61,8 +61,10 @@ and fall back to the precise UID diff. A durable per-folder recheck requirement 
 completion blocked until a run has really compared the server UID set - even if the
 ordinary reconcile removes the stale rows first, the process restarts, or a non-forced
 backfill is already running. A pending recheck overrides a completion marker at startup,
-and an older run can only clear the token it covered, never a newer observation. Rows
-the server no longer has are removed by the ordinary reconcile.
+every observation gets a fresh token so an older run cannot clear a newer one, and a
+searched UID omitted from a FETCH answer is re-checked and defers completion while the
+server still lists it. Rows the server no longer has are removed by the ordinary
+reconcile.
 
 ## Backfill completion means persisted, not just retrieved
 
