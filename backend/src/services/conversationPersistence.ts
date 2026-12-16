@@ -175,20 +175,13 @@ async function consolidateLegacyLogicalRows(client: PoolClient, hydrated: Hydrat
   for (const conversationId of conversationIds) await refreshConversationAggregates(client, hydrated.userId, conversationId);
   if (conversationIds.length) {
     const mappedAccountId = hydrated.accountId;
-    if (!mappedAccountId) throw new Error('account_id is required to reassign provider thread mappings');
-    await reassignProviderThreadMappings(client, {
+    if (!mappedAccountId) throw new Error('account_id is required to retire provider thread mappings');
+    await retireEmptyConversations(client, {
       userId: hydrated.userId,
       accountId: mappedAccountId,
-      fromConversationIds: conversationIds,
-      toConversationId: winner.conversation_id ?? null,
+      conversationIds,
+      reassignTo: winner.conversation_id ?? null,
     });
-    await client.query(`
-    DELETE FROM conversations c
-     WHERE c.user_id = $1 AND c.id = ANY($2::uuid[])
-       AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
-       AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
-       AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
-  `, [hydrated.userId, conversationIds]);
   }
   return { ...winner, message_id_collision_key: hydrated.collisionKey };
 }
@@ -314,7 +307,11 @@ async function findProviderConversation(client: PoolClient, hydrated: HydratedLo
 }
 
 export function conversationSerializeKey(userId: string, accountId: string): string {
-  return `inboxora:conversation:${userId}:${accountId}`;
+  // UUIDs are case-insensitive in PostgreSQL but a JS string hash is not: the
+  // request may spell an account id in uppercase while the projection hashes
+  // the lowercase id it read from the database. Normalise so both sides take
+  // the same advisory lock (lowercase input is unchanged).
+  return `inboxora:conversation:${String(userId).toLowerCase()}:${String(accountId).toLowerCase()}`;
 }
 
 /**
@@ -353,6 +350,41 @@ export async function reassignProviderThreadMappings(
       [userId, accountId, ids],
     );
   }
+}
+
+/**
+ * Retire only the conversations that are genuinely empty, moving their provider
+ * thread mappings to the surviving conversation first.
+ *
+ * A merge can move one subtree out of a conversation that still owns other
+ * messages. Transferring every mapping of such a conversation would misroute
+ * all future mail of those provider threads, so the emptiness decision and the
+ * mapping transfer happen together under row locks: the mappings of a
+ * conversation that survives stay exactly where they are.
+ */
+async function retireEmptyConversations(
+  client: PoolClient,
+  { userId, accountId, conversationIds, reassignTo }: {
+    userId: string;
+    accountId: string;
+    conversationIds: Array<string | null | undefined>;
+    reassignTo: string | null;
+  },
+): Promise<string[]> {
+  const requested = [...new Set(conversationIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (!requested.length) return [];
+  const deletable = await client.query<{ id: string }>(`
+    SELECT c.id FROM conversations c
+     WHERE c.user_id = $1 AND c.id = ANY($2::uuid[])
+       AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
+     FOR UPDATE`, [userId, requested]);
+  const retired = deletable.rows.map(row => row.id);
+  if (!retired.length) return [];
+  await reassignProviderThreadMappings(client, { userId, accountId, fromConversationIds: retired, toConversationId: reassignTo });
+  await client.query('DELETE FROM conversations WHERE user_id = $1 AND id = ANY($2::uuid[])', [userId, retired]);
+  return retired;
 }
 
 export async function upsertConversationCopy(copy: ConversationCopyInput, { identities = [], provider = null, userId = null }: { identities?: unknown[]; provider?: ConversationProviderRef | null; userId?: string | null } = {}): Promise<ConversationUpsertResult> {
@@ -536,19 +568,12 @@ export async function _upsertConversationCopyWithClient(
       await client.query('UPDATE messages SET conversation_id = $1, conversation_user_id = $2 WHERE logical_message_id = $3 AND conversation_user_id = $2 AND account_id = $4', [conversationId, hydrated.userId, logical.id, hydrated.accountId]);
       if (previousConversationId) await refreshConversationAggregates(client, hydrated.userId, previousConversationId);
       if (previousConversationId) {
-        await reassignProviderThreadMappings(client, {
+        await retireEmptyConversations(client, {
           userId: hydrated.userId,
           accountId: persistedAccountId,
-          fromConversationIds: [previousConversationId],
-          toConversationId: conversationId,
+          conversationIds: [previousConversationId],
+          reassignTo: conversationId,
         });
-        await client.query(`
-        DELETE FROM conversations c
-         WHERE c.user_id = $1 AND c.id = $2
-           AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
-           AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
-           AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
-      `, [hydrated.userId, previousConversationId]);
       }
     }
     if ((provider?.isStrong || provider?.source === 'outlook-conversation-index-root') && provider?.providerThreadId) await client.query(`INSERT INTO provider_thread_mappings (user_id, account_id, provider, provider_thread_id, conversation_id, last_seen_at, diagnostics) VALUES ($1,$2,$3,$4,$5,NOW(),$6::jsonb) ON CONFLICT (user_id, account_id, provider, provider_thread_id) DO UPDATE SET conversation_id = EXCLUDED.conversation_id, last_seen_at = NOW(), diagnostics = EXCLUDED.diagnostics`, [hydrated.userId, hydrated.accountId, provider.provider, provider.providerThreadId, conversationId, JSON.stringify(provider.diagnostics || {})]);
@@ -660,20 +685,12 @@ export async function _upsertConversationCopyWithClient(
 
         const oldConvsArr = [...validOldConvIds];
         if (oldConvsArr.length > 0) {
-          await reassignProviderThreadMappings(client, {
+          await retireEmptyConversations(client, {
             userId: hydrated.userId,
             accountId: persistedAccountId,
-            fromConversationIds: oldConvsArr,
-            toConversationId: conversationId,
+            conversationIds: oldConvsArr,
+            reassignTo: conversationId,
           });
-          await client.query(`
-            DELETE FROM conversations c
-             WHERE c.user_id = $1
-               AND c.id = ANY($2::uuid[])
-               AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
-               AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
-               AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
-          `, [hydrated.userId, oldConvsArr]);
         }
 
         // Moving a subtree can expose an edge that already crossed conversations

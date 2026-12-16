@@ -1479,6 +1479,7 @@
     "rebuildRunning": "Перестроение…",
     "rebuildResultDry": "Проверено писем: {{scanned}} — изменилось бы: {{changes}}. Ничего не записано.",
     "rebuildResultApplied": "Проверено писем: {{scanned}} — сгруппировано: {{changes}}.",
+    "rebuildResultFailed": "{{failed}} писем не удалось сгруппировать - они поставлены в очередь на повтор.",
     "rebuildNoChanges": "Делать нечего: письма уже сгруппированы.",
     "rebuildRateLimited": "Перестроение было запущено минуту назад. Подождите и попробуйте снова.",
     "rebuildFailed": "Не удалось запустить перестроение: {{message}}",

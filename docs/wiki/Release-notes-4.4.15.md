@@ -52,9 +52,7 @@ it, that row belongs to an older UIDVALIDITY epoch - typically because the epoch
 new-mail phase and the staleness probe both trust the highest local UID, so every new message
 below it was invisible forever, and a manual sync could not help.
 
-Both the live sync and the backfill now detect that state, purge the folder's stale rows and
-re-sync from the current epoch. The backfill's count/max-UID shortcuts also refuse to treat such a
-folder as complete.
+Both the live sync and the backfill now detect that state - the UIDNEXT observation alone is not enough, because a concurrent arrival can take exactly that UID, so the server's actual UID set must prove that the local watermark is above every existing message. The folder's stale rows are then purged, its backfill completion markers are cleared and a recovery backfill is queued. The backfill's count/max-UID shortcuts and its completion-marker shortcut also refuse to treat such a folder as complete.
 
 ## Backfill completion means persisted, not just retrieved
 
@@ -66,7 +64,10 @@ The marker is now written only when the fetched rows were projected successfully
 unresolved `conversation_ingest_failures` remain for that folder. A failed projection makes the
 backfill report failure; the retry worker resolves it and a later run records completion. The
 conversation rebuild also isolates a failing row in a savepoint, records it for the retry worker
-and continues with the remaining rows instead of failing the batch.
+in the same transaction as its checkpoint (so a checkpoint can never skip an unrecorded row),
+resolves the row's older failure records when it repairs one, and continues with the remaining
+rows instead of failing the batch. A retry of such a row keeps the rebuild's repair mode, and
+the settings dialog now reports rows that were queued for retry instead of a clean result.
 
 ## Removing a large account
 
@@ -74,18 +75,21 @@ Account removal used to be a single `DELETE FROM email_accounts` transaction who
 every message and child row under the pool's 30-second statement timeout, while the mailbox was
 still connected and syncing. On a large mailbox that timed out or deadlocked.
 
-The mailbox is now disconnected first, the message rows are removed in bounded batches (each a
-short transaction under the same per-account advisory lock the conversation projection uses), the
-mapping/alias/override rows are removed before the final cascade, and that remaining Conversation
-Engine cascade runs with a longer statement timeout.
+The mailbox is now fenced and disconnected first (`enabled = false` plus a durable
+`deletion_requested_at` marker, re-enabling the account cancels it), the message rows are removed
+in bounded batches (each a short transaction under the same per-account advisory lock the
+conversation projection uses), the mapping/alias/override rows are removed before the final
+cascade, and that remaining Conversation Engine cascade runs with a longer statement timeout.
 
 ### Upgrade requirements
 
-- Migrations `0193_imap_provider_identity_normalization.sql` and
-  `0194_provider_mapping_conversation_cascade.sql` run on startup, in that order after `0192`.
-  Apply both before rolling out the application. They change no other column, delete no row and
-  are safe to run on an existing database; `0193` only clears an id column for IMAP accounts and
-  `0194` re-creates one foreign key on a small table.
+- Migrations `0193_imap_provider_identity_normalization.sql`,
+  `0194_provider_mapping_conversation_cascade.sql` and
+  `0195_account_deletion_fence.sql` run on startup, in that order after `0192`.
+  Apply all three before rolling out the application. They change no column
+  destructively, delete no row and are safe to run on an existing database;
+  `0193` only clears an id column for IMAP accounts, `0194` re-creates one
+  foreign key on a small table and `0195` adds one nullable column.
 - No configuration change is required.
 - Rows left unprojected by an older build are picked up by the existing retry worker after the
   upgrade; running a conversation rebuild (Settings → Accounts → Diagnostics) also re-projects
@@ -94,26 +98,30 @@ Engine cascade runs with a longer statement timeout.
 ### Known safe limitations
 
 - `[Gmail]/All Mail` is still deliberately excluded from automatic sync and backfill. A message
-  that exists only there (archived with no remaining label) is indexed when All Mail is opened or
-  through an explicit reindex. The new epoch and identity checks apply to it like any folder.
+  that exists only there (archived with no remaining label) is indexed when All Mail is opened.
+  The new epoch and identity checks apply to it like any folder.
 - Per-account sync controls requested alongside this report - initial sync period, selective
   folder sync, a backfill toggle, a maximum indexed messages cap - are a feature request, not part
   of this patch release. Server-side search for messages outside the local index already exists
   and runs automatically for text queries.
 - If account removal fails after the message purge (for example because a calendar invitation
-  appeared concurrently), the account remains but is empty; deleting it again completes the job.
+  appeared concurrently), the account stays fenced and empty and shows the reason. Cancel or
+  transfer that invitation first; deleting the account again then completes the removal.
 - The stale-epoch purge re-downloads the folder metadata from the server, so a large affected
   folder costs one backfill pass.
 
 ### Validation
 
-- Full backend suite: 5076 passed, 876 skipped (PostgreSQL integration suites skip without a test
+- Full backend suite: 5079 passed, 876 skipped (PostgreSQL integration suites skip without a test
   database), plus backend type checking and ESLint.
-- New unit coverage: transport-specific provider identity, provider thread mapping reassignment
-  on merge, unresolved projection failures blocking backfill completion, and backfill not
-  recording a marker for a stale UID epoch.
+- Full frontend suite (4201 tests), frontend type checking, ESLint, the translation completeness
+  gate and a production build.
+- New unit coverage: transport-specific provider identity, advisory-lock key normalization,
+  provider thread mapping reassignment only for retired conversations, unresolved projection
+  failures blocking backfill completion, and backfill neither purging on an unproven stale epoch
+  nor recording a marker for one.
 - New PostgreSQL integration coverage (runs with `DB_HOST`/`DB_NAME`): two Gmail IMAP copies
   sharing X-GM-MSGID project into one conversation without a unique violation and keep
   `provider_message_id` NULL; a native Gmail API account still stores its provider id; a reply
-  whose RFC parent is in another conversation gets no parent edge.
-- No frontend change.
+  whose RFC parent is in another conversation gets no parent edge; the account purge removes
+  message rows in batches while leaving the account and its thread mapping for the final delete.

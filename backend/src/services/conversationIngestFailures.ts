@@ -23,28 +23,30 @@ export async function hasUnresolvedConversationIngestFailures(accountId: string,
   return result.rows.length > 0;
 }
 
-export async function recordConversationIngestFailure({ userId, accountId = null, messageRowId = null, operation, error, diagnostics = {} }: {
+export async function recordConversationIngestFailure({ userId, accountId = null, messageRowId = null, operation, error, diagnostics = {}, client = null }: {
   userId: string;
   accountId?: string | null;
   messageRowId?: string | null;
   operation: string;
   error: unknown;
   diagnostics?: Record<string, unknown>;
+  /** Run inside the caller's transaction (the rebuild records with its checkpoint). */
+  client?: { query: (text: string, params?: unknown[]) => Promise<unknown> } | null;
 }) {
   if (!userId || !operation || !error) return;
   const appError = toAppError(error);
-  await withTransaction(async client => {
+  const record = async (db: { query: (text: string, params?: unknown[]) => Promise<unknown> }) => {
     let targetAccountId = accountId;
     if (messageRowId && !targetAccountId) {
-      const lookup = await client.query<{ account_id: string }>(
+      const lookup = await db.query(
         'SELECT account_id FROM messages WHERE id = $1',
         [messageRowId],
-      );
+      ) as { rows: Array<{ account_id: string }> };
       targetAccountId = lookup.rows[0]?.account_id ?? null;
     }
 
     if (messageRowId && targetAccountId) {
-      await client.query(`
+      await db.query(`
         INSERT INTO conversation_ingest_failures (
           user_id, account_id, message_row_id, operation, error_code, error_message, diagnostics, attempts, next_attempt_at
         ) VALUES (
@@ -63,12 +65,14 @@ export async function recordConversationIngestFailure({ userId, accountId = null
       return;
     }
 
-    await client.query(`
+    await db.query(`
       INSERT INTO conversation_ingest_failures (user_id, account_id, message_row_id, operation, error_code, error_message, diagnostics)
       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
       [userId, targetAccountId, messageRowId, operation, appError.code || null, appError.message, JSON.stringify(diagnostics)],
     );
-  });
+  };
+  if (client) return record(client);
+  await withTransaction(record);
 }
 
 export async function claimConversationIngestFailures({ userId = null, limit = 50 }: { userId?: string | null; limit?: number } = {}) {

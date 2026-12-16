@@ -1479,6 +1479,7 @@
     "rebuildRunning": "Rebuilding…",
     "rebuildResultDry": "Checked {{scanned}} messages — {{changes}} would change. Nothing was written.",
     "rebuildResultApplied": "Checked {{scanned}} messages — {{changes}} regrouped.",
+    "rebuildResultFailed": "{{failed}} messages could not be regrouped and were queued for retry.",
     "rebuildNoChanges": "Nothing to do: your mail is already grouped.",
     "rebuildRateLimited": "A rebuild was started moments ago. Wait a minute, then try again.",
     "rebuildFailed": "The rebuild could not run: {{message}}",

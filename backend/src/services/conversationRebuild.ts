@@ -305,6 +305,12 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
             userId,
             repairExisting: true,
           });
+          // A row that failed once and is repaired now must not keep a stale
+          // failure: backfill checks unresolved failures before completing.
+          await client.query(
+            'UPDATE conversation_ingest_failures SET resolved_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND message_row_id = $2 AND resolved_at IS NULL',
+            [userId, row.id],
+          );
           await client.query('RELEASE SAVEPOINT rebuild_row');
           const after = await snapshotMessage(client, row);
           if (ceSnapshotChanged(before, after)) updated++;
@@ -312,6 +318,18 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
           await client.query('ROLLBACK TO SAVEPOINT rebuild_row');
           const code = toAppError(error).code;
           if (code === '40001' || code === '40P01') throw error;
+          // Record with the checkpoint's own client, before it commits: a
+          // checkpoint that skips this row without a retry record would lose it
+          // (the retry worker selects only recorded failures). A recording
+          // failure aborts the batch, which is retried.
+          await recordConversationIngestFailure({
+            userId,
+            accountId: row.account_id,
+            messageRowId: row.id,
+            operation: 'conversation-rebuild',
+            error,
+            client,
+          });
           failures.push({ row, error });
         }
       }
@@ -346,17 +364,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
 
   if (outcome.skipped) return { scanned: 0, updated: 0, wouldChange: 0, complete: true, next: null, dryRun: false };
   const { scanned, updated, wouldChange, complete, next, failures } = outcome;
-  // Recorded after the batch committed, so a retry starts from durable state.
-  // The checkpoint has already passed these rows; conversation_ingest_failures
-  // is what keeps them from being silently lost.
-  for (const failure of failures) {
-    await recordConversationIngestFailure({
-      userId,
-      accountId: failure.row.account_id,
-      messageRowId: failure.row.id,
-      operation: 'conversation-rebuild',
-      error: failure.error,
-    }).catch(error => console.error('Rebuild failure recording error:', toAppError(error).message));
-  }
+  // Each failure was recorded with the checkpoint in its own transaction, so
+  // the checkpoint can never pass a row that has no retry record.
   return { scanned, updated, wouldChange: dryRun ? wouldChange : updated, changed: updated, failed: failures.length, complete, next, dryRun, batches: 1, totalScanned: scanned, totalUpdated: updated };
 }

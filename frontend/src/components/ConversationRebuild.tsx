@@ -35,6 +35,7 @@ interface RebuildResult {
   scanned?: number;
   would_change?: number;
   changed?: number;
+  failed?: number;
   dryRun?: boolean;
 }
 
@@ -52,12 +53,18 @@ function ResultSummary({ result, t, language }: { result: RebuildResult; t: Tran
   const changes = format.format(result?.would_change ?? result?.changed ?? 0);
   const dryRun = result?.dryRun !== false;
   const nothingToDo = (result?.would_change ?? result?.changed ?? 0) === 0;
+  const failed = result?.failed ?? 0;
   const key = nothingToDo
     ? 'conversation.rebuildNoChanges'
     : dryRun ? 'conversation.rebuildResultDry' : 'conversation.rebuildResultApplied';
-  return <p className="settings-choice-description" data-testid="conversation-rebuild-result">
-    {t(key, { scanned, changes })}
-  </p>;
+  return <>
+    <p className="settings-choice-description" data-testid="conversation-rebuild-result">
+      {t(key, { scanned, changes })}
+    </p>
+    {failed > 0 && <p className="settings-choice-description" data-testid="conversation-rebuild-failed">
+      {t('conversation.rebuildResultFailed', { failed: format.format(failed) })}
+    </p>}
+  </>;
 }
 
 export default function ConversationRebuild() {

@@ -545,6 +545,22 @@ export function isBackfillMarkedComplete(keys: ReadonlySet<string>, folder: stri
   return keys.has(backfillCompleteKey(folder, uidValidity));
 }
 
+/**
+ * Drop every completion marker of one folder, whatever epoch it names.
+ *
+ * A purge empties the folder locally even when the UIDVALIDITY is unchanged or
+ * unknown, so a marker from the same epoch would make the recovery backfill skip
+ * exactly the folder that needs re-walking. `folder` is escaped for LIKE: real
+ * folder names may contain `%`, `_` or `\`.
+ */
+export async function clearBackfillMarkers(accountId: string, folder: string): Promise<void> {
+  const escaped = String(folder).replace(/[\\%_]/g, character => `\\${character}`);
+  await query(
+    `DELETE FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\'`,
+    [accountId, `${BACKFILL_COMPLETE_KEY_PREFIX}%:${escaped}`],
+  );
+}
+
 export interface ReconcileBaseline {
   uidValidity: number | null;
   messages: number;
@@ -3082,6 +3098,25 @@ export class ImapManager {
     return started;
   }
 
+  // Queue one folder's recovery backfill behind the per-host background budget.
+  // Used after a purge (UIDVALIDITY change or stale UID epoch): syncMessages only
+  // re-scans the newest page, so restoring the historical rows is backfill's job.
+  // Fire-and-forget; the acquire stays at the call site so backfillAllFolders,
+  // which already holds the slot, can never self-deadlock at the limit.
+  _queueFolderBackfill(account: EmailAccountRow, folder: string): void {
+    const host = (account.imap_host || '').toLowerCase();
+    setImmediate(async () => {
+      await this._bgConnSem.acquire(host);
+      try {
+        await this.backfillMessages(account, folder);
+      } catch (caught) {
+        console.error(`Post-purge backfill error for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
+      } finally {
+        this._bgConnSem.release(host);
+      }
+    });
+  }
+
   // Extracted sync tick — runs on every interval tick for an account.
   async _syncTick(account: EmailAccountRow) {
     const skips = this.syncThrottleSkips.get(account.id) || 0;
@@ -3821,24 +3856,12 @@ export class ImapManager {
             // here — so refresh GTD section data like the other sync-delete paths. Backfill re-populates
             // below; the emit just avoids a stale gap. See emitSectionsChanged.
             await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
-            // Route through the per-host backfill cap too: a provider-side mailbox rebuild
-            // can reset UIDVALIDITY across many accounts/folders at once, which would
-            // otherwise flood connections on exactly the many-account-per-provider setup the
-            // cap protects. Acquire at the call site (not inside backfillMessages) —
-            // backfillAllFolders already holds the slot while calling it per folder, so an
-            // internal acquire would self-deadlock at the limit.
-            const reindexHost = (account.imap_host || '').toLowerCase();
-            setImmediate(async () => {
-              await this._bgConnSem.acquire(reindexHost);
-              try {
-                await this.backfillMessages(account, folder);
-              } catch (caught) {
-                const err = toAppError(caught);
-                console.error(`Post-UIDVALIDITY backfill error for ${logAccount(account)}/${folder}:`, err.message);
-              } finally {
-                this._bgConnSem.release(reindexHost);
-              }
-            });
+            // A purge empties the folder even if the epoch key is unchanged or was
+            // unknown, so any completion marker for it no longer describes reality.
+            await clearBackfillMarkers(account.id, folder);
+            // Route through the per-host backfill cap: a provider-side mailbox rebuild
+            // can reset UIDVALIDITY across many accounts/folders at once.
+            this._queueFolderBackfill(account, folder);
           }
         }
 
@@ -3878,22 +3901,27 @@ export class ImapManager {
           [account.id, folder]
         );
         let maxKnownUid = Number(max_uid);
-        // A UID is always smaller than the mailbox's UIDNEXT (RFC 9051), so a
-        // stored UID at or above it cannot belong to the current UIDVALIDITY
-        // epoch. This happens when the epoch changed while folders.uid_validity
-        // was unknown (the purge above requires a stored validity to compare),
-        // and it is poison: the watermark then sits above every new message, so
-        // the new-mail phase and the staleness probe both skip real arrivals
-        // forever. Trust the server's invariant, not the watermark, and re-walk
-        // the folder from the current epoch.
+        // A local UID at or above the mailbox's UIDNEXT cannot belong to the
+        // current UIDVALIDITY epoch (RFC 9051), but the UIDNEXT was observed at
+        // SELECT time: a concurrent arrival may have taken exactly that UID
+        // since. Prove it against the server's actual UID set before deleting
+        // anything, so a healthy arrival is never mistaken for a stale epoch.
         if (mailboxUidNext != null && maxKnownUid >= mailboxUidNext) {
-          console.warn(`Stale UID epoch for ${logAccount(account)}/${folder}: local max UID ${maxKnownUid} ≥ server UIDNEXT ${mailboxUidNext}. Purging and re-syncing.`);
-          const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
-          await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
-          storedModseq = null;
-          uidValidityChanged = true;
-          maxKnownUid = 0;
-          await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
+          const currentUids = await searchUids(client, { all: true });
+          const maxServerUid = currentUids.length ? Number(currentUids[currentUids.length - 1]) : 0;
+          if (maxKnownUid > maxServerUid) {
+            console.warn(`Stale UID epoch for ${logAccount(account)}/${folder}: local max UID ${maxKnownUid} is above every server UID (UIDNEXT ${mailboxUidNext}). Purging and re-syncing.`);
+            const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
+            await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
+            // The folder is empty locally now: a completion marker from the
+            // same epoch would make the recovery backfill skip it.
+            await clearBackfillMarkers(account.id, folder);
+            storedModseq = null;
+            uidValidityChanged = true;
+            maxKnownUid = 0;
+            await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
+            this._queueFolderBackfill(account, folder);
+          }
         }
 
         const manager = this;
@@ -4360,13 +4388,20 @@ export class ImapManager {
           [account.id, backfillCompleteKey(folder, observedValidity)]
         );
         if (marker.rows.length) {
-          // A marker written before a projection failure existed must not hide
-          // that failure forever: only trust it while nothing is unresolved.
-          if (!(await hasUnresolvedConversationIngestFailures(account.id, folder))) {
+          // A marker is only evidence while the folder still matches it: a stale
+          // UID epoch (local max UID ≥ cached UIDNEXT) or an unresolved
+          // projection failure means it must not short-circuit the walk.
+          const localMax = await query(
+            'SELECT COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2',
+            [account.id, folder],
+          );
+          const cachedUidNext = meta?.uid_next != null ? Number(meta.uid_next) : null;
+          const staleEpoch = cachedUidNext != null && Number(localMax.rows[0].max_uid) >= cachedUidNext;
+          if (!staleEpoch && !(await hasUnresolvedConversationIngestFailures(account.id, folder))) {
             logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
             return 'complete';
           }
-          console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: unresolved conversation projections remain`);
+          console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: ${staleEpoch ? 'local UID epoch no longer matches the server' : 'unresolved conversation projections remain'}`);
         }
       }
       if (meta?.uid_validity && Number(meta.total_count) > 0) {
@@ -4382,7 +4417,7 @@ export class ImapManager {
         const staleEpoch = cachedUidNext != null && Number(countRow.rows[0].max_uid) >= cachedUidNext;
         if (!staleEpoch && Number(countRow.rows[0].n) >= Number(meta.total_count)) {
           logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — DB pre-check: ${countRow.rows[0].n} msgs ≥ cached total ${meta.total_count}`);
-          return completeIfProjected();
+          return await completeIfProjected();
         }
       }
 
@@ -4408,7 +4443,7 @@ export class ImapManager {
               'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
               [account.id, folder]
             );
-            return completeIfProjected();
+            return await completeIfProjected();
           }
           serverUids = await searchUids(bf, { all: true });
 
@@ -4454,28 +4489,35 @@ export class ImapManager {
       );
       let dbCount = parseInt(dbSummaryResult.rows[0].count);
       let maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
+      // serverUids from UID SEARCH ALL are in ascending order per IMAP RFC 3501
+      const maxServerUid = serverUids.length > 0 ? serverUids[serverUids.length - 1] : 0;
       // IMAP guarantees every UID is below UIDNEXT. A stored UID at or above it
-      // belongs to a previous UIDVALIDITY epoch (the stored validity may have
-      // been unknown when it changed), and the max-UID early exit below would
-      // then declare the folder complete forever while real messages are
-      // missing. Purge the stale epoch and diff again.
-      if (observedUidNext != null && maxDbUid >= observedUidNext) {
-        console.warn(`Backfill: stale UID epoch for ${logAccount(account)}/${folder} (local max UID ${maxDbUid} ≥ server UIDNEXT ${observedUidNext}). Purging stale messages.`);
+      // *may* belong to a previous UIDVALIDITY epoch (the stored validity may
+      // have been unknown when it changed), but a concurrent arrival can also
+      // take that UID after our UIDNEXT observation. Only the server's actual
+      // UID set proves it: a local UID above every existing server UID is stale.
+      // Ambiguous rows never trigger a purge; they only suppress the count
+      // shortcut below, so the precise UID diff still runs.
+      const possibleStaleEpoch = observedUidNext != null && maxDbUid >= observedUidNext;
+      if (possibleStaleEpoch && maxDbUid > maxServerUid) {
+        console.warn(`Backfill: stale UID epoch for ${logAccount(account)}/${folder} (local max UID ${maxDbUid} is above every server UID ${maxServerUid}). Purging stale messages.`);
         const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
+        await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
+        // The purge empties the folder: a same-epoch completion marker would
+        // make later runs skip exactly this folder.
+        await clearBackfillMarkers(account.id, folder);
         await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
         dbCount = 0;
         maxDbUid = 0;
       }
-      // serverUids from UID SEARCH ALL are in ascending order per IMAP RFC 3501
-      const maxServerUid = serverUids.length > 0 ? serverUids[serverUids.length - 1] : 0;
 
       // Both conditions must hold: we have the newest message (max UID matches) AND
       // we have at least as many messages as the server.  Checking only max UID is
       // insufficient — syncMessages always fetches the most-recent N messages, so
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
-      if (maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
+      if (!possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
-        return completeIfProjected();
+        return await completeIfProjected();
       }
 
       // Step 2 — load UIDs we already have so we can diff precisely.
@@ -4506,7 +4548,7 @@ export class ImapManager {
            WHERE account_id = $1 AND path = $2`,
           [account.id, folder]
         );
-        return completeIfProjected();
+        return await completeIfProjected();
       }
 
       console.log(`Backfill ${logAccount(account)}: ${missingUids.length} missing of ${serverTotal} (${dbCount} already in DB)`);
@@ -4527,10 +4569,11 @@ export class ImapManager {
       let hadMessageErrors = false;
 
       while (i < missingUids.length) {
-        // Stop immediately if the account was deleted while backfilling
-        const accountCheck = await query('SELECT id FROM email_accounts WHERE id = $1', [account.id]);
+        // Stop immediately if the account was deleted or fenced for removal while
+        // backfilling (a removal purges the mailbox in the background).
+        const accountCheck = await query('SELECT id FROM email_accounts WHERE id = $1 AND enabled = true', [account.id]);
         if (!accountCheck.rows.length) {
-          console.log(`Backfill stopping — account ${logAccount(account)} was deleted`);
+          console.log(`Backfill stopping — account ${logAccount(account)} was deleted or disabled`);
           return 'failed';
         }
 
@@ -4655,7 +4698,7 @@ export class ImapManager {
       // on gtd_enabled + changedCount>0 only.
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
       if (hadMessageErrors) return 'failed';
-      return completeIfProjected();
+      return await completeIfProjected();
     } catch (caught) {
       const err = toAppError(caught);
       console.error(`Backfill failed for ${logAccount(account)}/${folder}:`, err.message);

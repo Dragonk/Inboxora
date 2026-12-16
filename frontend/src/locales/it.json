@@ -1498,6 +1498,7 @@
     "rebuildRunning": "Ricostruzione…",
     "rebuildResultDry": "{{scanned}} messaggi esaminati — {{changes}} cambierebbero. Non è stato scritto nulla.",
     "rebuildResultApplied": "{{scanned}} messaggi esaminati — {{changes}} raggruppati.",
+    "rebuildResultFailed": "{{failed}} messaggi non sono stati raggruppati e sono stati messi in coda per un nuovo tentativo.",
     "rebuildNoChanges": "Niente da fare: i messaggi sono già raggruppati.",
     "rebuildRateLimited": "Una ricostruzione è stata avviata poco fa. Attendi un minuto e riprova.",
     "rebuildFailed": "Impossibile avviare la ricostruzione: {{message}}",

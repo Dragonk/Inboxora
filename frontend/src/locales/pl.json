@@ -1479,6 +1479,7 @@
     "rebuildRunning": "Przebudowywanie…",
     "rebuildResultDry": "Sprawdzono {{scanned}} wiadomości — {{changes}} do zmiany. Nic nie zapisano.",
     "rebuildResultApplied": "Sprawdzono {{scanned}} wiadomości — {{changes}} pogrupowano.",
+    "rebuildResultFailed": "{{failed}} wiadomości nie udało się pogrupować - zostały zakolejkowane do ponowienia.",
     "rebuildNoChanges": "Nie ma nic do zrobienia: wiadomości są już pogrupowane.",
     "rebuildRateLimited": "Przebudowa została uruchomiona chwilę temu. Poczekaj minutę i spróbuj ponownie.",
     "rebuildFailed": "Nie udało się uruchomić przebudowy: {{message}}",

@@ -59,6 +59,7 @@ export function startConversationRebuildJob({ userId, accountId = null, limit = 
       let totalScanned = 0;
       let totalUpdated = 0;
       let totalWouldChange = 0;
+      let totalFailed = 0;
       let batches = 0;
       // Account is the CE identity boundary. An all-account request orchestrates
       // independent account rebuilds instead of replaying one cross-account stream.
@@ -72,9 +73,12 @@ export function startConversationRebuildJob({ userId, accountId = null, limit = 
           totalScanned += cursorResult.scanned || 0;
           totalUpdated += cursorResult.updated || 0;
           totalWouldChange += cursorResult.wouldChange || 0;
+          totalFailed += cursorResult.failed || 0;
           batches += 1;
           cursor = cursorResult.next;
-          job.result = { ...cursorResult, scanned: totalScanned, updated: totalUpdated, would_change: totalWouldChange, changed: totalUpdated, batches, accounts: scopes.length };
+          // `failed` is cumulative across batches, not just the last one: a clean
+          // final batch must not make earlier rejected rows look successful.
+          job.result = { ...cursorResult, scanned: totalScanned, updated: totalUpdated, would_change: totalWouldChange, changed: totalUpdated, failed: totalFailed, batches, accounts: scopes.length };
         } while (!cursorResult.complete && !isCancelled());
         if (isCancelled()) break;
       }

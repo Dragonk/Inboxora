@@ -36,7 +36,7 @@ async function insertCopy(accountId: string, folder: string, messageId: string):
   uid += 1;
   return (await query(
     `INSERT INTO messages(account_id, uid, folder, message_id, subject, from_email, to_addresses, date, snippet, is_read)
-     VALUES($1,$2,$3,$4,'Synthetic subject','sender@example.test','[{"address":"me@gmail.example"}]',NOW(),'Synthetic snippet',false)
+     VALUES($1,$2,$3,$4,'Synthetic subject','sender@example.test','[{"address":"me@gmail.example"}]','2026-01-01T00:00:00Z'::timestamptz,'Synthetic snippet',false)
      RETURNING *`,
     [accountId, uid, folder, messageId],
   )).rows[0];

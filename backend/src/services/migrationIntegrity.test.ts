@@ -818,3 +818,13 @@ it('cascades a provider thread mapping with its conversation in 0194 after 0193'
   expect(sql).toMatch(/REFERENCES conversations\(id, user_id, account_id\)\s+ON DELETE CASCADE/);
   expect(sql).not.toMatch(/DELETE\s+FROM|DROP\s+TABLE|DROP\s+COLUMN|ALTER TABLE messages/i);
 });
+
+it('adds a nullable account deletion fence in 0195 after 0194', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0195_account_deletion_fence.sql')).toBeGreaterThan(files.indexOf('0194_provider_mapping_conversation_cascade.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0195_account_deletion_fence.sql'), 'utf8');
+  const statements = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  // One additive nullable column: no backfill, no default, nothing dropped.
+  expect(statements).toContain('ALTER TABLE email_accounts ADD COLUMN IF NOT EXISTS deletion_requested_at TIMESTAMPTZ;');
+  expect(statements).not.toMatch(/DELETE\s+FROM|DROP\s+|UPDATE\s+\w+|NOT NULL/i);
+});

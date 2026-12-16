@@ -1498,6 +1498,7 @@
     "rebuildRunning": "Wird neu aufgebaut…",
     "rebuildResultDry": "{{scanned}} Nachrichten geprüft — {{changes}} würden sich ändern. Nichts wurde geschrieben.",
     "rebuildResultApplied": "{{scanned}} Nachrichten geprüft — {{changes}} neu gruppiert.",
+    "rebuildResultFailed": "{{failed}} Nachrichten konnten nicht neu gruppiert werden und wurden zur Wiederholung eingereiht.",
     "rebuildNoChanges": "Nichts zu tun: Ihre Post ist bereits gruppiert.",
     "rebuildRateLimited": "Ein Neuaufbau wurde gerade gestartet. Warten Sie eine Minute und versuchen Sie es erneut.",
     "rebuildFailed": "Der Neuaufbau konnte nicht starten: {{message}}",

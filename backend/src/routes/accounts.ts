@@ -311,6 +311,10 @@ router.put('/:id', async (req, res) => {
     }
   }
 
+  // Re-enabling an account cancels a pending removal (the mailbox re-syncs from
+  // the server); the durable marker must not outlive that decision.
+  if (updates.enabled === true) sets.push('deletion_requested_at = NULL');
+
   // Write the core columns (if any changed), then let plugins persist their own owned fields into
   // their stores (GTD: gtd_enabled/gtd_folders → plugin_account_config). A request may touch ONLY
   // plugin fields (e.g. the GTD enable toggle), in which case there are no core columns to write —
@@ -388,6 +392,15 @@ router.delete('/:id', async (req, res) => {
       return res.status(409).json({ error: 'This account is still used to send calendar invitations. Cancel or transfer those invitations before deleting it.' });
     }
 
+    // Durable fence before any irreversible cleanup: enabled=false stops the
+    // connect/sync/health paths, and the timestamp records that a removal is in
+    // progress if the final delete cannot finish. Re-enabling the account in the
+    // interface clears it (see PUT below).
+    await query(
+      'UPDATE email_accounts SET enabled = false, deletion_requested_at = COALESCE(deletion_requested_at, NOW()) WHERE id = $1 AND user_id = $2',
+      [id, userId],
+    );
+
     // Stop provider-side push while the credentials/connection still exist.
     // Only connections that become unused are released; shared connections are
     // intentionally preserved for their remaining account(s).
@@ -408,18 +421,29 @@ router.delete('/:id', async (req, res) => {
     // batches keeps every transaction well under the statement timeout and
     // makes a retry continue where the previous run stopped; the final account
     // delete then only has the Conversation Engine graph left.
-    const purged = await purgeAccountMailRows(userId, id);
+    try {
+      const purged = await purgeAccountMailRows(userId, id);
 
-    const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
-    if (!deleted) return res.status(404).json({ error: 'Account not found' });
+      const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
+      if (!deleted) return res.status(404).json({ error: 'Account not found' });
 
-    res.json({
-      ok: true,
-      removedProviderConnections: plan.connectionsToDelete.length,
-      removedCalendars: deleted.calendars,
-      removedAddressBooks: deleted.addressBooks,
-      removedMessages: purged,
-    });
+      res.json({
+        ok: true,
+        removedProviderConnections: plan.connectionsToDelete.length,
+        removedCalendars: deleted.calendars,
+        removedAddressBooks: deleted.addressBooks,
+        removedMessages: purged,
+      });
+    } catch (error) {
+      // The purge may have committed before the final delete failed (a concurrent
+      // calendar invitation is the known cause). Keep the state explicit: the
+      // account stays fenced and its error says what to do next.
+      await query(
+        'UPDATE email_accounts SET sync_error = $3 WHERE id = $1 AND user_id = $2',
+        [id, userId, 'Account removal did not finish. Cancel or transfer calendar invitations, then delete the account again.'],
+      ).catch(() => {});
+      throw error;
+    }
   } catch (caught) {
     const err = toAppError(caught);
     if (err.code === '23503') {

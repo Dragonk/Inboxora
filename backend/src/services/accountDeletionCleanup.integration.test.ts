@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'crypto';
 import { query } from './db.js';
-import { accountDeletionPlan, deleteAccountWithProviderArtifacts } from './accountDeletionCleanup.js';
+import { accountDeletionPlan, deleteAccountWithProviderArtifacts, purgeAccountMailRows } from './accountDeletionCleanup.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
 const describeOrSkip = hasPg ? describe : describe.skip;
@@ -11,6 +11,7 @@ const accountId = randomUUID();
 const connectionId = randomUUID();
 const calendarId = randomUUID();
 const bookId = randomUUID();
+const conversationId = randomUUID();
 
 beforeAll(async () => {
   if (!hasPg) return;
@@ -54,6 +55,24 @@ beforeAll(async () => {
      VALUES ($1,$2,NULL,'address_book','book-1',$3,true,'read_only','source','off')`,
     [userId,connectionId,bookId],
   );
+  // A mailbox with a conversation and a provider mapping: the purge must remove
+  // the message rows in batches without touching either, and the final delete
+  // must remove the mapping before its conversation.
+  await query(
+    `INSERT INTO conversations(id,user_id,account_id,kind,canonical_subject)
+     VALUES($1,$2,$3,'provider_thread','Delete me')`,
+    [conversationId, userId, accountId],
+  );
+  await query(
+    `INSERT INTO provider_thread_mappings(user_id,account_id,provider,provider_thread_id,conversation_id)
+     VALUES($1,$2,'graph','thread-delete',$3)`,
+    [userId, accountId, conversationId],
+  );
+  await query(
+    `INSERT INTO messages(account_id,uid,folder,message_id,subject)
+     VALUES($1,1,'INBOX','<del-1@example.test>','One'),($1,2,'INBOX','<del-2@example.test>','Two')`,
+    [accountId],
+  );
 });
 
 afterAll(async () => {
@@ -63,6 +82,13 @@ afterAll(async () => {
 
 describeOrSkip('native account deletion cleanup', () => {
   it('removes exclusive provider connection and legacy calendar/contact projections', async () => {
+    // Message rows go first, in bounded batches, while the account row stays.
+    const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1 });
+    expect(purged).toBe(2);
+    expect((await query('SELECT id FROM messages WHERE account_id=$1',[accountId])).rows).toHaveLength(0);
+    expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(1);
+    expect((await query('SELECT conversation_id FROM provider_thread_mappings WHERE account_id=$1',[accountId])).rows).toHaveLength(1);
+
     const plan = await accountDeletionPlan(userId, accountId);
     expect(plan).not.toBeNull();
     expect(plan!.connectionsToDelete).toContain(connectionId);
@@ -73,5 +99,6 @@ describeOrSkip('native account deletion cleanup', () => {
     expect((await query('SELECT id FROM provider_connections WHERE id=$1',[connectionId])).rows).toHaveLength(0);
     expect((await query('SELECT id FROM calendars WHERE id=$1',[calendarId])).rows).toHaveLength(0);
     expect((await query('SELECT id FROM address_books WHERE id=$1',[bookId])).rows).toHaveLength(0);
+    expect((await query('SELECT 1 FROM provider_thread_mappings WHERE conversation_id=$1',[conversationId])).rows).toHaveLength(0);
   });
 });
