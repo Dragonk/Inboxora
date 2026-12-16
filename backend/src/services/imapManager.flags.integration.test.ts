@@ -81,7 +81,7 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     // that precise changedSince response without any external account/network.
     const calls: Array<{ range: string; changedSince?: bigint }> = [];
     const client = mockImapClient({
-      mailbox: { path: 'INBOX', exists: 300, uidValidity: 7n, uidNext: 301, highestModseq: 2n },
+      mailbox: { path: 'INBOX', exists: 300, uidValidity: 7n, uidNext: 7000, highestModseq: 2n },
       capabilities: new Map([['CONDSTORE', true]]),
       enabled: new Set(['CONDSTORE']),
       getMailboxLock: async () => ({ release() {} }),

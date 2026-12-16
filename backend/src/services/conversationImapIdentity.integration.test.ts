@@ -123,7 +123,7 @@ describeOrSkip('Gmail IMAP provider identity (PostgreSQL)', () => {
 
     const replyRow = await insertCopy(accountId, 'INBOX', `<reply-${randomUUID()}@example.test>`);
     await query('UPDATE messages SET in_reply_to=$1 WHERE id=$2', [
-      String((await query('SELECT message_id FROM messages WHERE id=$1', [parent])).rows[0].message_id),
+      String((await query('SELECT message_id FROM messages WHERE id=$1', [parent.id])).rows[0].message_id),
       replyRow.id,
     ]);
     const reply = await upsertConversationCopy(replyRow, {
