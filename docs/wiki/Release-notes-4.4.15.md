@@ -146,4 +146,5 @@ rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
   whose RFC parent is in another conversation gets no parent edge; a partial subtree move keeps
   the provider key of the surviving conversation and follows the moved one only when it is
   exclusive; the account purge removes message rows in batches while leaving the account and its
-  thread mapping for the final delete, and a cleared fence stops it.
+  thread mapping for the final delete, a cleared fence stops it, and a two-session case cancels
+  the fence after a batch has read it and asserts that the purge stops.

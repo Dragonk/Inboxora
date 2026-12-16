@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'crypto';
-import { query } from './db.js';
+import { pool, query } from './db.js';
 import { accountDeletionPlan, deleteAccountWithProviderArtifacts, purgeAccountMailRows } from './accountDeletionCleanup.js';
 
 const hasPg = process.env.DB_HOST && process.env.DB_NAME;
@@ -117,4 +117,57 @@ describeOrSkip('native account deletion cleanup', () => {
     expect((await query('SELECT id FROM address_books WHERE id=$1',[bookId])).rows).toHaveLength(0);
     expect((await query('SELECT 1 FROM provider_thread_mappings WHERE conversation_id=$1',[conversationId])).rows).toHaveLength(0);
   });
+
+  it('stops the purge when the fence is cancelled between batches (two sessions)', async () => {
+    const concurrentUser = randomUUID();
+    const concurrentAccount = randomUUID();
+    await query('INSERT INTO users(id, username, password_hash) VALUES($1,$2,$3)', [concurrentUser, `delete-race-${concurrentUser}`, 'unused']);
+    try {
+      await query(
+        `INSERT INTO email_accounts(id,user_id,name,email_address,protocol,imap_host)
+         VALUES($1,$2,'Race','race@example.test','imap','imap.example.test')`,
+        [concurrentAccount, concurrentUser],
+      );
+      const generation = (await query<{ deletion_generation: string }>(
+        'UPDATE email_accounts SET deletion_requested_at = NOW(), deletion_generation = gen_random_uuid() WHERE id=$1 RETURNING deletion_generation',
+        [concurrentAccount],
+      )).rows[0].deletion_generation;
+      await query(
+        'INSERT INTO messages(account_id, uid, folder) SELECT $1, uid, \'INBOX\' FROM generate_series(1, 50) AS uid',
+        [concurrentAccount],
+      );
+
+      const purge = purgeAccountMailRows(concurrentUser, concurrentAccount, { batchSize: 1, expectedGeneration: generation });
+      // Wait until a batch has committed with the fence still set, so the
+      // cancellation below provably arrives after a batch read it.
+      const deadline = Date.now() + 5000;
+      let remaining = 50;
+      while (remaining === 50 && Date.now() < deadline) {
+        remaining = Number((await query('SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1', [concurrentAccount])).rows[0].n);
+        if (remaining === 50) await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(remaining).toBeLessThan(50);
+
+      // The second session is the PUT that re-enables the account: it waits on
+      // the batch row lock, then commits between two batches.
+      const canceller = await pool.connect();
+      try {
+        const cancel = canceller.query(
+          'UPDATE email_accounts SET deletion_requested_at = NULL, deletion_generation = NULL WHERE id = $1',
+          [concurrentAccount],
+        );
+        await expect(purge).resolves.toBe(-1);
+        await cancel;
+      } finally {
+        canceller.release();
+      }
+
+      const left = Number((await query('SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1', [concurrentAccount])).rows[0].n);
+      expect(left).toBeGreaterThan(0);
+      const fence = (await query<{ deletion_requested_at: string | null }>('SELECT deletion_requested_at FROM email_accounts WHERE id=$1', [concurrentAccount])).rows[0];
+      expect(fence.deletion_requested_at).toBeNull();
+    } finally {
+      await query('DELETE FROM users WHERE id = $1', [concurrentUser]);
+    }
+  }, 30000);
 });
