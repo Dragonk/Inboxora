@@ -797,3 +797,24 @@ it('drops only zero-usage redundant indexes concurrently in 0192 after 0191', ()
   // Drops only: no rebuild that would block writes, no data change.
   expect(sql).not.toMatch(/CREATE\s+(UNIQUE\s+)?INDEX|DROP\s+TABLE|DELETE\s+FROM|UPDATE\s+\w+/i);
 });
+
+it('re-normalises IMAP provider identity in 0193 after 0192 without touching native transports', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0193_imap_provider_identity_normalization.sql')).toBeGreaterThan(files.indexOf('0192_drop_unused_indexes.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0193_imap_provider_identity_normalization.sql'), 'utf8');
+  const statements = sql.split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n');
+  // Only the one normalization: the same rule as 0108/0114, no other column and no row removed.
+  expect(statements).toMatch(/UPDATE messages m\s+SET provider_message_id = NULL/);
+  expect(statements).toContain("COALESCE(a.mail_transport, 'imap_smtp') = 'imap_smtp'");
+  expect(statements).not.toMatch(/DELETE\s+FROM|DROP\s+(TABLE|COLUMN|INDEX)|ALTER\s+TABLE/i);
+});
+
+it('cascades a provider thread mapping with its conversation in 0194 after 0193', () => {
+  const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+  expect(files.indexOf('0194_provider_mapping_conversation_cascade.sql')).toBeGreaterThan(files.indexOf('0193_imap_provider_identity_normalization.sql'));
+  const sql = readFileSync(join(process.cwd(), 'migrations/0194_provider_mapping_conversation_cascade.sql'), 'utf8');
+  // Re-created with a cascade: no row rewrite, no column change, no table dropped.
+  expect(sql).toMatch(/DROP CONSTRAINT IF EXISTS fk_provider_mapping_conversation_account/);
+  expect(sql).toMatch(/REFERENCES conversations\(id, user_id, account_id\)\s+ON DELETE CASCADE/);
+  expect(sql).not.toMatch(/DELETE\s+FROM|DROP\s+TABLE|DROP\s+COLUMN|ALTER TABLE messages/i);
+});

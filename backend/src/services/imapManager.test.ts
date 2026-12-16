@@ -1311,6 +1311,49 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE folders SET highest_modseq'))).toBe(false);
   });
 
+  it('purges a stale UID epoch when the local watermark is at or above server UIDNEXT', async () => {
+    const account = {
+      id: 'acct-sync-stale-epoch',
+      user_id: 'user-1',
+      email_address: 'me@example.com',
+      gtd_enabled: false,
+      categorization_enabled: false,
+      imap_host: 'imap.example.com',
+    };
+    const client = mockImapClient({
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      // UIDNEXT 10 means every valid UID is < 10, but the DB still has UID 999
+      // from the previous UIDVALIDITY epoch (whose validity was never stored).
+      mailbox: { exists: 5, uidValidity: 200, highestModseq: 700n, uidNext: 10 },
+      fetch: vi.fn(async function* () {}),
+    });
+    query.mockImplementation((sql) => {
+      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
+        return Promise.resolve({ rows: [{ uid_validity: null, highest_modseq: null }] });
+      }
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('INSERT INTO folders')) return Promise.resolve({ rows: [] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 999 }] });
+      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) {
+        return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
+      }
+      if (sql.includes('UPDATE email_accounts SET last_sync')) return Promise.resolve({ rows: [] });
+      return Promise.resolve({ rows: [] });
+    });
+
+    const emitSections = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    try {
+      await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined }, account, client, 'INBOX', 50, false, true);
+    } finally {
+      emitSections.mockRestore();
+    }
+
+    const purgeIndex = query.mock.calls.findIndex(([sql]) => String(sql).includes('DELETE FROM messages WHERE account_id = $1 AND folder = $2'));
+    expect(purgeIndex).toBeGreaterThanOrEqual(0);
+    // The stale epoch is not trusted as a watermark: a full metadata scan runs.
+    expect(client.fetch).toHaveBeenCalledWith('1:*', expect.anything());
+  });
+
   it('hands a newly-inserted INBOX row to the inboxIngest hook when a plugin is active', async () => {
     // wire: an active inbox-ingest plugin makes syncMessages collect the new row's id and
     // dispatch runHook('inboxIngest', …). We spy the registry rather than register a real
@@ -2852,7 +2895,7 @@ describe('backfill completion markers', () => {
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
     query.mockReset();
     query.mockImplementation(async sql => {
-      if (String(sql).includes('SELECT uid_validity, total_count FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
+      if (String(sql).includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
       if (String(sql).includes('FROM account_maintenance_state')) return { rows: [{ exists: 1 }] };
       return { rows: [] };
     });
@@ -2861,6 +2904,42 @@ describe('backfill completion markers', () => {
     await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('complete');
     // A completed marker means no backfill connection was even attempted.
     expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT * FROM email_accounts WHERE id = $1'))).toBe(false);
+  });
+
+  it('records completion only when every row was projected into a conversation', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    query.mockReset();
+    query.mockImplementation(async sql => {
+      const text = String(sql);
+      if (text.includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
+      if (text.includes('FROM account_maintenance_state')) return { rows: [] };
+      if (text.includes('SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages')) return { rows: [{ n: 10 }] };
+      if (text.includes('conversation_ingest_failures')) return { rows: [] };
+      return { rows: [] };
+    });
+    const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
+
+    await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('complete');
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO account_maintenance_state'))).toBe(true);
+  });
+
+  it('does not record completion while a folder still has unresolved conversation projections', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
+    query.mockReset();
+    query.mockImplementation(async sql => {
+      const text = String(sql);
+      if (text.includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
+      if (text.includes('FROM account_maintenance_state')) return { rows: [] };
+      if (text.includes('SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages')) return { rows: [{ n: 10 }] };
+      if (text.includes('conversation_ingest_failures')) return { rows: [{ exists: 1 }] };
+      return { rows: [] };
+    });
+    const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
+
+    await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('failed');
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO account_maintenance_state'))).toBe(false);
   });
 });
 

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { withTransaction } from './db.js';
+import { conversationSerializeKey } from './conversationPersistence.js';
 
 export interface AccountDeletionPlan {
   accountId: string;
@@ -110,6 +111,42 @@ export async function accountDeletionPlan(userId: string, accountId: string): Pr
   });
 }
 
+/** Rows deleted per purge transaction; large enough to be quick, small enough to stay under the statement timeout. */
+export const MAIL_PURGE_BATCH = 5000;
+
+/**
+ * Remove a mailbox's message rows in bounded batches before the account row is
+ * deleted.
+ *
+ * The final `DELETE FROM email_accounts` cascades to every message (and every
+ * child table/index entry) in one transaction. On a large mailbox that is
+ * hundreds of thousands of rows under the pool's 30 s statement timeout, held
+ * against live sync writes: it timed out, or deadlocked with a conversation
+ * projection. Each batch here is its own short transaction under the same
+ * per-account advisory lock the projection uses, so the two serialize instead
+ * of forming a lock cycle, and a retry simply continues where the last run
+ * stopped (the delete is idempotent). The account row and the Conversation
+ * Engine graph are left for the final delete, which is then small.
+ */
+export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH }: { batchSize?: number } = {}): Promise<number> {
+  const size = Math.min(Math.max(Number(batchSize) || MAIL_PURGE_BATCH, 1), 20000);
+  let deleted = 0;
+  for (;;) {
+    const removed = await withTransaction(async client => {
+      const owner = await client.query('SELECT 1 FROM email_accounts WHERE id = $1 AND user_id = $2', [accountId, userId]);
+      if (!owner.rows.length) return -1;
+      const result = await client.query(
+        `DELETE FROM messages
+          WHERE id IN (SELECT id FROM messages WHERE account_id = $1 ORDER BY id LIMIT $2)`,
+        [accountId, size],
+      );
+      return result.rowCount ?? 0;
+    }, { serializeKey: conversationSerializeKey(userId, accountId) });
+    if (removed <= 0) return deleted;
+    deleted += removed;
+  }
+}
+
 /**
  * Remove the account and all local projections that belong only to provider
  * connections being retired with it.
@@ -136,6 +173,11 @@ export async function deleteAccountWithProviderArtifacts(
       [accountId, userId],
     );
     if (!locked.rows[0]) return null;
+    // This transaction deletes the mailbox graph; the pool's 30 s statement
+    // timeout is too short for the remaining Conversation Engine rows on a
+    // large account. It still holds the same per-account advisory lock as the
+    // conversation projection, so the two never overlap.
+    await client.query("SET LOCAL statement_timeout = '300s'");
 
     // Re-plan under the deletion transaction so a concurrently-added account cannot
     // turn an exclusive connection into a shared one between preview and commit.
@@ -206,6 +248,14 @@ export async function deleteAccountWithProviderArtifacts(
       );
     }
 
+    // These rows point at the account or its conversations through NO ACTION
+    // foreign keys (provider_thread_mappings at 0062, alias sources at 0062,
+    // deferred override targets). Removing them first makes the cascade below
+    // independent of trigger firing order.
+    await client.query('DELETE FROM provider_thread_mappings WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+    await client.query('DELETE FROM conversation_aliases WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+    await client.query('DELETE FROM conversation_overrides WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+
     const deletedAccount = await client.query(
       'DELETE FROM email_accounts WHERE id = $1 AND user_id = $2 RETURNING id',
       [accountId, userId],
@@ -213,5 +263,5 @@ export async function deleteAccountWithProviderArtifacts(
     if (!deletedAccount.rows[0]) return null;
 
     return { calendars, addressBooks };
-  });
+  }, { serializeKey: conversationSerializeKey(userId, accountId) });
 }

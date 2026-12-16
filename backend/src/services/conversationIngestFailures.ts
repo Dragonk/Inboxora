@@ -1,5 +1,27 @@
-import { withTransaction } from './db.js';
+import { query, withTransaction } from './db.js';
 import { toAppError } from '../utils/errors.js';
+
+/**
+ * Whether this account still has unresolved projection failures for a folder.
+ *
+ * A backfill completion marker claims the folder is durably indexed, but the
+ * physical row and its conversation projection are two separate transactions:
+ * a row can exist while its projection failed (recorded here). `message_row_id`
+ * may be NULL for an account-level failure, which is conservatively treated as
+ * relevant to every folder. `folder` NULL checks the whole account.
+ */
+export async function hasUnresolvedConversationIngestFailures(accountId: string, folder: string | null = null): Promise<boolean> {
+  const result = await query(
+    `SELECT 1
+       FROM conversation_ingest_failures f
+       LEFT JOIN messages m ON m.id = f.message_row_id
+      WHERE f.account_id = $1 AND f.resolved_at IS NULL
+        AND ($2::text IS NULL OR f.message_row_id IS NULL OR m.folder = $2)
+      LIMIT 1`,
+    [accountId, folder],
+  );
+  return result.rows.length > 0;
+}
 
 export async function recordConversationIngestFailure({ userId, accountId = null, messageRowId = null, operation, error, diagnostics = {} }: {
   userId: string;

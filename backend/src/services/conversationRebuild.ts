@@ -4,6 +4,8 @@ import { providerIdentityForCopy } from './conversationProviderEnvelope.js';
 import { query, withTransaction } from './db.js';
 import { _upsertConversationCopyWithClient, conversationSerializeKey } from './conversationPersistence.js';
 import type { ConversationCopyInput } from './conversationPersistence.js';
+import { recordConversationIngestFailure } from './conversationIngestFailures.js';
+import { toAppError } from '../utils/errors.js';
 
 const ALL_ACCOUNTS_SCOPE = '00000000-0000-0000-0000-000000000000';
 
@@ -230,7 +232,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
   if (!accountId) {
     if (cursor) throw new Error('An all-account rebuild cannot use one shared cursor');
     const accounts = await query<{ id: string }>('SELECT id FROM email_accounts WHERE user_id = $1 ORDER BY id', [userId]);
-    const aggregate = { scanned: 0, updated: 0, totalScanned: 0, totalUpdated: 0, wouldChange: 0, changed: 0, complete: true, next: null, dryRun, batches: 0, accounts: accounts.rows.length };
+    const aggregate = { scanned: 0, updated: 0, totalScanned: 0, totalUpdated: 0, wouldChange: 0, changed: 0, failed: 0, complete: true, next: null, dryRun, batches: 0, accounts: accounts.rows.length };
     for (const account of accounts.rows) {
       let accountCursor = null;
       do {
@@ -239,6 +241,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
         aggregate.updated += result.updated || 0;
         aggregate.wouldChange += result.wouldChange || 0;
         aggregate.changed += result.changed || 0;
+        aggregate.failed += result.failed || 0;
         aggregate.batches += result.batches || 1;
         accountCursor = result.next;
         if (!result.complete && !accountCursor) throw new Error('Incomplete account rebuild returned no cursor');
@@ -281,6 +284,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
 
     let updated = 0;
     let wouldChange = 0;
+    const failures: Array<{ row: RebuildMessageRow; error: unknown }> = [];
     if (dryRun) {
       // No checkpoint write, no CE write: the transaction is READ ONLY and the
       // simulation is rolled back to a savepoint per row.
@@ -288,14 +292,28 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
     } else {
       for (const row of rows.rows) {
         const before = await snapshotMessage(client, row);
-        await _upsertConversationCopyWithClient(client, row, {
-          identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
-          provider: providerIdentityForCopy(row, row),
-          userId,
-          repairExisting: true,
-        });
-        const after = await snapshotMessage(client, row);
-        if (ceSnapshotChanged(before, after)) updated++;
+        // One poisoned row must not abort the whole batch (and with it the
+        // rebuild): isolate it in a savepoint, keep the rest, and hand it to the
+        // retry worker through conversation_ingest_failures afterwards. A
+        // serialization failure or deadlock still poisons the snapshot, so it
+        // is rethrown for withTransaction to retry.
+        await client.query('SAVEPOINT rebuild_row');
+        try {
+          await _upsertConversationCopyWithClient(client, row, {
+            identities: await resolveOwnIdentityAddresses(client, row.account_id, row),
+            provider: providerIdentityForCopy(row, row),
+            userId,
+            repairExisting: true,
+          });
+          await client.query('RELEASE SAVEPOINT rebuild_row');
+          const after = await snapshotMessage(client, row);
+          if (ceSnapshotChanged(before, after)) updated++;
+        } catch (error) {
+          await client.query('ROLLBACK TO SAVEPOINT rebuild_row');
+          const code = toAppError(error).code;
+          if (code === '40001' || code === '40P01') throw error;
+          failures.push({ row, error });
+        }
       }
 
       const last = rows.rows.at(-1);
@@ -318,7 +336,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
 
     const last = rows.rows.at(-1);
     const complete = rows.rows.length < safeLimit;
-    return { skipped: false as const, scanned: rows.rows.length, updated, wouldChange, complete, next: complete ? null : nextCursor(last) };
+    return { skipped: false as const, scanned: rows.rows.length, updated, wouldChange, complete, next: complete ? null : nextCursor(last), failures };
   }, {
     serializable: !dryRun,
     readOnly: dryRun,
@@ -327,6 +345,18 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
   });
 
   if (outcome.skipped) return { scanned: 0, updated: 0, wouldChange: 0, complete: true, next: null, dryRun: false };
-  const { scanned, updated, wouldChange, complete, next } = outcome;
-  return { scanned, updated, wouldChange: dryRun ? wouldChange : updated, changed: updated, complete, next, dryRun, batches: 1, totalScanned: scanned, totalUpdated: updated };
+  const { scanned, updated, wouldChange, complete, next, failures } = outcome;
+  // Recorded after the batch committed, so a retry starts from durable state.
+  // The checkpoint has already passed these rows; conversation_ingest_failures
+  // is what keeps them from being silently lost.
+  for (const failure of failures) {
+    await recordConversationIngestFailure({
+      userId,
+      accountId: failure.row.account_id,
+      messageRowId: failure.row.id,
+      operation: 'conversation-rebuild',
+      error: failure.error,
+    }).catch(error => console.error('Rebuild failure recording error:', toAppError(error).message));
+  }
+  return { scanned, updated, wouldChange: dryRun ? wouldChange : updated, changed: updated, failed: failures.length, complete, next, dryRun, batches: 1, totalScanned: scanned, totalUpdated: updated };
 }

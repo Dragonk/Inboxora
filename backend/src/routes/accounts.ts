@@ -19,7 +19,7 @@ import { isUuid, uuidParam } from '../utils/uuid.js';
 import { toAppError } from '../utils/errors.js';
 import { cutOverMicrosoftMailAccount } from '../services/providerMailCutover.js';
 import { releaseProviderPushForConnection } from '../services/providerPushLifecycle.js';
-import { accountDeletionPlan, deleteAccountWithProviderArtifacts } from '../services/accountDeletionCleanup.js';
+import { accountDeletionPlan, deleteAccountWithProviderArtifacts, purgeAccountMailRows } from '../services/accountDeletionCleanup.js';
 import { createNativeMailAccount, describeNativeCandidates, nativeProviderReadiness } from '../services/nativeAccountService.js';
 import { classifyProviderAccountById } from '../services/providerAccountClassifier.js';
 import { describeAccountProviderFeatures } from '../services/accountProviderFeatures.js';
@@ -396,19 +396,29 @@ router.delete('/:id', async (req, res) => {
         .catch(error => console.warn('Provider push cleanup after account delete failed:', error instanceof Error ? error.message : error));
     }
 
+    // Stop the mailbox before deleting it: a live sync or backfill that keeps
+    // inserting while the account graph is being removed both extends the
+    // deletion and can deadlock with it. Waiting here is bounded by the IMAP
+    // logout command timeout.
+    await imapManager.disconnectAccount(id).catch(error =>
+      console.warn(`Disconnect error before delete for ${id}:`, error instanceof Error ? error.message : error)
+    );
+
+    // The message rows are the bulk of the cascade. Removing them in bounded
+    // batches keeps every transaction well under the statement timeout and
+    // makes a retry continue where the previous run stopped; the final account
+    // delete then only has the Conversation Engine graph left.
+    const purged = await purgeAccountMailRows(userId, id);
+
     const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
     if (!deleted) return res.status(404).json({ error: 'Account not found' });
 
-    // Disconnect IMAP afterward — fire-and-forget so a slow server logout
-    // doesn't block the response.
-    imapManager.disconnectAccount(id).catch(err =>
-      console.error(`Disconnect error after delete for ${id}:`, err.message)
-    );
     res.json({
       ok: true,
       removedProviderConnections: plan.connectionsToDelete.length,
       removedCalendars: deleted.calendars,
       removedAddressBooks: deleted.addressBooks,
+      removedMessages: purged,
     });
   } catch (caught) {
     const err = toAppError(caught);

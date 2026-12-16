@@ -1,0 +1,156 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { randomUUID } from 'crypto';
+import { query } from './db.js';
+import { upsertConversationCopy } from './conversationPersistence.js';
+
+/**
+ * Provider identity and parent-edge integrity on the real persistence path.
+ *
+ * `messages_provider_identity_key` is UNIQUE (account_id, provider_message_id),
+ * which is only a valid model for the native transports. Gmail over IMAP returns
+ * the same X-GM-MSGID for every folder/label copy of one message, so writing it
+ * made the second copy's whole projection transaction fail with 23505.
+ *
+ * Run against a migrated test database:
+ *   DB_HOST=127.0.0.1 DB_PORT=55432 DB_NAME=<db> DB_USER=mailflow_test DB_PASSWORD=mailflow_test \
+ *     npx vitest run src/services/conversationImapIdentity.integration.test.ts
+ */
+
+const hasPg = process.env.DB_HOST && process.env.DB_NAME;
+const describeOrSkip = hasPg ? describe : describe.skip;
+
+const userId = randomUUID();
+let uid = 0;
+
+async function createAccount(mailTransport: string, host = 'imap.gmail.com'): Promise<string> {
+  const id = randomUUID();
+  await query(
+    `INSERT INTO email_accounts(id,user_id,name,email_address,protocol,imap_host,mail_transport)
+     VALUES($1,$2,'Gmail','me@gmail.example','imap',$3,$4)`,
+    [id, userId, host, mailTransport],
+  );
+  return id;
+}
+
+async function insertCopy(accountId: string, folder: string, messageId: string): Promise<Record<string, unknown>> {
+  uid += 1;
+  return (await query(
+    `INSERT INTO messages(account_id, uid, folder, message_id, subject, from_email, to_addresses, date, snippet, is_read)
+     VALUES($1,$2,$3,$4,'Synthetic subject','sender@example.test','[{"address":"me@gmail.example"}]',NOW(),'Synthetic snippet',false)
+     RETURNING *`,
+    [accountId, uid, folder, messageId],
+  )).rows[0];
+}
+
+beforeAll(async () => {
+  if (!hasPg) return;
+  await query('INSERT INTO users(id, username, password_hash) VALUES($1,$2,$3)', [userId, `imap-identity-${userId}`, 'unused']);
+});
+
+afterAll(async () => {
+  if (!hasPg) return;
+  await query('DELETE FROM users WHERE id=$1', [userId]);
+});
+
+describeOrSkip('Gmail IMAP provider identity (PostgreSQL)', () => {
+  it('projects two folder copies that share X-GM-MSGID without a unique violation', async () => {
+    const accountId = await createAccount('imap_smtp');
+    const messageId = `<self-sent-${randomUUID()}@gmail.example>`;
+    const inbox = await insertCopy(accountId, 'INBOX', messageId);
+    const sent = await insertCopy(accountId, '[Gmail]/Sent Mail', messageId);
+
+    const provider = {
+      provider: 'gmail', isStrong: true, source: 'persisted-provider-thread',
+      providerThreadId: 'gmail-thread-1', providerMessageId: 'gmail-message-1',
+      namespace: `gmail:${accountId}:imap.gmail.com`,
+    };
+    const first = await upsertConversationCopy(inbox, { userId, identities: ['me@gmail.example'], provider });
+    // The second copy used to abort here: duplicate key value violates unique
+    // constraint "messages_provider_identity_key".
+    const second = await upsertConversationCopy(sent, { userId, identities: ['me@gmail.example'], provider });
+
+    expect(first.conversationId).toBeTruthy();
+    expect(second.conversationId).toBe(first.conversationId);
+    expect(second.logicalMessageId).toBe(first.logicalMessageId);
+    const stored = await query<{ conversation_id: string | null; logical_message_id: string | null; provider_message_id: string | null }>(
+      'SELECT conversation_id, logical_message_id, provider_message_id FROM messages WHERE account_id=$1 ORDER BY folder',
+      [accountId],
+    );
+    expect(stored.rows).toHaveLength(2);
+    for (const row of stored.rows) {
+      expect(row.conversation_id).toBe(first.conversationId);
+      expect(row.logical_message_id).toBe(first.logicalMessageId);
+      // IMAP has no per-mailbox provider identity: it stays NULL.
+      expect(row.provider_message_id).toBeNull();
+    }
+  });
+
+  it('still stores the provider identity for a native Gmail API account', async () => {
+    const accountId = await createAccount('gmail_api');
+    const copy = await insertCopy(accountId, 'INBOX', `<native-${randomUUID()}@gmail.example>`);
+
+    await upsertConversationCopy(copy, {
+      userId,
+      identities: ['me@gmail.example'],
+      provider: {
+        provider: 'gmail', isStrong: true, source: 'provider-thread-id',
+        providerThreadId: 'native-thread-1', providerMessageId: 'native-message-1',
+        namespace: `gmail:${accountId}:imap.gmail.com`,
+      },
+    });
+
+    const stored = await query<{ provider_message_id: string | null }>('SELECT provider_message_id FROM messages WHERE id=$1', [copy.id]);
+    expect(stored.rows[0].provider_message_id).toBe('native-message-1');
+  });
+
+  it('does not create a cross-conversation parent edge when the provider thread wins', async () => {
+    const accountId = await createAccount('imap_smtp', 'imap.example.test');
+    const parent = await insertCopy(accountId, 'INBOX', `<parent-${randomUUID()}@example.test>`);
+    const parentResult = await upsertConversationCopy(parent, { userId, identities: ['me@gmail.example'] });
+
+    // A provider thread that already maps to a different conversation.
+    const otherConversation = randomUUID();
+    await query(
+      `INSERT INTO conversations(id,user_id,account_id,kind,canonical_subject)
+       VALUES($1,$2,$3,'provider_thread','Other')`,
+      [otherConversation, userId, accountId],
+    );
+    await query(
+      `INSERT INTO provider_thread_mappings(user_id,account_id,provider,provider_thread_id,conversation_id)
+       VALUES($1,$2,'gmail','thread-other',$3)`,
+      [userId, accountId, otherConversation],
+    );
+
+    const replyRow = await insertCopy(accountId, 'INBOX', `<reply-${randomUUID()}@example.test>`);
+    await query('UPDATE messages SET in_reply_to=$1 WHERE id=$2', [
+      String((await query('SELECT message_id FROM messages WHERE id=$1', [parent])).rows[0].message_id),
+      replyRow.id,
+    ]);
+    const reply = await upsertConversationCopy(replyRow, {
+      userId,
+      identities: ['me@gmail.example'],
+      provider: {
+        provider: 'gmail', isStrong: true, source: 'persisted-provider-thread',
+        providerThreadId: 'thread-other', providerMessageId: 'provider-reply',
+        namespace: `gmail:${accountId}:imap.example.test`,
+      },
+    });
+
+    expect(reply.conversationId).toBe(otherConversation);
+    expect(reply.conversationId).not.toBe(parentResult.conversationId);
+    const edge = await query<{ parent_logical_message_id: string | null }>(
+      'SELECT parent_logical_message_id FROM logical_messages WHERE id=$1',
+      [reply.logicalMessageId],
+    );
+    // The RFC parent lives in another conversation: the edge is not written.
+    expect(edge.rows[0].parent_logical_message_id).toBeNull();
+    const cross = await query(
+      `SELECT 1 FROM logical_messages child
+         JOIN logical_messages parent ON parent.id = child.parent_logical_message_id
+        WHERE child.user_id=$1 AND child.account_id=$2
+          AND child.conversation_id IS DISTINCT FROM parent.conversation_id LIMIT 1`,
+      [userId, accountId],
+    );
+    expect(cross.rows).toHaveLength(0);
+  });
+});

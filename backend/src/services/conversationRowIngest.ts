@@ -137,20 +137,28 @@ async function recordReplyIngestDiagnostic(rowId: string, persisted: Record<stri
   }
 }
 
-/** Project one row in its own transaction (the original single-row path). */
-export async function persistConversationCopyForRow(rowId: string, account: ConversationAccountRow, rawMessage?: unknown): Promise<void> {
+/** Project one row in its own transaction (the original single-row path).
+ *
+ * Returns whether the row is durably projected. A missing row (deleted by a
+ * concurrent reconcile) is not a failure: there is nothing left to project.
+ * Callers that gate durable completion on it (backfill) must treat `false` as
+ * "retrieval succeeded but persistence did not" and retry later.
+ */
+export async function persistConversationCopyForRow(rowId: string, account: ConversationAccountRow, rawMessage?: unknown): Promise<boolean> {
   const raw = (rawMessage ?? {}) as RawConversationEnvelope & Record<string, unknown>;
   try {
     const persisted = await withTransaction(
       client => projectConversationRow(client, rowId, account, raw),
       { serializable: true, serializeKey: conversationSerializeKey(account.user_id, account.id) },
     );
-    if (!persisted) return;
+    if (!persisted) return true;
     await recordReplyIngestDiagnostic(rowId, persisted, account);
+    return true;
   } catch (caught) {
     const err = toAppError(caught);
     console.error('Conversation persistence error:', err.message);
     await recordConversationIngestFailure({ userId: account.user_id, accountId: account.id, messageRowId: rowId, operation: 'imap-ingest', error: err, diagnostics: { rawMessageId: raw.envelope?.messageId || raw.messageId || null } }).catch(recordErr => console.error('Conversation failure recording error:', recordErr.message));
+    return false;
   }
 }
 

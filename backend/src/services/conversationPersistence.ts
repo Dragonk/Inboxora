@@ -173,13 +173,23 @@ async function consolidateLegacyLogicalRows(client: PoolClient, hydrated: Hydrat
   }
   await client.query('UPDATE logical_messages SET message_id_collision_key = $1, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND account_id = $4', [hydrated.collisionKey, winner.id, hydrated.userId, hydrated.accountId]);
   for (const conversationId of conversationIds) await refreshConversationAggregates(client, hydrated.userId, conversationId);
-  if (conversationIds.length) await client.query(`
+  if (conversationIds.length) {
+    const mappedAccountId = hydrated.accountId;
+    if (!mappedAccountId) throw new Error('account_id is required to reassign provider thread mappings');
+    await reassignProviderThreadMappings(client, {
+      userId: hydrated.userId,
+      accountId: mappedAccountId,
+      fromConversationIds: conversationIds,
+      toConversationId: winner.conversation_id ?? null,
+    });
+    await client.query(`
     DELETE FROM conversations c
      WHERE c.user_id = $1 AND c.id = ANY($2::uuid[])
        AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
        AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
        AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
   `, [hydrated.userId, conversationIds]);
+  }
   return { ...winner, message_id_collision_key: hydrated.collisionKey };
 }
 
@@ -189,7 +199,7 @@ async function findExistingLogical(client: PoolClient, hydrated: HydratedPersist
     // instead of LIMIT 2 + JS filtering. This handles >=3 collision variants
     // correctly and allows a unique constraint/index to prevent race duplicates.
     const result = await client.query(
-      `SELECT id, conversation_id, message_id_collision_key
+      `SELECT id, conversation_id, parent_logical_message_id, message_id_collision_key
          FROM logical_messages
         WHERE user_id = $1 AND account_id = $4 AND canonical_message_id = $2 AND message_id_collision_key = $3
         ORDER BY created_at ASC
@@ -225,13 +235,13 @@ async function findExistingLogical(client: PoolClient, hydrated: HydratedPersist
   // fingerprint changed. Only the verified DB row supplies sourceLogicalId.
   if (sourceLogicalId) {
     const linked = await client.query(`
-      SELECT id, conversation_id, message_id_collision_key FROM logical_messages
+      SELECT id, conversation_id, parent_logical_message_id, message_id_collision_key FROM logical_messages
        WHERE id = $1 AND user_id = $2 AND account_id = $3
          AND canonical_message_id IS NULL
        FOR UPDATE`, [sourceLogicalId, hydrated.userId, hydrated.accountId]);
     if (linked.rows.length) return { logical: linked.rows[0], collision: false };
   }
-  const result = await client.query(`SELECT id, conversation_id, message_id_collision_key FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id IS NULL AND body_fingerprint = $2 AND header_fingerprint = $3 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, [hydrated.userId, hydrated.bodyFingerprint, hydrated.headerFingerprint, hydrated.accountId]);
+  const result = await client.query(`SELECT id, conversation_id, parent_logical_message_id, message_id_collision_key FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id IS NULL AND body_fingerprint = $2 AND header_fingerprint = $3 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, [hydrated.userId, hydrated.bodyFingerprint, hydrated.headerFingerprint, hydrated.accountId]);
   return { logical: result.rows[0] || null, collision: false };
 }
 
@@ -307,6 +317,44 @@ export function conversationSerializeKey(userId: string, accountId: string): str
   return `inboxora:conversation:${userId}:${accountId}`;
 }
 
+/**
+ * Keep `provider_thread_mappings` consistent when an automatic merge or
+ * duplicate consolidation removes a conversation.
+ *
+ * The mapping rows carry `fk_provider_mapping_conversation_account` with no
+ * ON DELETE action, so deleting a mapped conversation aborts the whole ingest
+ * transaction with a 23503 ("update or delete on table conversations violates
+ * foreign key constraint ... on table provider_thread_mappings"). A mapping is
+ * only useful while its conversation exists: follow the surviving conversation
+ * when there is one, otherwise drop the stale mapping. Manual merges already do
+ * the same in conversationOverrides.
+ */
+export async function reassignProviderThreadMappings(
+  client: PoolClient,
+  { userId, accountId, fromConversationIds, toConversationId }: {
+    userId: string;
+    accountId: string;
+    fromConversationIds: Array<string | null | undefined>;
+    toConversationId: string | null;
+  },
+): Promise<void> {
+  const ids = [...new Set(fromConversationIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (!ids.length) return;
+  if (toConversationId) {
+    await client.query(
+      `UPDATE provider_thread_mappings
+          SET conversation_id = $1, last_seen_at = NOW()
+        WHERE user_id = $2 AND account_id = $3 AND conversation_id = ANY($4::uuid[])`,
+      [toConversationId, userId, accountId, ids],
+    );
+  } else {
+    await client.query(
+      'DELETE FROM provider_thread_mappings WHERE user_id = $1 AND account_id = $2 AND conversation_id = ANY($3::uuid[])',
+      [userId, accountId, ids],
+    );
+  }
+}
+
 export async function upsertConversationCopy(copy: ConversationCopyInput, { identities = [], provider = null, userId = null }: { identities?: unknown[]; provider?: ConversationProviderRef | null; userId?: string | null } = {}): Promise<ConversationUpsertResult> {
   // P0-02: userId MUST be passed explicitly by the caller (from session context).
   // Do NOT trust copy.user_id — it is caller-controlled and could be spoofed.
@@ -322,6 +370,19 @@ export async function upsertConversationCopy(copy: ConversationCopyInput, { iden
   }, { serializable: true, serializeKey: conversationSerializeKey(effectiveUserId, accountId) });
 }
 
+/**
+ * Whether a transport has a provider-native, per-mailbox message identity.
+ *
+ * Only the native adapters do: Microsoft Graph stores Graph's immutable message
+ * id and Gmail API stores Gmail's message id (labels are membership, one row per
+ * message). Every IMAP account, including Gmail over IMAP, identifies a message
+ * by its physical (account_id, uid, folder) triple, and the same provider
+ * message id legitimately repeats across folder/label copies.
+ */
+export function hasNativeProviderIdentity(mailTransport: string | null | undefined): boolean {
+  return mailTransport === 'gmail_api' || mailTransport === 'microsoft_graph';
+}
+
 export async function _upsertConversationCopyWithClient(
   client: PoolClient,
   copy: ConversationCopyInput,
@@ -334,9 +395,22 @@ export async function _upsertConversationCopyWithClient(
       // transaction/session context explicitly rather than trusting copy.user_id.
       const effectiveUserId = userId;
       if (!effectiveUserId) throw new Error('userId is required for conversation persistence');
-      const verified = await client.query(`SELECT m.*, a.user_id, a.automated_series_mode FROM messages m JOIN email_accounts a ON a.id = m.account_id WHERE m.id = $1 AND a.user_id = $2 FOR UPDATE OF m`, [copy.id, effectiveUserId]);
+      const verified = await client.query(`SELECT m.*, a.user_id, a.mail_transport, a.automated_series_mode FROM messages m JOIN email_accounts a ON a.id = m.account_id WHERE m.id = $1 AND a.user_id = $2 FOR UPDATE OF m`, [copy.id, effectiveUserId]);
     if (verified.rows.length !== 1) throw new Error('Conversation copy not found or owner mismatch');
     const source = { ...verified.rows[0], user_id: verified.rows[0].user_id };
+    const persistedAccountId = String(verified.rows[0].account_id);
+    // `messages.provider_message_id` is a per-mailbox provider identity with a
+    // UNIQUE (account_id, provider_message_id) index. That is only true for the
+    // native transports, whose adapter stores the provider's own per-message id:
+    // Microsoft Graph (immutable id) and Gmail API (one row per message, labels
+    // are membership). On IMAP the same message legitimately exists once per
+    // folder/label copy — Gmail's X-GM-MSGID is mailbox-wide, not copy-wide — so
+    // writing it here makes the second copy of a self-sent or labelled message
+    // fail the whole projection transaction with 23505. IMAP identity is the
+    // physical (account_id, uid, folder) triple; X-GM-THRID already reaches
+    // threading through provider_thread_id, and the RFC Message-ID carries the
+    // logical identity. Migration 0193 clears values written before this gate.
+    const nativeProviderIdentity = hasNativeProviderIdentity(source.mail_transport);
     const hydrated = await hydrateLogicalMessage(source, { identities, userId: effectiveUserId });
     let requestedConversationId = null;
     const parent = await findParentLogical(client, hydrated);
@@ -371,8 +445,8 @@ export async function _upsertConversationCopyWithClient(
       logical = insert.rows[0] || null;
       if (!logical) {
         const winner = hydrated.canonicalMessageId
-          ? await client.query(`SELECT id, conversation_id FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id = $2 AND message_id_collision_key = $3 FOR UPDATE`, [hydrated.userId, hydrated.canonicalMessageId, hydrated.collisionKey, hydrated.accountId])
-          : await client.query(`SELECT id, conversation_id FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id IS NULL AND body_fingerprint = $2 AND header_fingerprint = $3 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, [hydrated.userId, hydrated.bodyFingerprint, hydrated.headerFingerprint, hydrated.accountId]);
+          ? await client.query(`SELECT id, conversation_id, parent_logical_message_id FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id = $2 AND message_id_collision_key = $3 FOR UPDATE`, [hydrated.userId, hydrated.canonicalMessageId, hydrated.collisionKey, hydrated.accountId])
+          : await client.query(`SELECT id, conversation_id, parent_logical_message_id FROM logical_messages WHERE user_id = $1 AND account_id = $4 AND canonical_message_id IS NULL AND body_fingerprint = $2 AND header_fingerprint = $3 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, [hydrated.userId, hydrated.bodyFingerprint, hydrated.headerFingerprint, hydrated.accountId]);
         logical = winner.rows[0] || null;
       }
       if (!logical) throw new Error('Logical message insert raced without a recoverable winner');
@@ -433,8 +507,27 @@ export async function _upsertConversationCopyWithClient(
     if (requestedConversationId) conversationId = requestedConversationId;
     if (!conversationId) conversationId = (await client.query(`INSERT INTO conversations (user_id, account_id, kind, subject_snapshot, canonical_subject, first_message_at, last_message_at, logical_message_count, copy_count, unread_count, threading_confidence) VALUES ($1,$2,$3,$4,$5,$6,$6,0,0,0,$7) RETURNING id`, [hydrated.userId, hydrated.accountId, decision.kind, source.subject || null, hydrated.canonicalSubject, hydrated.messageDate, decision.confidence])).rows[0].id;
     const conversationChanged = previousConversationId !== conversationId;
-    await client.query(`UPDATE logical_messages SET conversation_id = $1, parent_logical_message_id = CASE WHEN $4::boolean THEN $2 ELSE COALESCE(parent_logical_message_id, $2) END, updated_at = NOW() WHERE id = $3 AND account_id = $5`, [conversationId, parent?.id || null, logical.id, repairExisting, hydrated.accountId]);
-    const attached = await client.query(`UPDATE messages SET logical_message_id = $1, conversation_id = $2, conversation_user_id = $3, canonical_message_id = $4, provider_message_id = COALESCE($5, provider_message_id), provider_thread_id = COALESCE($6, provider_thread_id), provider_namespace = COALESCE($7, provider_namespace), thread_id = CASE WHEN $7 LIKE 'gmail:%' AND $6 IS NOT NULL THEN 'gmail:' || $6 ELSE thread_id END, threading_reason = $8, threading_confidence = $9, threading_algorithm_version = 'conversation-v2', row_version = row_version + 1 WHERE id = $10 RETURNING id`, [logical.id, conversationId, hydrated.userId, hydrated.canonicalMessageId, provider?.providerMessageId || null, provider?.providerThreadId || null, provider?.namespace || provider?.provider || null, decision.reason, decision.confidence, source.id]);
+    // A parent edge is only valid inside one conversation (the CE invariant is
+    // asserted by the delayed reconcile and the rebuild dry-run). Linking a
+    // message to an RFC parent that already lives in another conversation used
+    // to write a cross-conversation edge, which then made every later delayed
+    // reconcile of that account throw and lose its ingest transaction. Keep a
+    // still-valid existing edge, clear one that now crosses, and only store the
+    // discovered parent when it belongs to the final conversation.
+    let parentToStore: string | null = logical.parent_logical_message_id ?? null;
+    if (parentToStore) {
+      const existingParent = await client.query<{ conversation_id: string | null }>(
+        'SELECT conversation_id FROM logical_messages WHERE id = $1 AND user_id = $2 AND account_id = $3',
+        [parentToStore, hydrated.userId, hydrated.accountId],
+      );
+      const existingConversation = existingParent.rows[0]?.conversation_id ?? null;
+      if (!existingParent.rows.length || (existingConversation !== null && existingConversation !== conversationId)) parentToStore = null;
+    }
+    if (!parentToStore && parent && !parent.ambiguous && (parent.conversation_id == null || parent.conversation_id === conversationId)) {
+      parentToStore = parent.id;
+    }
+    await client.query(`UPDATE logical_messages SET conversation_id = $1, parent_logical_message_id = $2, updated_at = NOW() WHERE id = $3 AND account_id = $4`, [conversationId, parentToStore, logical.id, hydrated.accountId]);
+    const attached = await client.query(`UPDATE messages SET logical_message_id = $1, conversation_id = $2, conversation_user_id = $3, canonical_message_id = $4, provider_message_id = CASE WHEN $11::boolean THEN COALESCE($5, provider_message_id) ELSE NULL END, provider_thread_id = COALESCE($6, provider_thread_id), provider_namespace = COALESCE($7, provider_namespace), thread_id = CASE WHEN $7 LIKE 'gmail:%' AND $6 IS NOT NULL THEN 'gmail:' || $6 ELSE thread_id END, threading_reason = $8, threading_confidence = $9, threading_algorithm_version = 'conversation-v2', row_version = row_version + 1 WHERE id = $10 RETURNING id`, [logical.id, conversationId, hydrated.userId, hydrated.canonicalMessageId, provider?.providerMessageId || null, provider?.providerThreadId || null, provider?.namespace || provider?.provider || null, decision.reason, decision.confidence, source.id, nativeProviderIdentity]);
     if (attached.rowCount !== 1) throw new Error('Conversation copy attachment failed');
     if (conversationChanged) {
       // A LogicalMessage represents all physical copies of one RFC message. When
@@ -442,13 +535,21 @@ export async function _upsertConversationCopyWithClient(
       // leaving sibling account/folder copies attached to the stale container.
       await client.query('UPDATE messages SET conversation_id = $1, conversation_user_id = $2 WHERE logical_message_id = $3 AND conversation_user_id = $2 AND account_id = $4', [conversationId, hydrated.userId, logical.id, hydrated.accountId]);
       if (previousConversationId) await refreshConversationAggregates(client, hydrated.userId, previousConversationId);
-      if (previousConversationId) await client.query(`
+      if (previousConversationId) {
+        await reassignProviderThreadMappings(client, {
+          userId: hydrated.userId,
+          accountId: persistedAccountId,
+          fromConversationIds: [previousConversationId],
+          toConversationId: conversationId,
+        });
+        await client.query(`
         DELETE FROM conversations c
          WHERE c.user_id = $1 AND c.id = $2
            AND NOT EXISTS (SELECT 1 FROM logical_messages lm WHERE lm.conversation_id = c.id)
            AND NOT EXISTS (SELECT 1 FROM conversation_aliases ca WHERE ca.alias_conversation_id = c.id OR ca.canonical_conversation_id = c.id)
            AND NOT EXISTS (SELECT 1 FROM conversation_overrides co WHERE co.conversation_id = c.id)
       `, [hydrated.userId, previousConversationId]);
+      }
     }
     if ((provider?.isStrong || provider?.source === 'outlook-conversation-index-root') && provider?.providerThreadId) await client.query(`INSERT INTO provider_thread_mappings (user_id, account_id, provider, provider_thread_id, conversation_id, last_seen_at, diagnostics) VALUES ($1,$2,$3,$4,$5,NOW(),$6::jsonb) ON CONFLICT (user_id, account_id, provider, provider_thread_id) DO UPDATE SET conversation_id = EXCLUDED.conversation_id, last_seen_at = NOW(), diagnostics = EXCLUDED.diagnostics`, [hydrated.userId, hydrated.accountId, provider.provider, provider.providerThreadId, conversationId, JSON.stringify(provider.diagnostics || {})]);
     const unresolved = [...new Set([...normalizeMessageIdList(hydrated.rawInReplyTo), ...normalizeMessageIdList(hydrated.rawReferences)])].filter(id => id !== hydrated.canonicalMessageId);
@@ -539,7 +640,7 @@ export async function _upsertConversationCopyWithClient(
           const hasForceExclude = convMap.has('force-exclude') || msgMap.has('force-exclude');
           const hasForceInclude = convMap.has('force-include') || msgMap.has('force-include');
           const hasSplit = convMap.has('manual-split') || msgMap.has('manual-split');
-          const hasLock = convMap.has('lock-conversation') || convMap.has('lock-conversation');
+          const hasLock = convMap.has('lock-conversation') || msgMap.has('lock-conversation');
           if (node.manually_locked || hasForceExclude || hasForceInclude || hasSplit || hasLock) blockedMove = true;
         }
 
@@ -559,6 +660,12 @@ export async function _upsertConversationCopyWithClient(
 
         const oldConvsArr = [...validOldConvIds];
         if (oldConvsArr.length > 0) {
+          await reassignProviderThreadMappings(client, {
+            userId: hydrated.userId,
+            accountId: persistedAccountId,
+            fromConversationIds: oldConvsArr,
+            toConversationId: conversationId,
+          });
           await client.query(`
             DELETE FROM conversations c
              WHERE c.user_id = $1
@@ -569,8 +676,25 @@ export async function _upsertConversationCopyWithClient(
           `, [hydrated.userId, oldConvsArr]);
         }
 
-        const crossEdge = await client.query(`SELECT 1 FROM logical_messages child JOIN logical_messages parent ON parent.id = child.parent_logical_message_id WHERE child.user_id = $1 AND child.account_id = $2 AND child.conversation_id IS DISTINCT FROM parent.conversation_id LIMIT 1`, [hydrated.userId, hydrated.accountId]);
-        if (crossEdge.rows.length) throw new Error('delayed parent reconcile left a cross-conversation parent edge');
+        // Moving a subtree can expose an edge that already crossed conversations
+        // before this reconcile (written by an older build): the child is moved
+        // but its parent stays behind, or the reverse. That is invalid CE state,
+        // not a reason to discard the ingest transaction (which used to make the
+        // whole account un-ingestable once one edge existed). Repair the edge by
+        // detaching the child; the rebuild re-derives threading from headers.
+        const crossEdges = await client.query<{ id: string }>(`SELECT child.id
+            FROM logical_messages child
+            JOIN logical_messages parent ON parent.id = child.parent_logical_message_id
+           WHERE child.user_id = $1 AND child.account_id = $2
+             AND (child.id = ANY($3::uuid[]) OR parent.id = ANY($3::uuid[]))
+             AND child.conversation_id IS DISTINCT FROM parent.conversation_id`, [hydrated.userId, hydrated.accountId, nodesToMove]);
+        if (crossEdges.rows.length) {
+          await client.query(
+            'UPDATE logical_messages SET parent_logical_message_id = NULL, updated_at = NOW() WHERE id = ANY($1::uuid[])',
+            [crossEdges.rows.map(row => row.id)],
+          );
+          console.warn(`Conversation reconcile detached ${crossEdges.rows.length} cross-conversation parent edge(s) for account ${hydrated.accountId}`);
+        }
       }
     }
     if (parent?.ambiguous) await client.query(`INSERT INTO conversation_evidence (user_id, account_id, conversation_id, logical_message_id, evidence_type, evidence_value_hash, weight, details) VALUES ($1,$2,$3,$4,'ambiguous-parent',$5,0,$6::jsonb) ON CONFLICT DO NOTHING`, [hydrated.userId, hydrated.accountId, conversationId, logical.id, createHash('sha256').update(String(parent.canonical_message_id)).digest('hex'), JSON.stringify({ canonical_message_id: parent.canonical_message_id, relation_type: parent.relationType })]);

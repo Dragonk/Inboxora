@@ -42,6 +42,7 @@ import { pushGmailMessageFlag, recoverGmailMessageFlag, resumeGmailMessageFlag }
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { persistConversationCopyForRow } from './conversationRowIngest.js';
+import { hasUnresolvedConversationIngestFailures } from './conversationIngestFailures.js';
 import { providerFetchQuery, providerCapabilitiesFromClient } from './providerThreadAdapter.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { persistInboundCalendarInvitation } from './inboundCalendarInvitationPersistence.js';
@@ -3876,7 +3877,24 @@ export class ImapManager {
           'SELECT COALESCE(MAX(uid), 0) as max_uid FROM messages WHERE account_id = $1 AND folder = $2',
           [account.id, folder]
         );
-        const maxKnownUid = Number(max_uid);
+        let maxKnownUid = Number(max_uid);
+        // A UID is always smaller than the mailbox's UIDNEXT (RFC 9051), so a
+        // stored UID at or above it cannot belong to the current UIDVALIDITY
+        // epoch. This happens when the epoch changed while folders.uid_validity
+        // was unknown (the purge above requires a stored validity to compare),
+        // and it is poison: the watermark then sits above every new message, so
+        // the new-mail phase and the staleness probe both skip real arrivals
+        // forever. Trust the server's invariant, not the watermark, and re-walk
+        // the folder from the current epoch.
+        if (mailboxUidNext != null && maxKnownUid >= mailboxUidNext) {
+          console.warn(`Stale UID epoch for ${logAccount(account)}/${folder}: local max UID ${maxKnownUid} ≥ server UIDNEXT ${mailboxUidNext}. Purging and re-syncing.`);
+          const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
+          await query('UPDATE folders SET highest_modseq = NULL WHERE account_id = $1 AND path = $2', [account.id, folder]);
+          storedModseq = null;
+          uidValidityChanged = true;
+          maxKnownUid = 0;
+          await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
+        }
 
         const manager = this;
         let newMessages: IngestUnreadMessage[] = [];
@@ -4304,8 +4322,8 @@ export class ImapManager {
       // backfill is only needed for historical gaps and first-time population.
       // A false skip is self-correcting: the next reconnect or explicit sync will
       // re-evaluate, and syncMessages independently checks UIDVALIDITY changes.
-      const folderMeta = await query<{ uid_validity?: number | string | null; total_count?: number | string | null }>(
-        'SELECT uid_validity, total_count FROM folders WHERE account_id = $1 AND path = $2',
+      const folderMeta = await query<{ uid_validity?: number | string | null; total_count?: number | string | null; uid_next?: number | string | null }>(
+        'SELECT uid_validity, total_count, uid_next FROM folders WHERE account_id = $1 AND path = $2',
         [account.id, folder]
       );
       const meta = folderMeta.rows[0];
@@ -4323,25 +4341,48 @@ export class ImapManager {
           [account.id, backfillCompleteKey(folder, observedValidity)]
         );
       };
+      // A completion marker claims the folder is durably indexed, but a message
+      // row and its conversation projection are separate transactions: rows can
+      // exist while their projection failed and was recorded in
+      // conversation_ingest_failures. Never claim completion over those; the
+      // retry worker resolves them and a later backfill re-checks.
+      const completeIfProjected = async (): Promise<'complete' | 'failed'> => {
+        if (await hasUnresolvedConversationIngestFailures(account.id, folder)) {
+          console.warn(`Backfill for ${logAccount(account)}/${folder} has unresolved conversation projections; completion not recorded`);
+          return 'failed';
+        }
+        await markComplete();
+        return 'complete';
+      };
       if (observedValidity) {
         const marker = await query(
           'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND completed_at IS NOT NULL',
           [account.id, backfillCompleteKey(folder, observedValidity)]
         );
         if (marker.rows.length) {
-          logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
-          return 'complete';
+          // A marker written before a projection failure existed must not hide
+          // that failure forever: only trust it while nothing is unresolved.
+          if (!(await hasUnresolvedConversationIngestFailures(account.id, folder))) {
+            logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
+            return 'complete';
+          }
+          console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: unresolved conversation projections remain`);
         }
       }
       if (meta?.uid_validity && Number(meta.total_count) > 0) {
         const countRow = await query(
-          'SELECT COUNT(*) AS n FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
+          'SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
           [account.id, folder]
         );
-        if (Number(countRow.rows[0].n) >= Number(meta.total_count)) {
+        // The cached UIDNEXT is a server invariant: a stored UID at or above it
+        // proves the local rows belong to an older UIDVALIDITY epoch. Never let
+        // the count shortcut hide that; proceed to the connection, which purges
+        // the stale epoch before diffing.
+        const cachedUidNext = meta.uid_next != null ? Number(meta.uid_next) : null;
+        const staleEpoch = cachedUidNext != null && Number(countRow.rows[0].max_uid) >= cachedUidNext;
+        if (!staleEpoch && Number(countRow.rows[0].n) >= Number(meta.total_count)) {
           logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — DB pre-check: ${countRow.rows[0].n} msgs ≥ cached total ${meta.total_count}`);
-          await markComplete();
-          return 'complete';
+          return completeIfProjected();
         }
       }
 
@@ -4352,12 +4393,14 @@ export class ImapManager {
       // UID SEARCH ALL is a single lightweight command that returns a flat list of
       // integers — no message data transferred, even for 50 000-message mailboxes.
       let serverUids;
+      let observedUidNext: number | null = null;
       {
         const bf = getBfClient();
         if (!bf) throw new Error('IMAP backfill client is not connected');
         const lock = await bf.getMailboxLock(folder);
         try {
           const totalExists = openMailbox(bf)?.exists || 0;
+          observedUidNext = openMailbox(bf)?.uidNext != null ? Number(openMailbox(bf)?.uidNext) : null;
           if (totalExists === 0) {
             logger.debug(`Backfill ${logAccount(account)}: mailbox empty`);
             observedValidity = openMailbox(bf)?.uidValidity ? Number(openMailbox(bf)?.uidValidity) : observedValidity;
@@ -4365,8 +4408,7 @@ export class ImapManager {
               'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
               [account.id, folder]
             );
-            await markComplete();
-            return 'complete';
+            return completeIfProjected();
           }
           serverUids = await searchUids(bf, { all: true });
 
@@ -4410,8 +4452,20 @@ export class ImapManager {
         'SELECT COUNT(*) as count, COALESCE(MAX(uid), 0) as max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
         [account.id, folder]
       );
-      const dbCount = parseInt(dbSummaryResult.rows[0].count);
-      const maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
+      let dbCount = parseInt(dbSummaryResult.rows[0].count);
+      let maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
+      // IMAP guarantees every UID is below UIDNEXT. A stored UID at or above it
+      // belongs to a previous UIDVALIDITY epoch (the stored validity may have
+      // been unknown when it changed), and the max-UID early exit below would
+      // then declare the folder complete forever while real messages are
+      // missing. Purge the stale epoch and diff again.
+      if (observedUidNext != null && maxDbUid >= observedUidNext) {
+        console.warn(`Backfill: stale UID epoch for ${logAccount(account)}/${folder} (local max UID ${maxDbUid} ≥ server UIDNEXT ${observedUidNext}). Purging stale messages.`);
+        const purged = await query('DELETE FROM messages WHERE account_id = $1 AND folder = $2', [account.id, folder]);
+        await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
+        dbCount = 0;
+        maxDbUid = 0;
+      }
       // serverUids from UID SEARCH ALL are in ascending order per IMAP RFC 3501
       const maxServerUid = serverUids.length > 0 ? serverUids[serverUids.length - 1] : 0;
 
@@ -4421,8 +4475,7 @@ export class ImapManager {
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
       if (maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
-        await markComplete();
-        return 'complete';
+        return completeIfProjected();
       }
 
       // Step 2 — load UIDs we already have so we can diff precisely.
@@ -4453,8 +4506,7 @@ export class ImapManager {
            WHERE account_id = $1 AND path = $2`,
           [account.id, folder]
         );
-        await markComplete();
-        return 'complete';
+        return completeIfProjected();
       }
 
       console.log(`Backfill ${logAccount(account)}: ${missingUids.length} missing of ${serverTotal} (${dbCount} already in DB)`);
@@ -4530,7 +4582,8 @@ export class ImapManager {
                 continue;
               }
               backfilledRows++;
-              await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+              const projected = await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+              if (!projected) hadMessageErrors = true;
               await persistInboundCalendarInvitationFromMessage({ client: bfClient, message: outcome.prepared.msg, messageId: row.id })
                 .catch(error => console.warn('Inbound calendar invitation persistence failed: ' + error.message));
               // Tag only: backfill classifies a whole mailbox at once, so the
@@ -4602,8 +4655,7 @@ export class ImapManager {
       // on gtd_enabled + changedCount>0 only.
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
       if (hadMessageErrors) return 'failed';
-      await markComplete();
-      return 'complete';
+      return completeIfProjected();
     } catch (caught) {
       const err = toAppError(caught);
       console.error(`Backfill failed for ${logAccount(account)}/${folder}:`, err.message);
