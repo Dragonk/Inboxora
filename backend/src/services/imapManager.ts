@@ -3347,7 +3347,7 @@ export class ImapManager {
             const retryTimer = this._folderRecoveryTimers.get(key);
             if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
           } else {
-            this._scheduleFolderRecoveryRetry(account, folder, pending ?? null);
+            this._scheduleFolderRecoveryRetry(account, folder, pending);
           }
         }
         return result;
@@ -3364,22 +3364,24 @@ export class ImapManager {
    * the latest recheck token. The attempt counter is per folder and resets on a
    * run without a pending token; the delay doubles up to 30 minutes.
    */
-  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string, token: string | null): void {
+  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string, token: string | null | undefined): void {
     const key = `${account.id}:${folder}`;
     // One pending retry per folder: a later queue request must not shorten or
     // extend the bound through a second timer.
     if (this._folderRecoveryTimers.has(key)) return;
     const previous = this._folderRecoveryRetries.get(key);
-    // A new recheck token is a new requirement and gets a fresh budget. The
-    // same token (or an unknown read, null) keeps the existing one, so an
+    // `undefined` means the read failed: keep the last known token and budget
+    // instead of resetting them. A new recheck token is a new requirement and
+    // gets a fresh budget; the same token keeps the existing one, so an
     // overlapping wrapper cannot restart the chain after exhaustion.
-    const attempt = (previous && previous.token === token ? previous.attempt : 0) + 1;
+    const effectiveToken = token === undefined ? (previous?.token ?? null) : token;
+    const attempt = (previous && previous.token === effectiveToken ? previous.attempt : 0) + 1;
     if (attempt > 6) {
-      this._folderRecoveryRetries.set(key, { token, attempt });
+      this._folderRecoveryRetries.set(key, { token: effectiveToken, attempt });
       console.warn(`Folder recovery retries exhausted for ${logAccount(account)}/${folder}`);
       return;
     }
-    this._folderRecoveryRetries.set(key, { token, attempt });
+    this._folderRecoveryRetries.set(key, { token: effectiveToken, attempt });
     const delay = Math.min(60_000 * 2 ** (attempt - 1), 30 * 60_000);
     const timer = setTimeout(() => {
       this._folderRecoveryTimers.delete(key);

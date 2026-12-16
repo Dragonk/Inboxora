@@ -2882,6 +2882,11 @@ describe('account removal quiescence', () => {
       m._scheduleFolderRecoveryRetry(account, 'INBOX', 't1');
       // Exhausted for this token: an overlapping wrapper cannot restart it.
       expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(false);
+      // A failed read is unknown: it keeps the last token and its budget.
+      m._scheduleFolderRecoveryRetry(account, 'INBOX', undefined);
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(false);
+      m._scheduleFolderRecoveryRetry(account, 'INBOX', 't1');
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(false);
       // A new observation carries a new token and a fresh budget.
       m._scheduleFolderRecoveryRetry(account, 'INBOX', 't2');
       expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
