@@ -4687,10 +4687,6 @@ export class ImapManager {
       // can't see rows backfill already wrote (before==after). See emitSectionsChanged.
       let backfilledRows = 0;
       let hadMessageErrors = false;
-      // Every UID the server actually returned in a FETCH. A requested UID may
-      // be omitted (expunged concurrently, or a partial answer), and advancing
-      // by the requested batch size would then silently drop it.
-      const fetchedUids = new Set<number>();
       // Requested UIDs that FETCH omitted but a follow-up search still lists.
       const unfetchedStillPresent = new Set<number>();
 
@@ -4736,16 +4732,20 @@ export class ImapManager {
             // one transaction (SAVEPOINT per message), then run the per-message follow-ups
             // after it commits. Conversation projection opens its own transaction.
             const fetched: RawMessageInput[] = [];
+            // Per attempt: a failed FETCH is retried as the same batch, and a
+            // later attempt's answer says nothing about the UIDs the failed one
+            // returned.
+            const attemptFetchedUids = new Set<number>();
             for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) {
               fetched.push(msg);
-              if (msg.uid != null) fetchedUids.add(Number(msg.uid));
+              if (msg.uid != null) attemptFetchedUids.add(Number(msg.uid));
             }
             // A requested UID that FETCH never returned is not proof of an
             // expunge. Ask the server once, under this same lock, for exactly
             // those UIDs: only the ones it no longer lists are gone; a
             // still-present UID defers completion instead of clearing the
             // recheck over a gap.
-            const unfetched = batch.filter(uid => !fetchedUids.has(Number(uid)));
+            const unfetched = batch.filter(uid => !attemptFetchedUids.has(Number(uid)));
             if (unfetched.length) {
               try {
                 const still = await searchUids(bf, { uid: unfetched.join(',') });

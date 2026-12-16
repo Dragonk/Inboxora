@@ -4122,6 +4122,62 @@ describe('IMAP synchronization persistence outcomes', () => {
       String(sql).includes('INSERT INTO account_maintenance_state')
       && JSON.stringify(params ?? []).includes('backfill_complete'))).toBe(false);
   });
+
+  it('re-checks a UID from a failed FETCH attempt when the retry omits it', async () => {
+    vi.useFakeTimers();
+    try {
+      getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: true });
+      resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+      decrypt.mockReturnValue('test-password');
+      query.mockImplementation(async sql => {
+        if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+        if (sql.includes('COUNT(*) as count')) return { rows: [{ count: '0', max_uid: 0 }] };
+        if (sql.startsWith('SELECT uid FROM messages')) return { rows: [] };
+        return { rows: [] };
+      });
+      parseMessage.mockResolvedValue({
+        deliveryAddresses: [], attributes: { emailId: null, threadId: null },
+        senderName: 'External', senderEmail: 'them@example.com',
+        uid: 2, messageId: '<retry-2@example.test>', subject: 'Retry', fromName: 'External', fromEmail: 'them@example.com',
+        to: [], cc: [], replyTo: [], inReplyTo: null, references: null, date: new Date('2026-01-01T00:00:00Z'),
+        snippet: 'hi', isRead: true, isStarred: false, hasAttachments: false, flags: ['\\Seen'], isBulk: false, parsedHeaders: {},
+      });
+      let attempts = 0;
+      const search = vi.fn()
+        .mockResolvedValueOnce([1, 2]) // UID SEARCH ALL
+        .mockResolvedValue([1]);       // follow-up: UID 1 still exists
+      const client = mockImapClient(Object.assign(new EventEmitter(), {
+        connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
+        getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+        mailbox: { path: 'INBOX', exists: 2, uidValidity: 1, uidNext: 3 },
+        search, capabilities: new Set<string>(),
+        fetch: vi.fn(async function* () {
+          attempts++;
+          if (attempts === 1) {
+            // The first attempt returns UID 1 and then dies; the page is not persisted.
+            yield { uid: 1 };
+            throw new Error('connection reset');
+          }
+          yield { uid: 2 };
+        }),
+      }));
+      ImapFlow.mockImplementation(function () { return client; });
+
+      const running = manager.backfillMessages(acct);
+      // The retry delay timer is created only after the failed attempt's
+      // cleanup, so advance in steps until the run settles (virtual time).
+      let settled = false;
+      void running.finally(() => { settled = true; });
+      for (let step = 0; step < 60 && !settled; step++) await vi.advanceTimersByTimeAsync(1000);
+      await expect(running).resolves.toBe('failed');
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      // UID 1 came from the failed attempt, not the successful retry: it must
+      // still be re-checked and block completion while the server has it.
+      expect(search).toHaveBeenLastCalledWith({ uid: '1' }, { uid: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('IMAP server-side search folder planning', () => {
