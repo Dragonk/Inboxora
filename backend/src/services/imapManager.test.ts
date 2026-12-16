@@ -2815,11 +2815,63 @@ describe('account removal quiescence', () => {
     }
   });
 
-  it('names the folders with in-flight work for a timed-out drain', () => {    const m = makeManager();
+  it('names the folders with in-flight work for a timed-out drain', () => {
+    const m = makeManager();
     m.onDemandSyncing.add('a1:INBOX');
     m.backfillRunning.add('a1:[Gmail]/All Mail');
     m.backfillRunning.add('a2:INBOX');
     expect(m.activeRecoveryFolders('a1').sort()).toEqual(['INBOX', '[Gmail]/All Mail'].sort());
+  });
+
+  it('keeps one pending retry per folder for overlapping recovery requests', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      const runs: string[] = [];
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
+        runs.push('run');
+        return 'failed';
+      });
+      query.mockReset();
+      query.mockImplementation(async sql => ({
+        rows: String(sql).includes("details->>'token'") ? [{ token: 't1' }] : [],
+      }));
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runs).toEqual(['run']);
+      // A second request while the retry is pending must not arm a second timer.
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runs).toEqual(['run', 'run']);
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(runs).toEqual(['run', 'run', 'run']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps retrying when the recheck read fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      const runs: string[] = [];
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
+        runs.push('run');
+        return 'failed';
+      });
+      query.mockReset();
+      query.mockRejectedValue(new Error('database unavailable'));
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runs).toEqual(['run']);
+      // Unknown is not "clear": the bounded retry is scheduled.
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(runs).toEqual(['run', 'run']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

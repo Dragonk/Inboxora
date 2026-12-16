@@ -2302,7 +2302,8 @@ export class ImapManager {
   declare _pendingInboxSync: Set<string>;
   declare _pendingMoveUids: Map<string, number>;
   declare _queuedFolderBackfills: Set<string>;
-  declare _folderRecoveryRetries: Map<string, number>;  declare _pollOnlyAccounts: Set<string>;
+  declare _folderRecoveryRetries: Map<string, number>;
+  declare _folderRecoveryTimers: Map<string, ReturnType<typeof setTimeout>>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
   declare _snoozeWakeupRunning: boolean;
@@ -2388,6 +2389,7 @@ export class ImapManager {
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
     this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
     this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> bounded retry attempt
+    this._folderRecoveryTimers = new Map(); // `${accountId}:${folder}` -> the one pending retry timer
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
     this._pendingFlagSync = new Set(); // accountId — flag sync was skipped because a full sync was running; drain after sync
@@ -3330,11 +3332,23 @@ export class ImapManager {
         if (force) {
           // Any remaining token means this run did not cover the latest
           // requirement (a newer observation, or a still-running backfill).
-          // Retry with backoff, deduplicated per folder and bounded, instead of
-          // waiting for a reconnect.
-          const pending = await readUidEpochRecheck(account.id, folder).catch(() => null);
-          if (pending) this._scheduleFolderRecoveryRetry(account, folder);
-          else this._folderRecoveryRetries.delete(key);
+          // A failed read is unknown, not "no token": retrying is bounded, so
+          // treat it like a pending one. Retry with backoff, deduplicated per
+          // folder, instead of waiting for a reconnect.
+          let pending: string | null | undefined;
+          try {
+            pending = await readUidEpochRecheck(account.id, folder);
+          } catch (caught) {
+            pending = undefined;
+            console.warn(`Could not read the recovery recheck for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
+          }
+          if (pending === null) {
+            this._folderRecoveryRetries.delete(key);
+            const retryTimer = this._folderRecoveryTimers.get(key);
+            if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
+          } else {
+            this._scheduleFolderRecoveryRetry(account, folder);
+          }
         }
         return result;
       } catch (caught) {
@@ -3352,6 +3366,9 @@ export class ImapManager {
    */
   _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string): void {
     const key = `${account.id}:${folder}`;
+    // One pending retry per folder: a later queue request must not shorten or
+    // extend the bound through a second timer.
+    if (this._folderRecoveryTimers.has(key)) return;
     const attempt = (this._folderRecoveryRetries.get(key) ?? 0) + 1;
     if (attempt > 6) {
       this._folderRecoveryRetries.delete(key);
@@ -3360,8 +3377,14 @@ export class ImapManager {
     }
     this._folderRecoveryRetries.set(key, attempt);
     const delay = Math.min(60_000 * 2 ** (attempt - 1), 30 * 60_000);
-    const timer = setTimeout(() => this._queueFolderBackfill(account, folder, { force: true }), delay);
+    const timer = setTimeout(() => {
+      this._folderRecoveryTimers.delete(key);
+      // Resolved or exhausted since this timer was armed: it is stale.
+      if (!this._folderRecoveryRetries.has(key)) return;
+      this._queueFolderBackfill(account, folder, { force: true });
+    }, delay);
     timer.unref?.();
+    this._folderRecoveryTimers.set(key, timer);
   }
 
   // Extracted sync tick — runs on every interval tick for an account.
