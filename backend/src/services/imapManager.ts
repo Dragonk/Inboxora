@@ -2303,7 +2303,8 @@ export class ImapManager {
   declare _pendingMoveUids: Map<string, number>;
   declare _queuedFolderBackfills: Set<string>;
   declare _folderRecoveryRetries: Map<string, { token: string | null; attempt: number }>;
-  declare _folderRecoveryTimers: Map<string, ReturnType<typeof setTimeout>>;  declare _pollOnlyAccounts: Set<string>;
+  declare _folderRecoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
+  declare _folderRecoveryGeneration: Map<string, number>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
   declare _snoozeWakeupRunning: boolean;
@@ -2390,6 +2391,7 @@ export class ImapManager {
     this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
     this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> { token, bounded retry attempt }
     this._folderRecoveryTimers = new Map(); // `${accountId}:${folder}` -> the one pending retry timer
+    this._folderRecoveryGeneration = new Map(); // `${accountId}:${folder}` -> advances when a newer requirement or retry appears
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
     this._pendingFlagSync = new Set(); // accountId — flag sync was skipped because a full sync was running; drain after sync
@@ -3335,6 +3337,11 @@ export class ImapManager {
           // A failed read is unknown, not "no token": retrying is bounded, so
           // treat it like a pending one. Retry with backoff, deduplicated per
           // folder, instead of waiting for a reconnect.
+          //
+          // The read can be delayed behind a newer token and retry; remember
+          // the recovery generation so an older `null` answer cannot clear the
+          // newer wrapper's retry.
+          const recoveryGeneration = this._folderRecoveryGeneration.get(key) ?? 0;
           let pending: string | null | undefined;
           try {
             pending = await readUidEpochRecheck(account.id, folder);
@@ -3343,9 +3350,11 @@ export class ImapManager {
             console.warn(`Could not read the recovery recheck for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
           }
           if (pending === null) {
-            this._folderRecoveryRetries.delete(key);
-            const retryTimer = this._folderRecoveryTimers.get(key);
-            if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
+            if ((this._folderRecoveryGeneration.get(key) ?? 0) === recoveryGeneration) {
+              this._folderRecoveryRetries.delete(key);
+              const retryTimer = this._folderRecoveryTimers.get(key);
+              if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
+            }
           } else {
             this._scheduleFolderRecoveryRetry(account, folder, pending);
           }
@@ -3364,8 +3373,21 @@ export class ImapManager {
    * the latest recheck token. The attempt counter is per folder and resets on a
    * run without a pending token; the delay doubles up to 30 minutes.
    */
+  /** Advance the per-folder recovery generation so older read results become stale. */
+  _bumpFolderRecoveryGeneration(key: string): void {
+    this._folderRecoveryGeneration.set(key, (this._folderRecoveryGeneration.get(key) ?? 0) + 1);
+  }
+
+  /**
+   * Bounded, deduplicated retry for a forced folder recovery that did not clear
+   * the latest recheck token. The attempt counter is tied to the token and the
+   * delay doubles up to 30 minutes.
+   */
   _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string, token: string | null | undefined): void {
     const key = `${account.id}:${folder}`;
+    // A newer requirement or retry decision invalidates an older wrapper's
+    // pending read result.
+    this._bumpFolderRecoveryGeneration(key);
     // One pending retry per folder: a later queue request must not shorten or
     // extend the bound through a second timer.
     if (this._folderRecoveryTimers.has(key)) return;
@@ -4194,6 +4216,7 @@ export class ImapManager {
           // reconcile may remove the stale rows before it runs. Until a run has
           // compared the server UID set, completion stays blocked.
           await requireUidEpochRecheck(account.id, folder);
+          this._bumpFolderRecoveryGeneration(`${account.id}:${folder}`);
           this._queueFolderBackfill(account, folder, { once: true, force: true });
         }
 

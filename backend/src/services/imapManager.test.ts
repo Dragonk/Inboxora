@@ -1342,7 +1342,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     });
 
     const queueBackfill = vi.fn();
-    await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined, _queueFolderBackfill: queueBackfill }, account, client, 'INBOX', 50, false, true);
+    await ImapManager.prototype.syncMessages.call({ pluginFacade: undefined, _queueFolderBackfill: queueBackfill, _bumpFolderRecoveryGeneration: vi.fn() }, account, client, 'INBOX', 50, false, true);
 
     // Nothing is deleted: a folder-wide purge would also remove a concurrent
     // arrival and cascade its pending flag intents away.
@@ -2893,6 +2893,37 @@ describe('account removal quiescence', () => {
     } finally {
       const timer = m._folderRecoveryTimers.get('a1:INBOX');
       if (timer) clearTimeout(timer);
+    }
+  });
+
+  it('does not clear a retry armed for a newer token by a delayed read', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => 'failed');
+      let resolveRead!: (value: unknown) => void;
+      const delayedRead = new Promise(resolve => { resolveRead = resolve; });
+      let reads = 0;
+      query.mockReset();
+      query.mockImplementation(async sql => {
+        if (!String(sql).includes("details->>'token'")) return { rows: [] };
+        reads += 1;
+        // The wrapper's post-run read is delayed; a newer wrapper's read answers at once.
+        if (reads === 1) return delayedRead as never;
+        return { rows: [{ token: 't2' }] };
+      });
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      // A newer requirement arms its own retry while the old read is in flight.
+      m._scheduleFolderRecoveryRetry(account, 'INBOX', 't2');
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
+      resolveRead({ rows: [] });
+      await vi.advanceTimersByTimeAsync(1);
+      // The older null result must not delete the newer retry state or timer.
+      expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

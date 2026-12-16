@@ -65,7 +65,8 @@ every observation gets a fresh token so an older run cannot clear a newer one, a
 recovery that loses the race with a running backfill waits for it and runs again, and a
 forced run that ends with a newer token retries with bounded backoff (one pending retry
 per folder, and the budget belongs to the token so an overlapping wrapper cannot restart
-it; a failed token read is unknown and keeps the last budget). A searched UID
+it; a failed token read is unknown and keeps the last budget, and a delayed read
+cannot clear a newer retry). A searched UID
 omitted from a FETCH answer is re-checked (a failed SEARCH is not an empty mailbox) and
 defers completion while the server still lists it. Rows the server no longer has are
 removed by the ordinary reconcile.
