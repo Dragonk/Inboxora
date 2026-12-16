@@ -318,6 +318,9 @@ router.put('/:id', async (req, res) => {
   // baseline instead of applying a valid cursor to an emptied mailbox.
   if (updates.enabled === true) {
     sets.push('reindex_requested_at = CASE WHEN deletion_requested_at IS NOT NULL THEN NOW() ELSE reindex_requested_at END');
+    // A cancellation starts a new recovery request: a previous request's error
+    // must not make the fresh request look failed before its worker reports.
+    sets.push('reindex_error = CASE WHEN deletion_requested_at IS NOT NULL THEN NULL ELSE reindex_error END');
     sets.push('deletion_requested_at = NULL');
     sets.push('deletion_generation = NULL');
   }

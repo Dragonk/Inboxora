@@ -2898,10 +2898,11 @@ describe('account removal quiescence', () => {
 
   it('does not clear a retry armed for a newer token by a delayed read', async () => {
     vi.useFakeTimers();
+    const m = makeManager();
     try {
-      const m = makeManager();
       const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
-      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => 'failed');
+      const backfill = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => 'failed');
+      m.backfillMessages = backfill;
       let resolveRead!: (value: unknown) => void;
       const delayedRead = new Promise(resolve => { resolveRead = resolve; });
       let reads = 0;
@@ -2915,6 +2916,7 @@ describe('account removal quiescence', () => {
       });
       m._queueFolderBackfill(account, 'INBOX', { force: true });
       await vi.advanceTimersByTimeAsync(1);
+      expect(backfill).toHaveBeenCalledTimes(1);
       // A newer requirement arms its own retry while the old read is in flight.
       m._scheduleFolderRecoveryRetry(account, 'INBOX', 't2');
       expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
@@ -2922,8 +2924,45 @@ describe('account removal quiescence', () => {
       await vi.advanceTimersByTimeAsync(1);
       // The older null result must not delete the newer retry state or timer.
       expect(m._folderRecoveryTimers.has('a1:INBOX')).toBe(true);
+      expect(m._folderRecoveryRetries.get('a1:INBOX')).toEqual({ token: 't2', attempt: 1 });
+      // The retained retry actually runs: after the first backoff delay the
+      // wrapper calls backfill again instead of returning without work.
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(backfill).toHaveBeenCalledTimes(2);
     } finally {
+      const timer = m._folderRecoveryTimers.get('a1:INBOX');
+      if (timer) clearTimeout(timer);
       vi.useRealTimers();
+    }
+  });
+
+  it('schedules pending removal-recovery folders for poll-only accounts', async () => {
+    const m = makeManager();
+    const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+    query.mockResolvedValue({ rows: [
+      { key: 'uid_epoch_recheck:Archive' },
+      { key: 'uid_epoch_recheck:[Gmail]/All Mail' },
+    ] });
+    const queued = vi.spyOn(m, '_queueFolderBackfill').mockImplementation(() => {});
+    await m._schedulePendingFolderRecovery(account);
+    expect(queued.mock.calls).toEqual([
+      [account, 'Archive', { once: true, force: true }],
+      [account, '[Gmail]/All Mail', { once: true, force: true }],
+    ]);
+  });
+
+  it('routes poll-only connects through pending folder recovery', () => {
+    const m = makeManager();
+    const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+    m._pollOnlyTick = vi.fn(async () => {});
+    m._schedulePendingFolderRecovery = vi.fn(async () => {});
+    try {
+      m._startPollOnly(account);
+      expect(m._schedulePendingFolderRecovery).toHaveBeenCalledWith(account);
+    } finally {
+      const timer = m.syncIntervals.get(account.id);
+      if (timer) clearTimeout(timer);
+      void m.disconnectAccount(account.id);
     }
   });
 });

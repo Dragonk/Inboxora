@@ -3056,6 +3056,10 @@ export class ImapManager {
     console.log(`Poll-only mode for ${logAccount(account)} — ${account.imap_host} at persistent-connection budget; polling INBOX on the interval instead of holding IDLE`);
     this._clearAccountError(account).catch(() => {});
     this.broadcast({ type: 'account_connected', accountId: account.id }, account.user_id);
+    // Poll-only syncs INBOX only, so a removal-recovery token for any other
+    // folder would otherwise have no automatic walker. Schedule the pending
+    // folders through the same bounded background budget as a reindex.
+    void this._schedulePendingFolderRecovery(account);
     // Initial poll now, then on the interval. Stagger the first tick so many demoted accounts on one
     // host don't all open at the same instant (mirrors _startSyncInterval's jitter).
     this._pollOnlyTick(account).catch(err => console.warn(`Poll-only initial sync failed for ${logAccount(account)}: ${err.message}`));
@@ -3069,6 +3073,27 @@ export class ImapManager {
       this.syncIntervals.set(account.id, interval);
     }, jitter);
     this.syncIntervals.set(account.id, t);
+  }
+
+  // Start a forced background backfill for every folder with a pending
+  // removal-recovery token. Used when an account connects in poll-only mode:
+  // the periodic poll only syncs INBOX, so other folders need an owner to
+  // consume their recovery requirement. `_queueFolderBackfill` acquires the
+  // per-host background budget and retries with a bounded, token-aware backoff.
+  async _schedulePendingFolderRecovery(account: EmailAccountRow): Promise<void> {
+    try {
+      const rows = await query<{ key: string }>(
+        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2',
+        [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+      );
+      for (const row of rows.rows) {
+        const folder = row.key.slice(UID_EPOCH_RECHECK_PREFIX.length);
+        this._bumpFolderRecoveryGeneration(`${account.id}:${folder}`);
+        this._queueFolderBackfill(account, folder, { once: true, force: true });
+      }
+    } catch (caught) {
+      console.warn(`Could not schedule pending folder recovery for ${logAccount(account)}:`, toAppError(caught).message);
+    }
   }
 
   // One poll-only sync cycle: a single short-lived connection (drawn from the per-host background

@@ -66,10 +66,12 @@ recovery that loses the race with a running backfill waits for it and runs again
 forced run that ends with a newer token retries with bounded backoff (one pending retry
 per folder, and the budget belongs to the token so an overlapping wrapper cannot restart
 it; a failed token read is unknown and keeps the last budget, and a delayed read
-cannot clear a newer retry). A searched UID
-omitted from a FETCH answer is re-checked (a failed SEARCH is not an empty mailbox) and
-defers completion while the server still lists it. Rows the server no longer has are
-removed by the ordinary reconcile.
+cannot clear a newer retry). A poll-only account (finite per-host connection budget) schedules
+pending removal-recovery folders under the background connection budget when it connects, so
+folders other than INBOX are not left without a walker while poll-only sync remains INBOX-only.
+A searched UID omitted from a FETCH answer is re-checked (a failed SEARCH is not an empty
+mailbox) and defers completion while the server still lists it. Rows the server no longer has
+are removed by the ordinary reconcile.
 
 ## Backfill completion means persisted, not just retrieved
 
@@ -106,7 +108,9 @@ cancels the cleanup, and the rows already removed are still reported. Re-enablin
 also requests a reindex and, after the drain, marks every maintained folder for a
 forced UID diff (a duplicate view only when it already held mail or was still actively
 syncing), so native accounts rebuild from a baseline and IMAP accounts restore the
-history the purge removed without populating a deliberately empty view.
+history the purge removed without populating a deliberately empty view. Creating that
+new recovery request clears the previous request's `reindex_error`, so diagnostics do
+not report the fresh recovery as failed before its worker reports.
 
 ### Upgrade requirements
 
