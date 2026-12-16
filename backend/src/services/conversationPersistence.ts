@@ -427,7 +427,11 @@ export async function _upsertConversationCopyWithClient(
       // transaction/session context explicitly rather than trusting copy.user_id.
       const effectiveUserId = userId;
       if (!effectiveUserId) throw new Error('userId is required for conversation persistence');
-      const verified = await client.query(`SELECT m.*, a.user_id, a.mail_transport, a.automated_series_mode FROM messages m JOIN email_accounts a ON a.id = m.account_id WHERE m.id = $1 AND a.user_id = $2 FOR UPDATE OF m`, [copy.id, effectiveUserId]);
+      // `mail_transport` arrives in migration 0101, but this persistence path is
+      // also replayed by the 4.x upgrade gate against the 0062 schema. Read it
+      // through the row's jsonb form so the statement parses on every schema
+      // version (a missing key is simply NULL, i.e. the legacy IMAP transport).
+      const verified = await client.query(`SELECT m.*, a.user_id, to_jsonb(a)->>'mail_transport' AS mail_transport, a.automated_series_mode FROM messages m JOIN email_accounts a ON a.id = m.account_id WHERE m.id = $1 AND a.user_id = $2 FOR UPDATE OF m`, [copy.id, effectiveUserId]);
     if (verified.rows.length !== 1) throw new Error('Conversation copy not found or owner mismatch');
     const source = { ...verified.rows[0], user_id: verified.rows[0].user_id };
     const persistedAccountId = String(verified.rows[0].account_id);
