@@ -89,18 +89,18 @@ describeOrSkip('native account deletion cleanup', () => {
     const fence = await readFence();
     // A cleared fence cancels the purge: the account was re-enabled.
     await query('UPDATE email_accounts SET deletion_requested_at = NULL, deletion_generation = NULL WHERE id=$1', [accountId]);
-    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toBe(-1);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toEqual({ deleted: 0, cancelled: true });
     // A replacement request can carry the same timestamp (same millisecond or
     // lost microseconds); the generation, not the timestamp, must decide.
     await query('UPDATE email_accounts SET deletion_requested_at = $2, deletion_generation = gen_random_uuid() WHERE id=$1', [accountId, fence.deletion_requested_at]);
-    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toBe(-1);
+    await expect(purgeAccountMailRows(userId, accountId, { expectedGeneration: fence.deletion_generation })).resolves.toEqual({ deleted: 0, cancelled: true });
     const current = await readFence();
     expect(current.deletion_requested_at).toBe(fence.deletion_requested_at);
     expect(current.deletion_generation).not.toBe(fence.deletion_generation);
 
     // Message rows go first, in bounded batches, while the account row stays.
     const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1, expectedGeneration: current.deletion_generation });
-    expect(purged).toBe(2);
+    expect(purged).toEqual({ deleted: 2, cancelled: false });
     expect((await query('SELECT id FROM messages WHERE account_id=$1',[accountId])).rows).toHaveLength(0);
     expect((await query('SELECT id FROM email_accounts WHERE id=$1',[accountId])).rows).toHaveLength(1);
     expect((await query('SELECT conversation_id FROM provider_thread_mappings WHERE account_id=$1',[accountId])).rows).toHaveLength(1);
@@ -174,7 +174,10 @@ describeOrSkip('native account deletion cleanup', () => {
           [cancellerPid],
         )).rows.length > 0, 'the cancellation to wait for the batch lock');
 
-        await expect(purge).resolves.toBe(-1);
+        const outcome = await purge;
+        expect(outcome.cancelled).toBe(true);
+        // The committed batch is reported, not discarded.
+        expect(outcome.deleted).toBeGreaterThan(0);
         await cancel;
       } finally {
         canceller.release();

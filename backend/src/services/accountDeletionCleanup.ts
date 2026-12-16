@@ -118,6 +118,12 @@ export async function accountDeletionPlan(userId: string, accountId: string): Pr
 /** Rows deleted per purge transaction; large enough to be quick, small enough to stay under the statement timeout. */
 export const MAIL_PURGE_BATCH = 5000;
 
+/** Outcome of the batched message purge: rows already committed plus whether the fence cancelled it. */
+export interface MailPurgeResult {
+  deleted: number;
+  cancelled: boolean;
+}
+
 /**
  * Remove a mailbox's message rows in bounded batches before the account row is
  * deleted.
@@ -132,11 +138,12 @@ export const MAIL_PURGE_BATCH = 5000;
  * stopped (the delete is idempotent). The account row and the Conversation
  * Engine graph are left for the final delete, which is then small.
  *
- * Returns -1 when the durable deletion fence is gone (the account was
- * re-enabled while the removal was running), so the caller can stop instead of
- * deleting a mailbox the user asked to keep.
+ * Returns the rows already committed and `cancelled: true` when the durable
+ * deletion fence is gone (the account was re-enabled, or a newer deletion
+ * request replaced this one), so the caller can stop instead of deleting a
+ * mailbox the user asked to keep - and still report what was removed.
  */
-export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH, expectedGeneration = null }: { batchSize?: number; expectedGeneration?: string | null } = {}): Promise<number> {
+export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH, expectedGeneration = null }: { batchSize?: number; expectedGeneration?: string | null } = {}): Promise<MailPurgeResult> {
   const size = Math.min(Math.max(Number(batchSize) || MAIL_PURGE_BATCH, 1), 20000);
   let deleted = 0;
   for (;;) {
@@ -160,8 +167,8 @@ export async function purgeAccountMailRows(userId: string, accountId: string, { 
       );
       return result.rowCount ?? 0;
     }, { serializeKey: conversationSerializeKey(userId, accountId) });
-    if (removed < 0) return -1;
-    if (removed === 0) return deleted;
+    if (removed < 0) return { deleted, cancelled: true };
+    if (removed === 0) return { deleted, cancelled: false };
     deleted += removed;
   }
 }

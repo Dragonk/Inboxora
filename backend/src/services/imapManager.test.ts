@@ -2703,18 +2703,52 @@ describe('account removal quiescence', () => {
     vi.useFakeTimers();
     try {
       const m = makeManager();
+      // On-demand sync alone keeps the wait pending.
       m.onDemandSyncing.add('a1:INBOX');
-      m.connectingAccounts.add('a1');
-      const waiting = m.waitForAccountQuiescence('a1', 5000);
+      let waiting = m.waitForAccountQuiescence('a1', 5000);
       let settled = false;
       void waiting.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(settled).toBe(false);
       m.onDemandSyncing.clear();
-      // The connecting account still blocks after one poll.
+      await vi.advanceTimersByTimeAsync(250);
+      await expect(waiting).resolves.toBe(true);
+
+      // Initial connect alone keeps the wait pending.
+      m.connectingAccounts.add('a1');
+      waiting = m.waitForAccountQuiescence('a1', 5000);
+      settled = false;
+      void waiting.then(() => { settled = true; });
       await vi.advanceTimersByTimeAsync(250);
       expect(settled).toBe(false);
       m.connectingAccounts.delete('a1');
       await vi.advanceTimersByTimeAsync(250);
       await expect(waiting).resolves.toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a forced recovery backfill after the running one finishes', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      m.backfillRunning.add('a1:INBOX');
+      const runs: string[] = [];
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
+        runs.push('run');
+        return runs.length === 1 ? 'already_running' : 'complete';
+      });
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      // The first attempt lost the race with the running backfill.
+      expect(runs).toEqual(['run']);
+      m.backfillRunning.delete('a1:INBOX');
+      // After the running one ends, the recovery runs again instead of being
+      // left to a reconnect.
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(runs).toEqual(['run', 'run']);
     } finally {
       vi.useRealTimers();
     }
@@ -3026,7 +3060,9 @@ describe('backfill completion markers', () => {
 
     await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('failed');
     expect(recheckReads).toBeGreaterThan(1);
-    expect(query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO account_maintenance_state') && String(sql).includes('backfill_complete'))).toBe(false);
+    expect(query.mock.calls.some(([sql, params]) =>
+      String(sql).includes('INSERT INTO account_maintenance_state')
+      && JSON.stringify(params ?? []).includes(backfillCompleteKey('INBOX', 7)))).toBe(false);
   });
 
   it('records completion only when every row was projected into a conversation', async () => {
@@ -3910,8 +3946,10 @@ describe('manual IMAP reindex outcomes', () => {
   it('distinguishes verified cached coverage from an active folder backfill', async () => {
     query.mockResolvedValueOnce({ rows: [{ uid_validity: 1, total_count: 5 }] })
       .mockResolvedValueOnce({ rows: [] }) // no stale-epoch recheck required
-      .mockResolvedValueOnce({ rows: [{ n: 5 }] });
+      .mockResolvedValueOnce({ rows: [] }) // no completion marker yet
+      .mockResolvedValueOnce({ rows: [{ n: 5 }] }); // cached-message count
     await expect(manager.backfillMessages(baseAccount)).resolves.toBe('complete');
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT COUNT(*) AS n'))).toBe(true);
     manager.backfillRunning.add(`${baseAccount.id}:INBOX`);
     await expect(manager.backfillMessages(baseAccount)).resolves.toBe('already_running');
   });
@@ -4084,6 +4122,10 @@ describe('IMAP synchronization persistence outcomes', () => {
     const { result, recheckToken } = await recheckHarness('token-1', true);
     expect(result).toBe('failed');
     expect(recheckToken).toBe('token-2');
+    // The stated second outcome: no completion was recorded.
+    expect(query.mock.calls.some(([sql, params]) =>
+      String(sql).includes('INSERT INTO account_maintenance_state')
+      && JSON.stringify(params ?? []).includes('backfill_complete'))).toBe(false);
   });
 
   it('re-checks UIDs omitted from a FETCH answer before completing', async () => {

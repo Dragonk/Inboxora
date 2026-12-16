@@ -61,10 +61,11 @@ and fall back to the precise UID diff. A durable per-folder recheck requirement 
 completion blocked until a run has really compared the server UID set - even if the
 ordinary reconcile removes the stale rows first, the process restarts, or a non-forced
 backfill is already running. A pending recheck overrides a completion marker at startup,
-every observation gets a fresh token so an older run cannot clear a newer one, and a
-searched UID omitted from a FETCH answer is re-checked and defers completion while the
-server still lists it. Rows the server no longer has are removed by the ordinary
-reconcile.
+every observation gets a fresh token so an older run cannot clear a newer one, a forced
+recovery that loses the race with a running backfill waits for it and runs again, and a
+searched UID omitted from a FETCH answer is re-checked (a failed SEARCH is not an empty
+mailbox) and defers completion while the server still lists it. Rows the server no longer
+has are removed by the ordinary reconcile.
 
 ## Backfill completion means persisted, not just retrieved
 
@@ -97,8 +98,10 @@ are removed before the final cascade, and that remaining Conversation Engine cas
 a longer statement timeout. Every purge batch locks the account row and checks
 that the request's deletion generation (a UUID, not the timestamp) is still the
 current one, so re-enabling the account - or starting a newer deletion - really
-cancels the cleanup. Re-enabling also requests a reindex, so a native account
-rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
+cancels the cleanup, and the rows already removed are still reported. Re-enabling
+also requests a reindex and marks every folder for a forced UID diff, so native
+accounts rebuild from a baseline and IMAP accounts restore the history the purge
+removed instead of trusting an old cursor or completion marker.
 
 ### Upgrade requirements
 

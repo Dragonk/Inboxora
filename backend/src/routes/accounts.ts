@@ -20,6 +20,7 @@ import { toAppError } from '../utils/errors.js';
 import { cutOverMicrosoftMailAccount } from '../services/providerMailCutover.js';
 import { releaseProviderPushForConnection } from '../services/providerPushLifecycle.js';
 import { accountDeletionPlan, deleteAccountWithProviderArtifacts, purgeAccountMailRows } from '../services/accountDeletionCleanup.js';
+import { requireUidEpochRecheckForAllFolders } from '../services/imapManager.js';
 import { createNativeMailAccount, describeNativeCandidates, nativeProviderReadiness } from '../services/nativeAccountService.js';
 import { classifyProviderAccountById } from '../services/providerAccountClassifier.js';
 import { describeAccountProviderFeatures } from '../services/accountProviderFeatures.js';
@@ -409,6 +410,10 @@ router.delete('/:id', async (req, res) => {
     )).rows[0];
     if (!fenceRow?.deletion_generation) return res.status(404).json({ error: 'Account not found' });
     const deletionGeneration = fenceRow.deletion_generation;
+    // A later cancellation (re-enable) must restore history the purge removed:
+    // IMAP does not consume reindex_requested_at, so mark every folder for a
+    // forced UID diff. The markers disappear with the account if removal finishes.
+    await requireUidEpochRecheckForAllFolders(id);
 
     // Stop provider-side push while the credentials/connection still exist.
     // Only connections that become unused are released; shared connections are
@@ -438,27 +443,28 @@ router.delete('/:id', async (req, res) => {
     try {
       const purged = await purgeAccountMailRows(userId, id, { expectedGeneration: deletionGeneration });
       // The fence disappeared or was replaced mid-purge: the account was
-      // re-enabled (or deletion was requested again), so stop.
-      if (purged < 0) return res.json({ ok: true, cancelled: true, removedMessages: 0 });
+      // re-enabled (or deletion was requested again), so stop - and still report
+      // the rows that were already removed.
+      if (purged.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged.deleted });
 
       const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan, { expectedGeneration: deletionGeneration });
       if (!deleted) return res.status(404).json({ error: 'Account not found' });
-      if (deleted.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged });
+      if (deleted.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged.deleted });
 
       res.json({
         ok: true,
         removedProviderConnections: plan.connectionsToDelete.length,
         removedCalendars: deleted.calendars,
         removedAddressBooks: deleted.addressBooks,
-        removedMessages: purged,
+        removedMessages: purged.deleted,
       });
     } catch (error) {
       // The purge may have committed before the final delete failed (a concurrent
       // calendar invitation is the known cause). Keep the state explicit: the
       // account stays fenced and its error says what to do next.
       await query(
-        'UPDATE email_accounts SET sync_error = $3 WHERE id = $1 AND user_id = $2',
-        [id, userId, 'Account removal did not finish. Cancel or transfer calendar invitations, then delete the account again.'],
+        'UPDATE email_accounts SET sync_error = $3 WHERE id = $1 AND user_id = $2 AND deletion_requested_at IS NOT NULL AND deletion_generation = $4',
+        [id, userId, 'Account removal did not finish. Cancel or transfer calendar invitations, then delete the account again.', deletionGeneration],
       ).catch(statusError => {
         // The deletion error is more important, but an operator must know the
         // recovery reason was not stored either.

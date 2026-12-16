@@ -620,6 +620,25 @@ export async function requireUidEpochRecheck(accountId: string, folder: string):
   );
 }
 
+/**
+ * Mark every folder of an account for a forced UID diff.
+ *
+ * Called when account removal starts: a purge can commit and then be cancelled
+ * (the account re-enabled), leaving historical rows absent while the folder's
+ * completion marker still claims it is indexed. The markers make the next
+ * backfill run a forced diff per folder, which restores what the purge removed.
+ */
+export async function requireUidEpochRecheckForAllFolders(accountId: string): Promise<void> {
+  await query(
+    `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
+     SELECT $1, $2 || f.path, NOW(), jsonb_build_object('token', gen_random_uuid())
+       FROM folders f WHERE f.account_id = $1
+     ON CONFLICT (account_id, key) DO UPDATE
+       SET completed_at = NOW(), details = EXCLUDED.details`,
+    [accountId, UID_EPOCH_RECHECK_PREFIX],
+  );
+}
+
 /** Clear only the requirement this run actually covered. */
 export async function clearUidEpochRecheck(accountId: string, folder: string, token: string | null): Promise<void> {
   if (token === null) return;
@@ -1693,6 +1712,20 @@ function openMailbox(client: ImapClient): MailboxObject | undefined {
 async function searchUids(client: ImapClient, query: Parameters<ImapClient['search']>[0]): Promise<number[]> {
   const result = await client.search(query, { uid: true });
   return Array.isArray(result) ? result : [];
+}
+
+/**
+ * SEARCH whose answer must be an array.
+ *
+ * ImapFlow answers `false` when the command failed, and a failed search is not
+ * an empty mailbox. Treating it as `[]` would let a backfill conclude that a
+ * UID no longer exists and record completion over a real gap. A successful
+ * empty search is `[]` and remains valid.
+ */
+async function strictSearchUids(client: ImapClient, query: Parameters<ImapClient['search']>[0]): Promise<number[]> {
+  const result = await client.search(query, { uid: true });
+  if (!Array.isArray(result)) throw new Error('IMAP UID SEARCH did not return a result');
+  return result;
 }
 
 
@@ -3215,14 +3248,29 @@ export class ImapManager {
     if (once && this._queuedFolderBackfills.has(key)) return;
     if (once) this._queuedFolderBackfills.add(key);
     const host = (account.imap_host || '').toLowerCase();
+    const runOnce = async () => {
+      await this._bgConnSem.acquire(host);
+      try {
+        return await this.backfillMessages(account, folder, { force });
+      } finally {
+        this._bgConnSem.release(host);
+      }
+    };
     setImmediate(async () => {
       try {
-        await this._bgConnSem.acquire(host);
-        try {
-          await this.backfillMessages(account, folder, { force });
-        } finally {
-          this._bgConnSem.release(host);
+        let result = await runOnce();
+        // A forced recovery can lose the race with a backfill that is already
+        // running (and that captured an older recheck token). That run will
+        // refuse completion, so wait for it and run once more instead of
+        // leaving recovery to the next reconnect.
+        if (force && result === 'already_running') {
+          const deadline = Date.now() + 10 * 60 * 1000;
+          while (this.backfillRunning.has(key) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 5000));
+          }
+          if (!this.backfillRunning.has(key)) result = await runOnce();
         }
+        return result;
       } catch (caught) {
         console.error(`Post-purge backfill error for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
       } finally {
@@ -4573,7 +4621,7 @@ export class ImapManager {
             await clearUidEpochRecheck(account.id, folder, recheckToken);
             return await completeIfProjected();
           }
-          serverUids = await searchUids(bf, { all: true });
+          serverUids = await strictSearchUids(bf, { all: true });
 
           // UIDVALIDITY check — if this backfill connection sees a different epoch than
           // what is stored, purge stale rows so the diff below re-fetches everything.
@@ -4748,7 +4796,7 @@ export class ImapManager {
             const unfetched = batch.filter(uid => !attemptFetchedUids.has(Number(uid)));
             if (unfetched.length) {
               try {
-                const still = await searchUids(bf, { uid: unfetched.join(',') });
+                const still = await strictSearchUids(bf, { uid: unfetched.join(',') });
                 for (const uid of still) unfetchedStillPresent.add(Number(uid));
               } catch (caught) {
                 // Cannot prove they are gone: be conservative.
