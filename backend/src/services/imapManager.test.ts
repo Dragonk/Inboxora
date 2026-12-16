@@ -32,7 +32,7 @@ vi.mock('./hostValidation.js', () => ({ resolveForConnection: vi.fn() }));
 vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy: vi.fn() }));
 
 import type { CollectedParts, EmailAccountRow } from './imapManager.js';
-import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline, decideReconcileSearch, planRelocateRepairFolders, backfillCompleteKey, isBackfillMarkedComplete } from './imapManager.js';
+import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline, decideReconcileSearch, planRelocateRepairFolders, backfillCompleteKey, isBackfillMarkedComplete, uidEpochRecheckKey } from './imapManager.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { EventEmitter } from 'node:events';
@@ -2130,6 +2130,15 @@ describe('_shouldAutoBackfillOnConnect (#354)', () => {
     await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(false);
   });
 
+  it('backfills when a stale-epoch recheck is pending even if every folder is marked complete', async () => {
+    query.mockResolvedValueOnce({ rows: [{ path: 'INBOX', uid_validity: 7 }] });
+    query.mockResolvedValueOnce({ rows: [
+      { key: backfillCompleteKey('INBOX', 7) },
+      { key: uidEpochRecheckKey('INBOX') },
+    ] });
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'mail.example.com' })).resolves.toBe(true);
+  });
+
   it('backfills when a folder is complete for a different UIDVALIDITY epoch', async () => {
     query.mockResolvedValueOnce({ rows: [{ path: 'INBOX', uid_validity: 8 }] });
     query.mockResolvedValueOnce({ rows: [{ key: backfillCompleteKey('INBOX', 7) }] });
@@ -2163,7 +2172,14 @@ describe('_shouldAutoBackfillOnConnect (#354)', () => {
 
   it('skips backfill for a PurelyMail account that already has cached messages', async () => {
     query.mockResolvedValueOnce({ rows: [{ exists: 1 }] });
+    query.mockResolvedValueOnce({ rows: [] });
     await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'imap.purelymail.com' })).resolves.toBe(false);
+  });
+
+  it('backfills a PurelyMail account with cached messages when a recheck is pending', async () => {
+    query.mockResolvedValueOnce({ rows: [{ exists: 1 }] });
+    query.mockResolvedValueOnce({ rows: [{ exists: 1 }] });
+    await expect(gate({ id: 'a1', user_id: 'u1', imap_host: 'imap.purelymail.com' })).resolves.toBe(true);
   });
 });
 
@@ -2992,11 +3008,16 @@ describe('backfill completion markers', () => {
     const mgr = new ImapManager({ clients: new Set() });
     clearInterval(mgr._healthCheckTimer); clearInterval(mgr._snippetSchedulerTimer);
     query.mockReset();
-    query.mockImplementation(async (sql, params) => {
+    let recheckReads = 0;
+    query.mockImplementation(async (sql) => {
       const text = String(sql);
       if (text.includes('SELECT uid_validity, total_count, uid_next FROM folders')) return { rows: [{ uid_validity: 7, total_count: 10 }] };
-      // A recovery requirement outlives reconcile removing the stale rows.
-      if (text.includes('FROM account_maintenance_state')) return { rows: String(params?.[1] ?? '').startsWith('uid_epoch_recheck:') ? [{ exists: 1 }] : [] };
+      if (text.includes("details->>'token'")) {
+        // The run starts before the stale observation; it lands while the run
+        // is on the count shortcut, so the completion check must still see it.
+        return { rows: recheckReads++ === 0 ? [] : [{ token: 't1' }] };
+      }
+      if (text.includes('FROM account_maintenance_state')) return { rows: [] };
       if (text.includes('SELECT COUNT(*) AS n')) return { rows: [{ n: 10 }] };
       if (text.includes('conversation_ingest_failures')) return { rows: [] };
       return { rows: [] };
@@ -3004,6 +3025,7 @@ describe('backfill completion markers', () => {
     const backfillAccount = { id: 'acct-bf', user_id: 'user-1', email_address: 'a@example.com', imap_host: 'imap.example.com' };
 
     await expect(mgr.backfillMessages(backfillAccount)).resolves.toBe('failed');
+    expect(recheckReads).toBeGreaterThan(1);
     expect(query.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO account_maintenance_state') && String(sql).includes('backfill_complete'))).toBe(false);
   });
 
@@ -4017,6 +4039,52 @@ describe('IMAP synchronization persistence outcomes', () => {
       }
     });
   }
+
+  const recheckHarness = async (tokenStart: string, advanceWhileWalking: boolean) => {
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true, allowNonstandardPorts: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    decrypt.mockReturnValue('test-password');
+    let recheckToken: string | null = tokenStart;
+    const clears: unknown[][] = [];
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+      if (sql.startsWith('SELECT') && sql.includes("details->>'token'")) return { rows: recheckToken ? [{ token: recheckToken }] : [] };
+      if (sql.includes('COUNT(*) as count')) return { rows: [{ count: '0', max_uid: 0 }] };
+      if (sql.startsWith('SELECT uid FROM messages')) {
+        // A newer stale observation can land while an older run walks.
+        if (advanceWhileWalking) recheckToken = 'token-2';
+        return { rows: [] };
+      }
+      if (sql.includes('DELETE FROM account_maintenance_state') && sql.includes("details->>'token'")) {
+        clears.push(params ?? []);
+        if (params?.[2] === recheckToken) recheckToken = null;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    });
+    const client = mockImapClient(Object.assign(new EventEmitter(), {
+      connect: vi.fn(async () => {}), logout: vi.fn(async () => {}), close: vi.fn(),
+      getMailboxLock: vi.fn(async () => ({ release: vi.fn() })),
+      mailbox: { path: 'INBOX', exists: 1, uidValidity: 1, uidNext: 2 },
+      search: vi.fn(async () => [1]), capabilities: new Set<string>(),
+      fetch: vi.fn(async function* () { yield* []; }),
+    }));
+    ImapFlow.mockImplementation(function () { return client; });
+    const result = await manager.backfillMessages(acct);
+    return { result, clears, recheckToken };
+  };
+
+  it('clears only the recheck token it covered before recording completion', async () => {
+    const { result, clears } = await recheckHarness('token-1', false);
+    expect(result).toBe('complete');
+    expect(clears).toEqual([[acct.id, uidEpochRecheckKey('INBOX'), 'token-1']]);
+  });
+
+  it('does not clear a newer recheck or record completion from an older UID snapshot', async () => {
+    const { result, recheckToken } = await recheckHarness('token-1', true);
+    expect(result).toBe('failed');
+    expect(recheckToken).toBe('token-2');
+  });
 });
 
 describe('IMAP server-side search folder planning', () => {

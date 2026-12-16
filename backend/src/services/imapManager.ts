@@ -594,27 +594,36 @@ export function uidEpochRecheckKey(folder: string): string {
   return `${UID_EPOCH_RECHECK_PREFIX}${folder}`;
 }
 
-async function uidEpochRecheckRequired(accountId: string, folder: string): Promise<boolean> {
-  const result = await query(
-    'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 LIMIT 1',
+/** The pending recheck's token, or null when no recheck is required. */
+async function readUidEpochRecheck(accountId: string, folder: string): Promise<string | null> {
+  const result = await query<{ token: string | null }>(
+    `SELECT details->>'token' AS token FROM account_maintenance_state WHERE account_id = $1 AND key = $2 LIMIT 1`,
     [accountId, uidEpochRecheckKey(folder)],
   );
-  return result.rows.length > 0;
+  return result.rows[0]?.token ?? null;
 }
 
+/**
+ * Record the requirement once. A repeated observation keeps the first token:
+ * a backfill that started after it may clear exactly that token, while one
+ * that started earlier holds no token and cannot clear a requirement written
+ * after its own UID snapshot.
+ */
 async function requireUidEpochRecheck(accountId: string, folder: string): Promise<void> {
   await query(
-    `INSERT INTO account_maintenance_state (account_id, key, completed_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (account_id, key) DO UPDATE SET completed_at = NOW()`,
+    `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
+     VALUES ($1, $2, NOW(), jsonb_build_object('token', gen_random_uuid()))
+     ON CONFLICT (account_id, key) DO NOTHING`,
     [accountId, uidEpochRecheckKey(folder)],
   );
 }
 
-async function clearUidEpochRecheck(accountId: string, folder: string): Promise<void> {
+/** Clear only the requirement this run actually covered. */
+async function clearUidEpochRecheck(accountId: string, folder: string, token: string | null): Promise<void> {
+  if (token === null) return;
   await query(
-    'DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2',
-    [accountId, uidEpochRecheckKey(folder)],
+    `DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND details->>'token' = $3`,
+    [accountId, uidEpochRecheckKey(folder), token],
   );
 }
 
@@ -3129,7 +3138,15 @@ export class ImapManager {
     const profile = providerProfile(account);
     if (profile.autoBackfillExistingOnConnect === false) {
       const existing = await query('SELECT 1 FROM messages WHERE account_id = $1 LIMIT 1', [account.id]);
-      if (existing.rows.length > 0) return false;
+      if (existing.rows.length > 0) {
+        // A pending stale-watermark recheck is a recovery requirement, not
+        // routine backfill: it must run even here, and across a restart.
+        const recheck = await query(
+          'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2 LIMIT 1',
+          [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+        );
+        if (!recheck.rows.length) return false;
+      }
       return true;
     }
     // Durable per-(folder, UIDVALIDITY) completion: when every folder the
@@ -3149,10 +3166,13 @@ export class ImapManager {
       });
       if (!relevant.length) return true; // nothing known yet (fresh account)
       const markers = await query<{ key: string }>(
-        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND completed_at IS NOT NULL AND key LIKE $2',
-        [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`]
+        `SELECT key FROM account_maintenance_state
+          WHERE account_id = $1 AND completed_at IS NOT NULL AND (key LIKE $2 OR key LIKE $3)`,
+        [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`, `${UID_EPOCH_RECHECK_PREFIX}%`]
       );
       const keys = new Set(markers.rows.map(row => row.key));
+      // A pending stale-watermark recheck outranks a completion marker.
+      if ([...keys].some(key => key.startsWith(UID_EPOCH_RECHECK_PREFIX))) return true;
       if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
         logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);
         return false;
@@ -4449,7 +4469,12 @@ export class ImapManager {
       // forced call was discarded as already_running or reconcile has already
       // removed the rows that triggered it.
       let forceBackfill = force;
-      if (await uidEpochRecheckRequired(account.id, folder)) forceBackfill = true;
+      // The token captured here is the requirement this run covers. A newer
+      // requirement written after this point has a different token (the insert
+      // keeps the first one, but a cleared one is re-created) and is not cleared
+      // by this run's UID diff.
+      const recheckToken = await readUidEpochRecheck(account.id, folder);
+      if (recheckToken) forceBackfill = true;
       // The UIDVALIDITY this run is proving. Every successful completion below
       // records a durable marker for exactly this epoch, so a reconnect in the
       // same epoch never re-walks the folder (and a server rebuild, which changes
@@ -4470,7 +4495,7 @@ export class ImapManager {
       // conversation_ingest_failures. Never claim completion over those; the
       // retry worker resolves them and a later backfill re-checks.
       const completeIfProjected = async (): Promise<'complete' | 'failed'> => {
-        if (await uidEpochRecheckRequired(account.id, folder)) {
+        if (await readUidEpochRecheck(account.id, folder) !== null) {
           console.warn(`Backfill for ${logAccount(account)}/${folder} still needs a UID diff after a stale-watermark observation; completion not recorded`);
           return 'failed';
         }
@@ -4543,7 +4568,7 @@ export class ImapManager {
               [account.id, folder]
             );
             // The server UID set is empty, so the UID comparison is trivially complete.
-            await clearUidEpochRecheck(account.id, folder);
+            await clearUidEpochRecheck(account.id, folder, recheckToken);
             return await completeIfProjected();
           }
           serverUids = await searchUids(bf, { all: true });
@@ -4640,7 +4665,7 @@ export class ImapManager {
           [account.id, folder]
         );
         // The server UID set was compared with the stored UIDs and every one is present.
-        await clearUidEpochRecheck(account.id, folder);
+        await clearUidEpochRecheck(account.id, folder, recheckToken);
         return await completeIfProjected();
       }
 
@@ -4792,7 +4817,7 @@ export class ImapManager {
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
       if (hadMessageErrors) return 'failed';
       // Every missing server UID was fetched and persisted in this walk.
-      await clearUidEpochRecheck(account.id, folder);
+      await clearUidEpochRecheck(account.id, folder, recheckToken);
       return await completeIfProjected();
     } catch (caught) {
       const err = toAppError(caught);
