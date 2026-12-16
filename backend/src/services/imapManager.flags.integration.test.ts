@@ -230,18 +230,33 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
       }
     };
     try {
-      // The on-demand All Mail sync has already written its rows.
+      // All Mail starts empty and an on-demand sync is in flight while removal
+      // begins: its rows land during the drain, after the removal fence.
       await query(`INSERT INTO folders(account_id,path,name,uid_validity)
         VALUES($1,'INBOX','Inbox',11),($1,'[Gmail]/All Mail','All Mail',12)`, [gmailAccountId]);
       await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject)
-        VALUES($1,1,'INBOX','<recovery-1@example.test>','one'),
-               ($1,2,'[Gmail]/All Mail','<recovery-2@example.test>','two'),
-               ($1,3,'[Gmail]/All Mail','<recovery-3@example.test>','three')`, [gmailAccountId]);
+        VALUES($1,1,'INBOX','<recovery-1@example.test>','one')`, [gmailAccountId]);
       const generation = (await query<{ deletion_generation: string }>(
         'UPDATE email_accounts SET deletion_requested_at = NOW(), deletion_generation = gen_random_uuid() WHERE id = $1 RETURNING deletion_generation',
         [gmailAccountId],
       )).rows[0].deletion_generation;
+      const removalManager = new ImapManager({ clients: new Set() });
+      clearInterval(removalManager._healthCheckTimer);
+      clearInterval(removalManager._snippetSchedulerTimer);
+      removalManager.onDemandSyncing.add(`${gmailAccountId}:[Gmail]/All Mail`);
+      const inFlightSync = (async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject)
+          VALUES($1,2,'[Gmail]/All Mail','<recovery-2@example.test>','two'),
+                 ($1,3,'[Gmail]/All Mail','<recovery-3@example.test>','three')`, [gmailAccountId]);
+        removalManager.onDemandSyncing.delete(`${gmailAccountId}:[Gmail]/All Mail`);
+      })();
+      await expect(removalManager.waitForAccountQuiescence(gmailAccountId, 5000)).resolves.toBe(true);
+      await inFlightSync;
+      // Marking runs after the drain (as the route does), so the rows the
+      // in-flight sync wrote are visible and the folder gets its recheck.
       await requireUidEpochRecheckForAllFolders(gmailAccountId);
+      expect(await readUidEpochRecheck(gmailAccountId, '[Gmail]/All Mail')).toBeTruthy();
 
       // Slow each batch so the second session provably cancels mid-purge.
       await query(`CREATE OR REPLACE FUNCTION _flags_purge_delay() RETURNS trigger AS $$
