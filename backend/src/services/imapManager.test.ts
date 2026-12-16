@@ -2753,6 +2753,32 @@ describe('account removal quiescence', () => {
       vi.useRealTimers();
     }
   });
+
+  it('reschedules recovery when the running backfill outlasts the wait', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      m.backfillRunning.add('a1:INBOX');
+      const runs: string[] = [];
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
+        runs.push('run');
+        return runs.length === 1 ? 'already_running' : 'complete';
+      });
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runs).toEqual(['run']);
+      // The running backfill outlasts the 10-minute wait.
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1000);
+      expect(runs).toEqual(['run']);
+      // The recovery is rescheduled, and runs once the folder is free.
+      m.backfillRunning.delete('a1:INBOX');
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(runs).toEqual(['run', 'run']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('syncMessages — empty mailbox still stamps last_sync', () => {
@@ -3989,6 +4015,19 @@ describe('manual IMAP reindex outcomes', () => {
     await expect(manager.backfillAllFolders(baseAccount)).resolves.toEqual({ ran: true, failedFolders: 0, skippedFolders: 0 });
     expect(manager.backfillMessages).toHaveBeenNthCalledWith(1, baseAccount, 'INBOX');
     expect(manager.backfillMessages).toHaveBeenNthCalledWith(2, baseAccount, 'Archive');
+  });
+
+  it('visits a normally skipped folder when it has a recovery recheck', async () => {
+    const gmail = { ...baseAccount, imap_host: 'imap.gmail.com' };
+    query.mockResolvedValueOnce({ rows: [{ path: '[Gmail]/All Mail' }, { path: 'Projects' }] });
+    query.mockResolvedValueOnce({ rows: [{ key: uidEpochRecheckKey('[Gmail]/All Mail') }] });
+    vi.spyOn(manager, 'backfillMessages').mockResolvedValue('complete');
+    await expect(manager.backfillAllFolders(gmail)).resolves.toEqual({ ran: true, failedFolders: 0, skippedFolders: 0 });
+    expect(manager.backfillMessages).toHaveBeenCalledWith(gmail, 'INBOX');
+    // All Mail is skipped by the Gmail profile, but its history was purged and
+    // needs recovery; Projects has no recheck and is visited normally.
+    expect(manager.backfillMessages).toHaveBeenCalledWith(gmail, '[Gmail]/All Mail');
+    expect(manager.backfillMessages).toHaveBeenCalledWith(gmail, 'Projects');
   });
 });
 

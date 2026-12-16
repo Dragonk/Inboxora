@@ -632,7 +632,11 @@ export async function requireUidEpochRecheckForAllFolders(accountId: string): Pr
   await query(
     `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
      SELECT $1, $2 || f.path, NOW(), jsonb_build_object('token', gen_random_uuid())
-       FROM folders f WHERE f.account_id = $1
+       FROM folders f
+      WHERE f.account_id = $1
+        AND f.no_select IS NOT true
+        -- Only a folder that held mail can have lost history to the purge.
+        AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.folder = f.path)
      ON CONFLICT (account_id, key) DO UPDATE
        SET completed_at = NOW(), details = EXCLUDED.details`,
     [accountId, UID_EPOCH_RECHECK_PREFIX],
@@ -3206,10 +3210,11 @@ export class ImapManager {
         [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`, `${UID_EPOCH_RECHECK_PREFIX}%`]
       );
       const keys = new Set(markers.rows.map(row => row.key));
-      // A pending stale-watermark recheck outranks a completion marker - but
-      // only for folders this backfill actually walks (All Mail is skipped and
-      // would otherwise force a backfill on every connect forever).
-      if (relevant.some(row => keys.has(uidEpochRecheckKey(row.path)))) return true;
+      // A pending stale-watermark recheck outranks a completion marker. Every
+      // token belongs to a selectable folder that held mail, and
+      // backfillAllFolders visits such a folder even when its duplicate-view
+      // pattern would normally be skipped.
+      if ([...keys].some(key => key.startsWith(UID_EPOCH_RECHECK_PREFIX))) return true;
       if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
         logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);
         return false;
@@ -3270,7 +3275,14 @@ export class ImapManager {
           while (this.backfillRunning.has(key) && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 5000));
           }
-          if (!this.backfillRunning.has(key)) result = await runOnce();
+          if (!this.backfillRunning.has(key)) {
+            result = await runOnce();
+          } else {
+            // Still running after the bound: keep the recovery requirement and
+            // try again later instead of leaving it to a reconnect.
+            const timer = setTimeout(() => this._queueFolderBackfill(account, folder, { force: true }), 60_000);
+            timer.unref?.();
+          }
         }
         return result;
       } catch (caught) {
@@ -5065,11 +5077,21 @@ export class ImapManager {
         "SELECT path FROM folders WHERE account_id = $1 AND path != 'INBOX' ORDER BY path",
         [account.id]
       );
+      // A pending stale-watermark recheck marks a folder whose history a purge
+      // removed. Recovery visits it even when its duplicate-view pattern (Gmail
+      // All Mail/Starred/Important) is normally skipped - otherwise the token
+      // would never resolve and the history would stay missing.
+      const recheckRows = await query<{ key: string }>(
+        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2',
+        [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+      );
+      const recheckFolders = new Set(recheckRows.rows.map(row => row.key.slice(UID_EPOCH_RECHECK_PREFIX.length)));
 
       for (const { path } of folderResult.rows) {
+        const recovery = recheckFolders.has(path);
         const pathLower = path.toLowerCase();
-        if (skipFolderPatterns.some(pat => pathLower.includes(pat))) continue;
-        if (skipFolderNames.includes(pathLower)) continue;
+        if (!recovery && skipFolderPatterns.some(pat => pathLower.includes(pat))) continue;
+        if (!recovery && skipFolderNames.includes(pathLower)) continue;
         await backfill(path);
       }
       return outcome;
