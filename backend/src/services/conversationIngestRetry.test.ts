@@ -4,6 +4,7 @@ type ClaimedFailure = {
   id: string;
   user_id: string;
   message_row_id: string;
+  operation?: string;
 };
 
 type MessageRow = {
@@ -97,7 +98,7 @@ describe('conversation ingest retry', () => {
     );
     expect(client.query).toHaveBeenCalledWith(
       expect.stringContaining('UPDATE conversation_ingest_failures SET resolved_at = NOW()'),
-      ['u1', 'm1'],
+      ['f1', 'u1'],
     );
     expect(result).toEqual([{ id: 'f1', resolved: true, conversationId: 'c1' }]);
   });
@@ -129,6 +130,43 @@ describe('conversation ingest retry', () => {
       client,
       { id: 'm3', user_id: 'u2', account_id: 'a2' },
       expect.objectContaining({ userId: 'u2' }),
+    );
+  });
+
+  it('keeps repair mode for a rebuild failure and resolves only that failure', async () => {
+    claim.mockResolvedValueOnce([{ id: 'f4', user_id: 'u1', message_row_id: 'm4', operation: 'conversation-rebuild' }]);
+    query.mockResolvedValueOnce({ rows: [{ account_id: 'a1' }] });
+    const client: TransactionClient = {
+      query: vi.fn<TransactionClient['query']>()
+        .mockResolvedValueOnce({ rows: [{ id: 'm4', user_id: 'u1', account_id: 'a1' }] })
+        .mockResolvedValueOnce({ rows: [] }),
+    };
+    withTransaction.mockImplementationOnce(callback => callback(client));
+    _upsertWithClient.mockResolvedValueOnce({ conversationId: 'c4' });
+    await retryConversationIngestFailures({ userId: 'u1' });
+    expect(_upsertWithClient).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({ id: 'm4' }),
+      expect.objectContaining({ repairExisting: true }),
+    );
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining('WHERE id = $1'), ['f4', 'u1']);
+  });
+
+  it('keeps an ordinary ingest retry non-repairing', async () => {
+    claim.mockResolvedValueOnce([{ id: 'f5', user_id: 'u1', message_row_id: 'm5', operation: 'imap-ingest' }]);
+    query.mockResolvedValueOnce({ rows: [{ account_id: 'a1' }] });
+    const client: TransactionClient = {
+      query: vi.fn<TransactionClient['query']>()
+        .mockResolvedValueOnce({ rows: [{ id: 'm5', user_id: 'u1', account_id: 'a1' }] })
+        .mockResolvedValueOnce({ rows: [] }),
+    };
+    withTransaction.mockImplementationOnce(callback => callback(client));
+    _upsertWithClient.mockResolvedValueOnce({ conversationId: 'c5' });
+    await retryConversationIngestFailures({ userId: 'u1' });
+    expect(_upsertWithClient).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({ id: 'm5' }),
+      expect.objectContaining({ repairExisting: false }),
     );
   });
 });

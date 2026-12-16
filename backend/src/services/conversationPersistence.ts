@@ -353,6 +353,61 @@ export async function reassignProviderThreadMappings(
 }
 
 /**
+ * Move the provider-thread mappings that belonged exclusively to a moved
+ * subtree.
+ *
+ * When a subtree moves from conversation A to B but A survives (it still owns
+ * other messages), reassigning all of A's mappings would misroute the threads
+ * that stayed. But leaving all of them also misroutes: a key carried only by
+ * the moved messages now points at A, so a later parentless message with that
+ * key would select the wrong conversation. A key is transferred only when no
+ * message left in A still carries it.
+ */
+async function transferExclusiveProviderMappings(
+  client: PoolClient,
+  { userId, accountId, movedLogicalIds, fromConversationIds, toConversationId }: {
+    userId: string;
+    accountId: string;
+    movedLogicalIds: Array<string | null | undefined>;
+    fromConversationIds: Array<string | null | undefined>;
+    toConversationId: string | null;
+  },
+): Promise<void> {
+  const moved = [...new Set(movedLogicalIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  const from = [...new Set(fromConversationIds.filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (!moved.length || !from.length || !toConversationId) return;
+  await client.query(`
+    WITH moved_keys AS (
+      SELECT DISTINCT split_part(m.provider_namespace, ':', 1) AS provider, m.provider_thread_id
+        FROM messages m
+       WHERE m.account_id = $2
+         AND m.logical_message_id = ANY($1::uuid[])
+         AND m.provider_namespace IS NOT NULL
+         AND m.provider_thread_id IS NOT NULL
+    ), retained_keys AS (
+      SELECT DISTINCT split_part(m.provider_namespace, ':', 1) AS provider, m.provider_thread_id
+        FROM messages m
+       WHERE m.account_id = $2
+         AND m.conversation_id = ANY($3::uuid[])
+         AND m.provider_namespace IS NOT NULL
+         AND m.provider_thread_id IS NOT NULL
+    )
+    UPDATE provider_thread_mappings mapping
+       SET conversation_id = $4, last_seen_at = NOW()
+      FROM moved_keys moved
+     WHERE mapping.user_id = $5
+       AND mapping.account_id = $2
+       AND mapping.provider = moved.provider
+       AND mapping.provider_thread_id = moved.provider_thread_id
+       AND NOT EXISTS (
+         SELECT 1 FROM retained_keys retained
+          WHERE retained.provider = moved.provider
+            AND retained.provider_thread_id = moved.provider_thread_id
+       )`,
+  [moved, accountId, from, toConversationId, userId]);
+}
+
+/**
  * Retire only the conversations that are genuinely empty, moving their provider
  * thread mappings to the surviving conversation first.
  *
@@ -570,6 +625,13 @@ export async function _upsertConversationCopyWithClient(
       // replay repairs its conversation, move every copy atomically rather than
       // leaving sibling account/folder copies attached to the stale container.
       await client.query('UPDATE messages SET conversation_id = $1, conversation_user_id = $2 WHERE logical_message_id = $3 AND conversation_user_id = $2 AND account_id = $4', [conversationId, hydrated.userId, logical.id, hydrated.accountId]);
+      if (previousConversationId) await transferExclusiveProviderMappings(client, {
+        userId: hydrated.userId,
+        accountId: persistedAccountId,
+        movedLogicalIds: [logical.id],
+        fromConversationIds: [previousConversationId],
+        toConversationId: conversationId,
+      });
       if (previousConversationId) await refreshConversationAggregates(client, hydrated.userId, previousConversationId);
       if (previousConversationId) {
         await retireEmptyConversations(client, {
@@ -684,10 +746,20 @@ export async function _upsertConversationCopyWithClient(
         await client.query(`UPDATE logical_messages SET conversation_id = $1, parent_logical_message_id = CASE WHEN id = ANY($2::uuid[]) THEN $3::uuid ELSE parent_logical_message_id END, updated_at = NOW() WHERE id = ANY($4::uuid[]) AND user_id = $5 AND account_id = $6`, [conversationId, validRootsToMove, logical.id, nodesToMove, hydrated.userId, hydrated.accountId]);
         await client.query('UPDATE messages SET conversation_id = $1, conversation_user_id = $2 WHERE logical_message_id = ANY($3::uuid[]) AND conversation_user_id = $2 AND account_id = $4', [conversationId, hydrated.userId, nodesToMove, hydrated.accountId]);
 
+        // A key that moved with the subtree but is no longer represented in its
+        // old conversation follows it; keys still present there stay.
+        const oldConvsArr = [...validOldConvIds];
+        await transferExclusiveProviderMappings(client, {
+          userId: hydrated.userId,
+          accountId: persistedAccountId,
+          movedLogicalIds: nodesToMove,
+          fromConversationIds: oldConvsArr,
+          toConversationId: conversationId,
+        });
+
         const touched = new Set([...validOldConvIds, conversationId]);
         for (const touchedId of touched) await refreshConversationAggregates(client, hydrated.userId, touchedId);
 
-        const oldConvsArr = [...validOldConvIds];
         if (oldConvsArr.length > 0) {
           await retireEmptyConversations(client, {
             userId: hydrated.userId,

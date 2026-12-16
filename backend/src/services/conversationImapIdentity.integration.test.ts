@@ -153,4 +153,45 @@ describeOrSkip('Gmail IMAP provider identity (PostgreSQL)', () => {
     );
     expect(cross.rows).toHaveLength(0);
   });
+
+  it('moves only the provider key of a moved subtree, keeping the key of the surviving conversation', async () => {
+    const accountId = await createAccount('imap_smtp', 'imap.gmail.com');
+    const gmailProvider = (thread: string) => ({
+      provider: 'gmail', isStrong: true, source: 'persisted-provider-thread',
+      providerThreadId: thread, providerMessageId: null,
+      namespace: `gmail:${accountId}:imap.gmail.com`,
+    });
+
+    // Y owns the surviving conversation A under key ty.
+    const yRow = await insertCopy(accountId, 'INBOX', `<y-${randomUUID()}@gmail.example>`);
+    const y = await upsertConversationCopy(yRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('ty') });
+
+    // X is a reply to Y (so it lands in A) and references a missing P under key tx.
+    const xRow = await insertCopy(accountId, 'INBOX', `<x-${randomUUID()}@gmail.example>`);
+    const pId = `<p-${randomUUID()}@gmail.example>`;
+    const yMessageId = String((await query('SELECT message_id FROM messages WHERE id=$1', [yRow.id])).rows[0].message_id);
+    await query('UPDATE messages SET in_reply_to=$1, thread_references=$2 WHERE id=$3', [
+      yMessageId,
+      `${pId} ${yMessageId}`,
+      xRow.id,
+    ]);
+    const x = await upsertConversationCopy(xRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('tx') });
+    expect(x.conversationId).toBe(y.conversationId);
+
+    // P arrives in its own conversation B: X is reconciled into B while Y stays in A.
+    const pRow = await insertCopy(accountId, 'INBOX', pId);
+    const p = await upsertConversationCopy(pRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('tp') });
+    expect(p.conversationId).not.toBe(y.conversationId);
+
+    const mappings = await query<{ provider_thread_id: string; conversation_id: string }>(
+      'SELECT provider_thread_id, conversation_id FROM provider_thread_mappings WHERE account_id=$1 ORDER BY provider_thread_id',
+      [accountId],
+    );
+    expect(mappings.rows).toEqual([
+      // ty still has a message in A, so it must not follow the moved subtree.
+      { provider_thread_id: 'tp', conversation_id: p.conversationId },
+      { provider_thread_id: 'tx', conversation_id: p.conversationId },
+      { provider_thread_id: 'ty', conversation_id: y.conversationId },
+    ]);
+  });
 });
