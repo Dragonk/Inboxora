@@ -194,4 +194,49 @@ describeOrSkip('Gmail IMAP provider identity (PostgreSQL)', () => {
       { provider_thread_id: 'ty', conversation_id: y.conversationId },
     ]);
   });
+
+  it('does not move a provider mapping that another conversation owns', async () => {
+    const accountId = await createAccount('imap_smtp', 'imap.gmail.com');
+    const gmailProvider = (thread: string) => ({
+      provider: 'gmail', isStrong: true, source: 'persisted-provider-thread',
+      providerThreadId: thread, providerMessageId: null,
+      namespace: `gmail:${accountId}:imap.gmail.com`,
+    });
+
+    const yRow = await insertCopy(accountId, 'INBOX', `<y2-${randomUUID()}@gmail.example>`);
+    const y = await upsertConversationCopy(yRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('ty2') });
+
+    const xRow = await insertCopy(accountId, 'INBOX', `<x2-${randomUUID()}@gmail.example>`);
+    const pId = `<p2-${randomUUID()}@gmail.example>`;
+    const yMessageId = String((await query('SELECT message_id FROM messages WHERE id=$1', [yRow.id])).rows[0].message_id);
+    await query('UPDATE messages SET in_reply_to=$1, thread_references=$2 WHERE id=$3', [yMessageId, `${pId} ${yMessageId}`, xRow.id]);
+    await upsertConversationCopy(xRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('tx2') });
+
+    // Another conversation ends up owning the tx2 mapping (Z was processed later).
+    const otherConversation = randomUUID();
+    await query(
+      `INSERT INTO conversations(id,user_id,account_id,kind,canonical_subject)
+       VALUES($1,$2,$3,'provider_thread','Other')`,
+      [otherConversation, userId, accountId],
+    );
+    await query(
+      "UPDATE provider_thread_mappings SET conversation_id=$1 WHERE account_id=$2 AND provider_thread_id='tx2'",
+      [otherConversation, accountId],
+    );
+
+    const pRow = await insertCopy(accountId, 'INBOX', pId);
+    await upsertConversationCopy(pRow, { userId, identities: ['me@gmail.example'], provider: gmailProvider('tp2') });
+
+    const movedMapping = await query<{ conversation_id: string }>(
+      "SELECT conversation_id FROM provider_thread_mappings WHERE account_id=$1 AND provider_thread_id='tx2'",
+      [accountId],
+    );
+    // The subtree moved, but this key was not represented by its source mapping.
+    expect(movedMapping.rows[0].conversation_id).toBe(otherConversation);
+    const retainedMapping = await query<{ conversation_id: string }>(
+      "SELECT conversation_id FROM provider_thread_mappings WHERE account_id=$1 AND provider_thread_id='ty2'",
+      [accountId],
+    );
+    expect(retainedMapping.rows[0].conversation_id).toBe(y.conversationId);
+  });
 });

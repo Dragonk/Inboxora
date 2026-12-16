@@ -15,8 +15,11 @@ describe('provider message identity is transport-specific', () => {
 
   it('normalizes UUID case so deletion and projection take the same advisory lock', () => {
     const userId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const accountId = '11111111-2222-3333-4444-555555555555';
-    expect(conversationSerializeKey(userId.toUpperCase(), accountId.toUpperCase()))
+    // Both ids carry hex letters, so uppercasing really changes the string.
+    const accountId = 'abcdef01-2345-6789-abcd-ef0123456789';
+    expect(conversationSerializeKey(userId.toUpperCase(), accountId))
+      .toBe(conversationSerializeKey(userId, accountId));
+    expect(conversationSerializeKey(userId, accountId.toUpperCase()))
       .toBe(conversationSerializeKey(userId, accountId));
   });
 });

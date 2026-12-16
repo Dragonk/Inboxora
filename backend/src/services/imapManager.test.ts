@@ -1350,7 +1350,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     // The watermark is not trusted: the full recent sequence scan runs...
     expect(client.fetch).toHaveBeenCalledWith('1:*', expect.anything());
     // ...and the historical gap is handed to one background backfill.
-    expect(queueBackfill).toHaveBeenCalledWith(account, 'INBOX', { once: true });
+    expect(queueBackfill).toHaveBeenCalledWith(account, 'INBOX', { once: true, force: true });
   });
 
   it('hands a newly-inserted INBOX row to the inboxIngest hook when a plugin is active', async () => {
@@ -2657,8 +2657,11 @@ describe('account removal quiescence', () => {
       const m = makeManager();
       m.backfillRunning.add('a1:INBOX');
       const waiting = m.waitForAccountQuiescence('a1', 5000);
-      // The loop has already observed the busy state and is waiting on its next
-      // poll; clearing it now must let that poll report quiescence.
+      let settled = false;
+      void waiting.then(() => { settled = true; });
+      // Still busy: the promise must remain pending across a poll.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(settled).toBe(false);
       m.backfillRunning.delete('a1:INBOX');
       await vi.advanceTimersByTimeAsync(250);
       await expect(waiting).resolves.toBe(true);
@@ -2675,6 +2678,27 @@ describe('account removal quiescence', () => {
       const waiting = m.waitForAccountQuiescence('a1', 1000);
       await vi.advanceTimersByTimeAsync(2000);
       await expect(waiting).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats an on-demand folder sync and an initial connect as busy', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      m.onDemandSyncing.add('a1:INBOX');
+      m.connectingAccounts.add('a1');
+      const waiting = m.waitForAccountQuiescence('a1', 5000);
+      let settled = false;
+      void waiting.then(() => { settled = true; });
+      m.onDemandSyncing.clear();
+      // The connecting account still blocks after one poll.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(settled).toBe(false);
+      m.connectingAccounts.delete('a1');
+      await vi.advanceTimersByTimeAsync(250);
+      await expect(waiting).resolves.toBe(true);
     } finally {
       vi.useRealTimers();
     }

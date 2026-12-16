@@ -2842,6 +2842,8 @@ export class ImapManager {
   async waitForAccountQuiescence(accountId: string, timeoutMs = 30000): Promise<boolean> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const isBusy = () => this.syncingAccounts.has(accountId)
+      || [...this.onDemandSyncing].some(key => key.startsWith(`${accountId}:`))
+      || this.connectingAccounts.has(accountId)
       || this.backfillAllRunning.has(accountId)
       || [...this.backfillRunning].some(key => key.startsWith(`${accountId}:`));
     while (isBusy()) {
@@ -3151,7 +3153,7 @@ export class ImapManager {
   // database state keeps true until the ordinary reconcile removes the rows.
   // Fire-and-forget; the acquire stays at the call site so backfillAllFolders,
   // which already holds the slot, can never self-deadlock at the limit.
-  _queueFolderBackfill(account: EmailAccountRow, folder: string, { once = false }: { once?: boolean } = {}): void {
+  _queueFolderBackfill(account: EmailAccountRow, folder: string, { once = false, force = false }: { once?: boolean; force?: boolean } = {}): void {
     const key = `${account.id}:${folder}`;
     if (once && this._queuedFolderBackfills.has(key)) return;
     if (once) this._queuedFolderBackfills.add(key);
@@ -3160,7 +3162,7 @@ export class ImapManager {
       try {
         await this._bgConnSem.acquire(host);
         try {
-          await this.backfillMessages(account, folder);
+          await this.backfillMessages(account, folder, { force });
         } finally {
           this._bgConnSem.release(host);
         }
@@ -3969,7 +3971,7 @@ export class ImapManager {
           console.warn(`Local UID watermark ${maxKnownUid} is at or above server UIDNEXT ${mailboxUidNext} for ${logAccount(account)}/${folder} — possible stale UIDVALIDITY epoch. Keeping rows, forcing a full recent scan and scheduling backfill.`);
           recordSyncSignal('uid_watermark_above_uidnext', { accountId: account.id });
           uidValidityChanged = true;
-          this._queueFolderBackfill(account, folder, { once: true });
+          this._queueFolderBackfill(account, folder, { once: true, force: true });
         }
 
         const manager = this;
@@ -4356,7 +4358,7 @@ export class ImapManager {
   //      quickly even on a fresh account with tens of thousands of messages.
   //   4. For non-Gmail providers also store body_html/body_text during backfill so
   //      clicking an old email never needs a live IMAP round-trip.
-  async backfillMessages(account: EmailAccountRow, folder = 'INBOX'): Promise<'complete' | 'failed' | 'already_running'> {
+  async backfillMessages(account: EmailAccountRow, folder = 'INBOX', { force = false }: { force?: boolean } = {}): Promise<'complete' | 'failed' | 'already_running'> {
     const manager = this;
     const backfillKey = `${account.id}:${folder}`;
     if (this.backfillRunning.has(backfillKey)) return 'already_running';
@@ -4430,7 +4432,7 @@ export class ImapManager {
         await markComplete();
         return 'complete';
       };
-      if (observedValidity) {
+      if (observedValidity && !force) {
         const marker = await query(
           'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND completed_at IS NOT NULL',
           [account.id, backfillCompleteKey(folder, observedValidity)]
@@ -4452,7 +4454,7 @@ export class ImapManager {
           console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: ${staleEpoch ? 'local UID epoch no longer matches the server' : 'unresolved conversation projections remain'}`);
         }
       }
-      if (meta?.uid_validity && Number(meta.total_count) > 0) {
+      if (!force && meta?.uid_validity && Number(meta.total_count) > 0) {
         const countRow = await query(
           'SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
           [account.id, folder]
@@ -4553,7 +4555,7 @@ export class ImapManager {
       // we have at least as many messages as the server.  Checking only max UID is
       // insufficient — syncMessages always fetches the most-recent N messages, so
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
-      if (!possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
+      if (!force && !possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
         return await completeIfProjected();
       }

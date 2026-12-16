@@ -73,6 +73,7 @@ beforeAll(async () => {
      VALUES($1,1,'INBOX','<del-1@example.test>','One'),($1,2,'INBOX','<del-2@example.test>','Two')`,
     [accountId],
   );
+  await query('UPDATE email_accounts SET deletion_requested_at = NOW() WHERE id=$1', [accountId]);
 });
 
 afterAll(async () => {
@@ -82,6 +83,11 @@ afterAll(async () => {
 
 describeOrSkip('native account deletion cleanup', () => {
   it('removes exclusive provider connection and legacy calendar/contact projections', async () => {
+    // A cleared fence cancels the purge: the account was re-enabled.
+    await query('UPDATE email_accounts SET deletion_requested_at = NULL WHERE id=$1', [accountId]);
+    await expect(purgeAccountMailRows(userId, accountId)).resolves.toBe(-1);
+    await query('UPDATE email_accounts SET deletion_requested_at = NOW() WHERE id=$1', [accountId]);
+
     // Message rows go first, in bounded batches, while the account row stays.
     const purged = await purgeAccountMailRows(userId, accountId, { batchSize: 1 });
     expect(purged).toBe(2);

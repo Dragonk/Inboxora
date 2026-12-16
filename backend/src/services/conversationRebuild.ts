@@ -311,8 +311,12 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
             'UPDATE conversation_ingest_failures SET resolved_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND message_row_id = $2 AND resolved_at IS NULL',
             [userId, row.id],
           );
-          await client.query('RELEASE SAVEPOINT rebuild_row');
+          // Keep the snapshot inside the savepoint: at SERIALIZABLE it can raise
+          // 40001, and the catch below must still be able to roll back to a
+          // savepoint that exists (otherwise the real error is masked by 3B001
+          // and the retry path never sees it).
           const after = await snapshotMessage(client, row);
+          await client.query('RELEASE SAVEPOINT rebuild_row');
           if (ceSnapshotChanged(before, after)) updated++;
         } catch (error) {
           await client.query('ROLLBACK TO SAVEPOINT rebuild_row');
@@ -330,6 +334,7 @@ export async function rebuildConversationCopies({ userId, accountId = null, limi
             error,
             client,
           });
+          await client.query('RELEASE SAVEPOINT rebuild_row');
           failures.push({ row, error });
         }
       }

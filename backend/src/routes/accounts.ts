@@ -311,9 +311,14 @@ router.put('/:id', async (req, res) => {
     }
   }
 
-  // Re-enabling an account cancels a pending removal (the mailbox re-syncs from
-  // the server); the durable marker must not outlive that decision.
-  if (updates.enabled === true) sets.push('deletion_requested_at = NULL');
+  // Re-enabling an account cancels a pending removal. If the removal had started,
+  // the purge may already have deleted mail while the provider sync cursor
+  // survived, so a reindex is requested too: the next sync run rebuilds from a
+  // baseline instead of applying a valid cursor to an emptied mailbox.
+  if (updates.enabled === true) {
+    sets.push('reindex_requested_at = CASE WHEN deletion_requested_at IS NOT NULL THEN NOW() ELSE reindex_requested_at END');
+    sets.push('deletion_requested_at = NULL');
+  }
 
   // Write the core columns (if any changed), then let plugins persist their own owned fields into
   // their stores (GTD: gtd_enabled/gtd_folders → plugin_account_config). A request may touch ONLY
@@ -428,9 +433,13 @@ router.delete('/:id', async (req, res) => {
     // delete then only has the Conversation Engine graph left.
     try {
       const purged = await purgeAccountMailRows(userId, id);
+      // The fence disappeared mid-purge: the account was re-enabled, so stop
+      // instead of deleting a mailbox the user asked to keep.
+      if (purged < 0) return res.json({ ok: true, cancelled: true, removedMessages: 0 });
 
       const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
       if (!deleted) return res.status(404).json({ error: 'Account not found' });
+      if (deleted.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged });
 
       res.json({
         ok: true,
@@ -446,7 +455,11 @@ router.delete('/:id', async (req, res) => {
       await query(
         'UPDATE email_accounts SET sync_error = $3 WHERE id = $1 AND user_id = $2',
         [id, userId, 'Account removal did not finish. Cancel or transfer calendar invitations, then delete the account again.'],
-      ).catch(() => {});
+      ).catch(statusError => {
+        // The deletion error is more important, but an operator must know the
+        // recovery reason was not stored either.
+        console.warn(`Could not store the removal reason for account ${id}:`, statusError instanceof Error ? statusError.message : statusError);
+      });
       throw error;
     }
   } catch (caught) {

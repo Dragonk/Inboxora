@@ -52,10 +52,13 @@ function ResultSummary({ result, t, language }: { result: RebuildResult; t: Tran
   const scanned = format.format(result?.scanned ?? 0);
   const changes = format.format(result?.would_change ?? result?.changed ?? 0);
   const dryRun = result?.dryRun !== false;
-  const nothingToDo = (result?.would_change ?? result?.changed ?? 0) === 0;
   const failed = result?.failed ?? 0;
-  const key = nothingToDo
-    ? 'conversation.rebuildNoChanges'
+  const nothingToDo = (result?.would_change ?? result?.changed ?? 0) === 0;
+  // A batch can reject rows while reporting zero changes; "already grouped"
+  // would contradict the retry notice below it.
+  const key = failed > 0
+    ? dryRun ? 'conversation.rebuildResultDry' : 'conversation.rebuildResultApplied'
+    : nothingToDo ? 'conversation.rebuildNoChanges'
     : dryRun ? 'conversation.rebuildResultDry' : 'conversation.rebuildResultApplied';
   return <>
     <p className="settings-choice-description" data-testid="conversation-rebuild-result">

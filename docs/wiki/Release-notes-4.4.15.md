@@ -47,7 +47,7 @@ Two failures came from the bookkeeping around conversation deletion:
 ## Missing mail behind a stale UID watermark
 
 A UID is always below the mailbox's UIDNEXT (RFC 9051). If a local row carries a UID at or above
-it, that row belongs to an older UIDVALIDITY epoch - typically because the epoch changed while
+it, that row may belong to an older UIDVALIDITY epoch - typically because the epoch changed while
 `folders.uid_validity` was still unknown, so the normal purge had nothing to compare. The
 new-mail phase and the staleness probe both trust the highest local UID, so every new message
 below it was invisible forever, and a manual sync could not help.
@@ -82,12 +82,14 @@ every message and child row under the pool's 30-second statement timeout, while 
 still connected and syncing. On a large mailbox that timed out or deadlocked.
 
 The mailbox is now fenced and disconnected first (`enabled = false` plus a durable
-`deletion_requested_at` marker, re-enabling the account cancels it), waits for an in-flight
-sync/backfill to drain, and bounds LOGOUT so an unresponsive server cannot hold the request.
+`deletion_requested_at` marker, re-enabling the account cancels it), waits up to 30 seconds for
+an in-flight sync/backfill to drain (a warning is logged and the purge continues if work remains),
+and bounds LOGOUT so an unresponsive server cannot hold the request.
 The message rows are then removed in bounded batches (each a short transaction under the same
 per-account advisory lock the conversation projection uses), the mapping/alias/override rows
 are removed before the final cascade, and that remaining Conversation Engine cascade runs with
-a longer statement timeout.
+a longer statement timeout. Re-enabling the account clears the fence and requests a reindex, so
+a native account rebuilds from a baseline instead of reusing a cursor against an emptied mailbox.
 
 ### Upgrade requirements
 
@@ -106,8 +108,9 @@ a longer statement timeout.
 ### Known safe limitations
 
 - `[Gmail]/All Mail` is still deliberately excluded from automatic sync and backfill. A message
-  that exists only there (archived with no remaining label) is indexed when All Mail is opened.
-  The new epoch and identity checks apply to it like any folder.
+  that exists only there (archived with no remaining label) is not indexed automatically:
+  opening a nonempty folder does not request an on-demand sync, and even a triggered first scan
+  covers only the newest messages. The new epoch and identity checks apply to it like any folder.
 - Per-account sync controls requested alongside this report - initial sync period, selective
   folder sync, a backfill toggle, a maximum indexed messages cap - are a feature request, not part
   of this patch release. Server-side search for messages outside the local index already exists
@@ -125,11 +128,14 @@ a longer statement timeout.
 - Full frontend suite (4201 tests), frontend type checking, ESLint, the translation completeness
   gate and a production build.
 - New unit coverage: transport-specific provider identity, advisory-lock key normalization,
-  provider thread mapping reassignment only for retired conversations, unresolved projection
-  failures blocking backfill completion, and backfill neither purging on an unproven stale epoch
-  nor recording a marker for one.
+  provider thread mapping reassignment only for retired conversations and only from the source
+  conversation, a rebuild row error staying inside its savepoint, quiescence waiting for
+  backfill, a bounded LOGOUT, unresolved projection failures blocking backfill completion, and
+  live sync neither purging rows on a stale UID observation nor skipping the recent scan.
 - New PostgreSQL integration coverage (runs with `DB_HOST`/`DB_NAME`): two Gmail IMAP copies
   sharing X-GM-MSGID project into one conversation without a unique violation and keep
   `provider_message_id` NULL; a native Gmail API account still stores its provider id; a reply
-  whose RFC parent is in another conversation gets no parent edge; the account purge removes
-  message rows in batches while leaving the account and its thread mapping for the final delete.
+  whose RFC parent is in another conversation gets no parent edge; a partial subtree move keeps
+  the provider key of the surviving conversation and follows the moved one only when it is
+  exclusive; the account purge removes message rows in batches while leaving the account and its
+  thread mapping for the final delete, and a cleared fence stops it.

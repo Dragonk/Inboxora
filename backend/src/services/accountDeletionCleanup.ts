@@ -14,6 +14,8 @@ export interface AccountDeletionPlan {
 export interface AccountDeletionResult {
   calendars: number;
   addressBooks: number;
+  /** The durable deletion fence was cleared (account re-enabled) before the final delete. */
+  cancelled?: boolean;
 }
 
 interface AccountRow {
@@ -21,6 +23,7 @@ interface AccountRow {
   user_id: string;
   email_address: string;
   provider_connection_id: string | null;
+  deletion_requested_at?: string | null;
 }
 
 /**
@@ -127,13 +130,17 @@ export const MAIL_PURGE_BATCH = 5000;
  * of forming a lock cycle, and a retry simply continues where the last run
  * stopped (the delete is idempotent). The account row and the Conversation
  * Engine graph are left for the final delete, which is then small.
+ *
+ * Returns -1 when the durable deletion fence is gone (the account was
+ * re-enabled while the removal was running), so the caller can stop instead of
+ * deleting a mailbox the user asked to keep.
  */
 export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH }: { batchSize?: number } = {}): Promise<number> {
   const size = Math.min(Math.max(Number(batchSize) || MAIL_PURGE_BATCH, 1), 20000);
   let deleted = 0;
   for (;;) {
     const removed = await withTransaction(async client => {
-      const owner = await client.query('SELECT 1 FROM email_accounts WHERE id = $1 AND user_id = $2', [accountId, userId]);
+      const owner = await client.query('SELECT 1 FROM email_accounts WHERE id = $1 AND user_id = $2 AND deletion_requested_at IS NOT NULL', [accountId, userId]);
       if (!owner.rows.length) return -1;
       const result = await client.query(
         `DELETE FROM messages
@@ -142,7 +149,8 @@ export async function purgeAccountMailRows(userId: string, accountId: string, { 
       );
       return result.rowCount ?? 0;
     }, { serializeKey: conversationSerializeKey(userId, accountId) });
-    if (removed <= 0) return deleted;
+    if (removed < 0) return -1;
+    if (removed === 0) return deleted;
     deleted += removed;
   }
 }
@@ -166,13 +174,17 @@ export async function deleteAccountWithProviderArtifacts(
 ): Promise<AccountDeletionResult | null> {
   return withTransaction(async client => {
     const locked = await client.query<AccountRow>(
-      `SELECT id, user_id, email_address, provider_connection_id
+      `SELECT id, user_id, email_address, provider_connection_id, deletion_requested_at
          FROM email_accounts
         WHERE id = $1 AND user_id = $2
         FOR UPDATE`,
       [accountId, userId],
     );
     if (!locked.rows[0]) return null;
+    // The fence is the user's decision. A concurrent re-enable (PUT clears it)
+    // either committed before this row lock - then the removal is cancelled -
+    // or waits until this transaction ends, so the two are serialized.
+    if (!locked.rows[0].deletion_requested_at) return { calendars: 0, addressBooks: 0, cancelled: true };
     // This transaction deletes the mailbox graph; the pool's 30 s statement
     // timeout is too short for the remaining Conversation Engine rows on a
     // large account. It still holds the same per-account advisory lock as the

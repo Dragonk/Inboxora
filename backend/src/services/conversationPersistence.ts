@@ -399,6 +399,9 @@ async function transferExclusiveProviderMappings(
        AND mapping.account_id = $2
        AND mapping.provider = moved.provider
        AND mapping.provider_thread_id = moved.provider_thread_id
+       -- Only a mapping that still points at one of the source conversations
+       -- describes this move; one owned by another conversation is untouched.
+       AND mapping.conversation_id = ANY($3::uuid[])
        AND NOT EXISTS (
          SELECT 1 FROM retained_keys retained
           WHERE retained.provider = moved.provider
