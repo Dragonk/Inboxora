@@ -179,12 +179,14 @@ describeOrSkip('native account deletion cleanup', () => {
         // The committed batch is reported, not discarded.
         expect(outcome.deleted).toBeGreaterThan(0);
         await cancel;
+        const left = Number((await query('SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1', [concurrentAccount])).rows[0].n);
+        expect(left).toBeGreaterThan(0);
+        // The reported count is exactly what was removed, not an arbitrary number.
+        expect(outcome.deleted).toBe(50 - left);
       } finally {
         canceller.release();
       }
 
-      const left = Number((await query('SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1', [concurrentAccount])).rows[0].n);
-      expect(left).toBeGreaterThan(0);
       const fence = (await query<{ deletion_requested_at: string | null }>('SELECT deletion_requested_at FROM email_accounts WHERE id=$1', [concurrentAccount])).rows[0];
       expect(fence.deletion_requested_at).toBeNull();
     } finally {

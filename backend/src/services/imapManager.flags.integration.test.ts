@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn() }));
 
 import { pool, query } from './db.js';
-import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, requireUidEpochRecheckForAllFolders, clearUidEpochRecheck, uidEpochRecheckKey, type PreparedIngestMessage } from './imapManager.js';
+import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, requireUidEpochRecheckForAllFolders, clearUidEpochRecheck, uidEpochRecheckKey, backfillCompleteKey, type PreparedIngestMessage } from './imapManager.js';
 import { purgeAccountMailRows } from './accountDeletionCleanup.js';
 import { drainMailFlagReadbacks } from './mailFlagState.js';
 import type { EmailAccountRow } from './imapManager.js';
@@ -269,7 +269,14 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
       // The recovery requirement survived the cancellation...
       expect(await readUidEpochRecheck(gmailAccountId, '[Gmail]/All Mail')).toBeTruthy();
       const accountRow = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [gmailAccountId])).rows[0];
-      // ...the connect gate honours it...
+      // ...and it is the ONLY reason the gate re-enables backfill: INBOX is
+      // marked complete and its own recheck is gone.
+      await query(
+        `INSERT INTO account_maintenance_state(account_id,key,completed_at) VALUES($1,$2,NOW())
+         ON CONFLICT (account_id,key) DO UPDATE SET completed_at = NOW()`,
+        [gmailAccountId, backfillCompleteKey('INBOX', 11)],
+      );
+      await query('DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2', [gmailAccountId, uidEpochRecheckKey('INBOX')]);
       await expect(ImapManager.prototype._shouldAutoBackfillOnConnect.call({}, accountRow)).resolves.toBe(true);
       // ...and the pass visits the normally skipped duplicate view.
       const recoveryManager = new ImapManager({ clients: new Set() });

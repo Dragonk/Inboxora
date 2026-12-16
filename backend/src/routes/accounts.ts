@@ -391,7 +391,10 @@ router.put('/:id', async (req, res) => {
 
 router.delete('/:id', async (req, res) => {
   try {
-    const { id } = req.params;
+    // UUIDs are case-insensitive in PostgreSQL but manager state (sync/backfill
+    // keys, advisory locks) is keyed by the lowercase database id. Normalize
+    // before any manager call so an uppercase request cannot look idle.
+    const id = String(req.params.id).toLowerCase();
     const userId = req.session.userId!;
     const plan = await accountDeletionPlan(userId, id);
     if (!plan) return res.status(404).json({ error: 'Account not found' });

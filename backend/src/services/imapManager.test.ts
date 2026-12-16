@@ -2759,11 +2759,17 @@ describe('account removal quiescence', () => {
       const m = makeManager();
       const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
       m.backfillRunning.add('a1:INBOX');
+      let token: string | null = 't1';
       const runs: string[] = [];
       m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
         runs.push('run');
+        if (runs.length === 2) token = null;
         return runs.length === 1 ? 'already_running' : 'complete';
       });
+      query.mockReset();
+      query.mockImplementation(async sql => ({
+        rows: String(sql).includes("details->>'token'") && token ? [{ token }] : [],
+      }));
       m._queueFolderBackfill(account, 'INBOX', { force: true });
       await vi.advanceTimersByTimeAsync(1);
       expect(runs).toEqual(['run']);
@@ -2779,8 +2785,37 @@ describe('account removal quiescence', () => {
     }
   });
 
-  it('names the folders with in-flight work for a timed-out drain', () => {
-    const m = makeManager();
+  it('retries a forced recovery that ends with a newer token, up to a bound', async () => {
+    vi.useFakeTimers();
+    try {
+      const m = makeManager();
+      const account = { id: 'a1', user_id: 'u1', email_address: 'x@example.com', imap_host: 'imap.example.com' };
+      let token: string | null = 't1';
+      const runs: string[] = [];
+      m.backfillMessages = vi.fn(async (): Promise<'complete' | 'failed' | 'already_running'> => {
+        runs.push('run');
+        if (runs.length === 2) token = null;
+        return runs.length === 1 ? 'failed' : 'complete';
+      });
+      query.mockReset();
+      query.mockImplementation(async sql => ({
+        rows: String(sql).includes("details->>'token'") && token ? [{ token }] : [],
+      }));
+      m._queueFolderBackfill(account, 'INBOX', { force: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(runs).toEqual(['run']);
+      // The run ended with a newer token pending: retry with backoff.
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(runs).toEqual(['run', 'run']);
+      // No pending token after the second run: the chain stops.
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+      expect(runs).toEqual(['run', 'run']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names the folders with in-flight work for a timed-out drain', () => {    const m = makeManager();
     m.onDemandSyncing.add('a1:INBOX');
     m.backfillRunning.add('a1:[Gmail]/All Mail');
     m.backfillRunning.add('a2:INBOX');

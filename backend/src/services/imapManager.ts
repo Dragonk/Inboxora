@@ -2301,7 +2301,8 @@ export class ImapManager {
   declare _pendingFlagSync: Set<string>;
   declare _pendingInboxSync: Set<string>;
   declare _pendingMoveUids: Map<string, number>;
-  declare _queuedFolderBackfills: Set<string>;  declare _pollOnlyAccounts: Set<string>;
+  declare _queuedFolderBackfills: Set<string>;
+  declare _folderRecoveryRetries: Map<string, number>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
   declare _snoozeWakeupRunning: boolean;
@@ -2386,6 +2387,7 @@ export class ImapManager {
     this._reconcileState = new Map(); // `${accountId}:${folder}` -> last reconciled mailbox metadata (see decideReconcileSearch)
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
     this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
+    this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> bounded retry attempt
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
     this._pendingFlagSync = new Set(); // accountId — flag sync was skipped because a full sync was running; drain after sync
@@ -3323,14 +3325,16 @@ export class ImapManager {
           while (this.backfillRunning.has(key) && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 5000));
           }
-          if (!this.backfillRunning.has(key)) {
-            result = await runOnce();
-          } else {
-            // Still running after the bound: keep the recovery requirement and
-            // try again later instead of leaving it to a reconnect.
-            const timer = setTimeout(() => this._queueFolderBackfill(account, folder, { force: true }), 60_000);
-            timer.unref?.();
-          }
+          if (!this.backfillRunning.has(key)) result = await runOnce();
+        }
+        if (force) {
+          // Any remaining token means this run did not cover the latest
+          // requirement (a newer observation, or a still-running backfill).
+          // Retry with backoff, deduplicated per folder and bounded, instead of
+          // waiting for a reconnect.
+          const pending = await readUidEpochRecheck(account.id, folder).catch(() => null);
+          if (pending) this._scheduleFolderRecoveryRetry(account, folder);
+          else this._folderRecoveryRetries.delete(key);
         }
         return result;
       } catch (caught) {
@@ -3339,6 +3343,25 @@ export class ImapManager {
         if (once) this._queuedFolderBackfills.delete(key);
       }
     });
+  }
+
+  /**
+   * Bounded, deduplicated retry for a forced folder recovery that did not clear
+   * the latest recheck token. The attempt counter is per folder and resets on a
+   * run without a pending token; the delay doubles up to 30 minutes.
+   */
+  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string): void {
+    const key = `${account.id}:${folder}`;
+    const attempt = (this._folderRecoveryRetries.get(key) ?? 0) + 1;
+    if (attempt > 6) {
+      this._folderRecoveryRetries.delete(key);
+      console.warn(`Folder recovery retries exhausted for ${logAccount(account)}/${folder}`);
+      return;
+    }
+    this._folderRecoveryRetries.set(key, attempt);
+    const delay = Math.min(60_000 * 2 ** (attempt - 1), 30 * 60_000);
+    const timer = setTimeout(() => this._queueFolderBackfill(account, folder, { force: true }), delay);
+    timer.unref?.();
   }
 
   // Extracted sync tick — runs on every interval tick for an account.
