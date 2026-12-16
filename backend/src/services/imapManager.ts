@@ -621,12 +621,15 @@ export async function requireUidEpochRecheck(accountId: string, folder: string):
 }
 
 /**
- * Mark every folder of an account for a forced UID diff.
+ * Mark every selectable folder of an account for a forced UID diff.
  *
  * Called when account removal starts: a purge can commit and then be cancelled
  * (the account re-enabled), leaving historical rows absent while the folder's
  * completion marker still claims it is indexed. The markers make the next
  * backfill run a forced diff per folder, which restores what the purge removed.
+ * Every selectable folder is marked, not only the ones with mail right now: an
+ * in-flight backfill can populate a folder that looked empty when removal
+ * started, and its rows can then be purged.
  */
 export async function requireUidEpochRecheckForAllFolders(accountId: string): Promise<void> {
   await query(
@@ -635,8 +638,6 @@ export async function requireUidEpochRecheckForAllFolders(accountId: string): Pr
        FROM folders f
       WHERE f.account_id = $1
         AND f.no_select IS NOT true
-        -- Only a folder that held mail can have lost history to the purge.
-        AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = $1 AND m.folder = f.path)
      ON CONFLICT (account_id, key) DO UPDATE
        SET completed_at = NOW(), details = EXCLUDED.details`,
     [accountId, UID_EPOCH_RECHECK_PREFIX],
@@ -3211,9 +3212,9 @@ export class ImapManager {
       );
       const keys = new Set(markers.rows.map(row => row.key));
       // A pending stale-watermark recheck outranks a completion marker. Every
-      // token belongs to a selectable folder that held mail, and
-      // backfillAllFolders visits such a folder even when its duplicate-view
-      // pattern would normally be skipped.
+      // token belongs to a selectable folder, and backfillAllFolders visits
+      // such a folder even when its duplicate-view pattern would normally be
+      // skipped.
       if ([...keys].some(key => key.startsWith(UID_EPOCH_RECHECK_PREFIX))) return true;
       if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
         logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);

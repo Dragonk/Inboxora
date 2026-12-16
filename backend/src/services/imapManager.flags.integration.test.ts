@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn() }));
 
 import { pool, query } from './db.js';
-import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, clearUidEpochRecheck, type PreparedIngestMessage } from './imapManager.js';
+import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, requireUidEpochRecheckForAllFolders, clearUidEpochRecheck, uidEpochRecheckKey, type PreparedIngestMessage } from './imapManager.js';
 import { drainMailFlagReadbacks } from './mailFlagState.js';
 import type { EmailAccountRow } from './imapManager.js';
 import { mockImapClient, mockImapManager } from '../test/imapClient.js';
@@ -199,5 +199,21 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     expect(await readUidEpochRecheck(accountId, 'INBOX')).toBe(second);
     await clearUidEpochRecheck(accountId, 'INBOX', second);
     expect(await readUidEpochRecheck(accountId, 'INBOX')).toBeNull();
+  });
+
+  it('marks selectable folders for recovery even when they are empty right now', async () => {
+    // In-flight work can populate an empty folder after the snapshot; marking
+    // every selectable folder is what covers those later rows.
+    await query("INSERT INTO folders(account_id,path,name) VALUES($1,'Archive','Archive') ON CONFLICT DO NOTHING", [accountId]);
+    await requireUidEpochRecheckForAllFolders(accountId);
+    const markers = await query<{ key: string }>(
+      "SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE 'uid_epoch_recheck:%' ORDER BY key",
+      [accountId],
+    );
+    expect(markers.rows.map(row => row.key)).toEqual(expect.arrayContaining([
+      uidEpochRecheckKey('Archive'),
+      uidEpochRecheckKey('INBOX'),
+    ]));
+    await query("DELETE FROM account_maintenance_state WHERE account_id = $1 AND key LIKE 'uid_epoch_recheck:%'", [accountId]);
   });
 });
