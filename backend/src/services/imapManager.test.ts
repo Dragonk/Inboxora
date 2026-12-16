@@ -32,7 +32,7 @@ vi.mock('./hostValidation.js', () => ({ resolveForConnection: vi.fn() }));
 vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy: vi.fn() }));
 
 import type { CollectedParts, EmailAccountRow } from './imapManager.js';
-import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline, decideReconcileSearch, planRelocateRepairFolders, backfillCompleteKey, isBackfillMarkedComplete, uidEpochRecheckKey } from './imapManager.js';
+import { ImapManager, providerProfile, makeClientCfg, attachmentTransferEncoding, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, shouldFallbackToTextPart, persistInboundCalendarInvitationFromMessage, looksLikeTextPayload, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, evaluateFolderStatusChange, runWithSyncDeadline, decideReconcileSearch, planRelocateRepairFolders, planUidEpochRecoveryFolders, backfillCompleteKey, isBackfillMarkedComplete, uidEpochRecheckKey } from './imapManager.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { EventEmitter } from 'node:events';
@@ -3005,6 +3005,30 @@ describe('_drainPendingFolderSyncs', () => {
     expect([...mgr._pendingFolderSyncs].sort()).toEqual(['acct-1:D', 'acct-1:E', 'other-account:Z']);
     await new Promise(resolve => setImmediate(resolve));
     expect(started).toEqual(['A', 'B', 'C']);
+  });
+});
+
+// ── planUidEpochRecoveryFolders — recover without populating empty views ────
+describe('planUidEpochRecoveryFolders', () => {
+  const gmail = { skipFolderPatterns: ['all mail', '[gmail]/starred', '[gmail]/important'], skipFolderNames: ['[gmail]'] };
+
+  it('keeps every maintained folder, empty or not', () => {
+    expect(planUidEpochRecoveryFolders([
+      { path: 'INBOX', has_mail: false },
+      { path: 'Projects', has_mail: false },
+      { path: 'Archive', has_mail: true },
+    ], gmail)).toEqual(['INBOX', 'Projects', 'Archive']);
+  });
+
+  it('does not populate an empty duplicate view but recovers a populated one', () => {
+    expect(planUidEpochRecoveryFolders([
+      { path: '[Gmail]/All Mail', has_mail: false },
+      { path: '[Gmail]/Important', has_mail: true },
+    ], gmail)).toEqual(['[Gmail]/Important']);
+  });
+
+  it('never marks a non-selectable namespace container', () => {
+    expect(planUidEpochRecoveryFolders([{ path: '[Gmail]', has_mail: false }], gmail)).toEqual([]);
   });
 });
 

@@ -99,9 +99,10 @@ a longer statement timeout. Every purge batch locks the account row and checks
 that the request's deletion generation (a UUID, not the timestamp) is still the
 current one, so re-enabling the account - or starting a newer deletion - really
 cancels the cleanup, and the rows already removed are still reported. Re-enabling
-also requests a reindex and marks every folder for a forced UID diff, so native
-accounts rebuild from a baseline and IMAP accounts restore the history the purge
-removed instead of trusting an old cursor or completion marker.
+also requests a reindex and marks every maintained folder for a forced UID diff
+(a duplicate view only when it already held mail), so native accounts rebuild from
+a baseline and IMAP accounts restore the history the purge removed without
+populating a deliberately empty view.
 
 ### Upgrade requirements
 

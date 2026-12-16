@@ -621,26 +621,56 @@ export async function requireUidEpochRecheck(accountId: string, folder: string):
 }
 
 /**
- * Mark every selectable folder of an account for a forced UID diff.
+ * Which folders need a recovery UID diff after a cancelled removal.
+ *
+ * Every folder the app maintains is included even when it is empty right now:
+ * in-flight backfill work can populate it before the purge. A duplicate-view
+ * folder the provider profile deliberately skips (Gmail All Mail/Starred/
+ * Important) is included only when it already held mail - recovery must not
+ * populate a view the app intentionally keeps empty.
+ */
+export function planUidEpochRecoveryFolders(
+  rows: Array<{ path: string; has_mail: boolean }>,
+  { skipFolderPatterns = [], skipFolderNames = [] }: { skipFolderPatterns?: string[]; skipFolderNames?: string[] } = {},
+): string[] {
+  return rows
+    .filter(row => {
+      const lower = row.path.toLowerCase();
+      const skipped = skipFolderPatterns.some(pattern => lower.includes(pattern)) || skipFolderNames.includes(lower);
+      return !skipped || row.has_mail;
+    })
+    .map(row => row.path);
+}
+
+/**
+ * Mark folders of an account for a forced UID diff.
  *
  * Called when account removal starts: a purge can commit and then be cancelled
  * (the account re-enabled), leaving historical rows absent while the folder's
  * completion marker still claims it is indexed. The markers make the next
  * backfill run a forced diff per folder, which restores what the purge removed.
- * Every selectable folder is marked, not only the ones with mail right now: an
- * in-flight backfill can populate a folder that looked empty when removal
- * started, and its rows can then be purged.
+ * See planUidEpochRecoveryFolders for the folder selection.
  */
 export async function requireUidEpochRecheckForAllFolders(accountId: string): Promise<void> {
+  const account = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [accountId])).rows[0];
+  if (!account) return;
+  const profile = providerProfile(account);
+  const rows = (await query<{ path: string; has_mail: boolean }>(
+    `SELECT f.path,
+            EXISTS (SELECT 1 FROM messages m WHERE m.account_id = f.account_id AND m.folder = f.path) AS has_mail
+       FROM folders f
+      WHERE f.account_id = $1 AND f.no_select IS NOT true`,
+    [accountId],
+  )).rows;
+  const paths = planUidEpochRecoveryFolders(rows, profile);
+  if (!paths.length) return;
   await query(
     `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
-     SELECT $1, $2 || f.path, NOW(), jsonb_build_object('token', gen_random_uuid())
-       FROM folders f
-      WHERE f.account_id = $1
-        AND f.no_select IS NOT true
+     SELECT $1, $2 || path, NOW(), jsonb_build_object('token', gen_random_uuid())
+       FROM unnest($3::text[]) AS path
      ON CONFLICT (account_id, key) DO UPDATE
        SET completed_at = NOW(), details = EXCLUDED.details`,
-    [accountId, UID_EPOCH_RECHECK_PREFIX],
+    [accountId, UID_EPOCH_RECHECK_PREFIX, paths],
   );
 }
 
