@@ -137,25 +137,43 @@ describeOrSkip('native account deletion cleanup', () => {
         [concurrentAccount],
       );
 
-      const purge = purgeAccountMailRows(concurrentUser, concurrentAccount, { batchSize: 1, expectedGeneration: generation });
-      // Wait until a batch has committed with the fence still set, so the
-      // cancellation below provably arrives after a batch read it.
-      const deadline = Date.now() + 5000;
-      let remaining = 50;
-      while (remaining === 50 && Date.now() < deadline) {
-        remaining = Number((await query('SELECT COUNT(*)::int AS n FROM messages WHERE account_id=$1', [concurrentAccount])).rows[0].n);
-        if (remaining === 50) await new Promise(resolve => setTimeout(resolve, 5));
-      }
-      expect(remaining).toBeLessThan(50);
+      // Hold each batch's account row lock long enough to observe the second
+      // session waiting on it (the trigger only affects this test account).
+      await query(`CREATE OR REPLACE FUNCTION _purge_delay() RETURNS trigger AS $$
+        BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END; $$ LANGUAGE plpgsql;`);
+      await query(`CREATE TRIGGER _purge_delay_trigger BEFORE DELETE ON messages
+        FOR EACH ROW WHEN (OLD.account_id = '${concurrentAccount}'::uuid) EXECUTE FUNCTION _purge_delay();`);
 
-      // The second session is the PUT that re-enables the account: it waits on
-      // the batch row lock, then commits between two batches.
+      const purge = purgeAccountMailRows(concurrentUser, concurrentAccount, { batchSize: 1, expectedGeneration: generation });
+      const waitFor = async (predicate: () => Promise<boolean>, label: string) => {
+        const deadline = Date.now() + 5000;
+        while (!(await predicate())) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      };
+
       const canceller = await pool.connect();
       try {
+        // Wait until a purge batch is inside its DELETE, i.e. holding the lock.
+        await waitFor(async () => (await query(
+          "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE 'DELETE FROM messages%'",
+        )).rows.length > 0, 'an active purge batch');
+
+        // The second session is the PUT that re-enables the account.
+        const cancellerPid = (await canceller.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid;
         const cancel = canceller.query(
           'UPDATE email_accounts SET deletion_requested_at = NULL, deletion_generation = NULL WHERE id = $1',
           [concurrentAccount],
         );
+        cancel.catch(() => {});
+        // Not just "started": the cancellation must be WAITING on the batch's
+        // account row lock, which is the ordering this test is about.
+        await waitFor(async () => (await query(
+          "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+          [cancellerPid],
+        )).rows.length > 0, 'the cancellation to wait for the batch lock');
+
         await expect(purge).resolves.toBe(-1);
         await cancel;
       } finally {
@@ -167,6 +185,8 @@ describeOrSkip('native account deletion cleanup', () => {
       const fence = (await query<{ deletion_requested_at: string | null }>('SELECT deletion_requested_at FROM email_accounts WHERE id=$1', [concurrentAccount])).rows[0];
       expect(fence.deletion_requested_at).toBeNull();
     } finally {
+      await query('DROP TRIGGER IF EXISTS _purge_delay_trigger ON messages');
+      await query('DROP FUNCTION IF EXISTS _purge_delay()');
       await query('DELETE FROM users WHERE id = $1', [concurrentUser]);
     }
   }, 30000);
