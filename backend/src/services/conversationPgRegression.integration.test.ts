@@ -331,9 +331,9 @@ describeOrSkip('CE v2 PostgreSQL regression tests', () => {
     }, 60000);
   });
 
-  // ── E2. Rebuild write atomicity — mid-batch failure rolls back entire batch ────
+  // ── E2. Rebuild write isolation — a mid-batch failure is recorded, not fatal ──
   describe('E2. Rebuild write atomicity', () => {
-    it('mid-batch failure rolls back entire batch and checkpoint is not advanced', async () => {
+    it('mid-batch failure is isolated, recorded and the rest of the batch commits', async () => {
       // Seed 3 messages that would produce real CE mutations
       await insertMessage({ messageId: '<atomic-001@example.test>', subject: 'Atomic 1', fromEmail: 'alice@example.test', folder: 'INBOX', isRead: false, uid: 1, date: new Date('2026-01-15T10:00:00Z') });
       await insertMessage({ messageId: '<atomic-002@example.test>', subject: 'Re: Atomic 1', fromEmail: 'me@example.test', toAddresses: [{ email: 'alice@example.test' }], folder: 'Sent', isRead: true, uid: 2, date: new Date('2026-01-15T11:00:00Z'), inReplyTo: '<atomic-001@example.test>', references: '<atomic-001@example.test>' });
@@ -393,29 +393,30 @@ describeOrSkip('CE v2 PostgreSQL regression tests', () => {
         EXECUTE FUNCTION _ce_atomicity_fail();
       `);
 
-      // Run rebuild — should process messages 1 and 2, then fail on message 3
-      // The trigger raises an exception on UPDATE of message 3, which causes the
-      // serializable transaction to roll back the entire batch.
-      await expect(rebuildConversationCopies({ userId: TEST_USER_ID, accountId: TEST_ACCOUNT_ID, limit: 500, dryRun: false, force: true }))
-        .rejects.toThrow();
+      // Run rebuild: messages 1 and 2 commit, message 3 fails inside its own
+      // savepoint. The batch is not discarded: the failed row is recorded in
+      // conversation_ingest_failures for the retry worker and the rebuild
+      // reports it, so one poisoned row cannot block the whole rebuild.
+      const failedBatch = await rebuildConversationCopies({ userId: TEST_USER_ID, accountId: TEST_ACCOUNT_ID, limit: 500, dryRun: false, force: true });
+      expect(failedBatch.failed).toBe(1);
+      expect(failedBatch.updated).toBe(2);
 
-      // The entire batch should have been rolled back — no partial CE mutations
+      // The two healthy rows are projected; the third one is left for retry.
       const ceRows = await query('SELECT conversation_id, logical_message_id FROM messages WHERE account_id = $1 AND conversation_id IS NOT NULL', [TEST_ACCOUNT_ID]);
-      expect(ceRows.rows.length).toBe(0);
+      expect(ceRows.rows.length).toBe(2);
+      const recorded = await query(`SELECT 1 FROM conversation_ingest_failures WHERE user_id = $1 AND account_id = $2 AND operation = 'conversation-rebuild' AND resolved_at IS NULL`, [TEST_USER_ID, TEST_ACCOUNT_ID]);
+      expect(recorded.rows.length).toBe(1);
 
-      // Checkpoint should NOT have been advanced (the batch was rolled back)
+      // Checkpoint is advanced: every row of the batch was either projected or recorded.
       const cp = await query<CheckpointRow>('SELECT status FROM conversation_rebuild_checkpoints WHERE user_id = $1 AND scope_account_id = $2', [TEST_USER_ID, TEST_ACCOUNT_ID]);
-      // Either no checkpoint exists, or it's not 'complete'
-      const [checkpoint] = cp.rows;
-      if (checkpoint !== undefined) {
-        expect(checkpoint.status).not.toBe('complete');
-      }
+      expect(cp.rows[0]?.status).toBe('complete');
 
-      // Now remove the trigger simulating the broken message and retry — should succeed
+      // Now remove the trigger simulating the broken message and retry — the
+      // remaining row is projected and nothing is left behind.
       await query('DROP TRIGGER IF EXISTS _ce_atomicity_trigger ON messages');
       await query('DROP FUNCTION IF EXISTS _ce_atomicity_fail()');
       const result = await rebuildConversationCopies({ userId: TEST_USER_ID, accountId: TEST_ACCOUNT_ID, limit: 500, dryRun: false, force: true });
-      expect(result.updated).toBe(3);
+      expect(result.failed).toBe(0);
 
       // Verify that the batch was successfully applied
       const finalCeRows = await query('SELECT conversation_id, logical_message_id FROM messages WHERE account_id = $1 AND conversation_id IS NOT NULL', [TEST_ACCOUNT_ID]);

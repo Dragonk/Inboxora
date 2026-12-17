@@ -19,7 +19,8 @@ import { isUuid, uuidParam } from '../utils/uuid.js';
 import { toAppError } from '../utils/errors.js';
 import { cutOverMicrosoftMailAccount } from '../services/providerMailCutover.js';
 import { releaseProviderPushForConnection } from '../services/providerPushLifecycle.js';
-import { accountDeletionPlan, deleteAccountWithProviderArtifacts } from '../services/accountDeletionCleanup.js';
+import { accountDeletionPlan, deleteAccountWithProviderArtifacts, purgeAccountMailRows } from '../services/accountDeletionCleanup.js';
+import { requireUidEpochRecheckForAllFolders } from '../services/imapManager.js';
 import { createNativeMailAccount, describeNativeCandidates, nativeProviderReadiness } from '../services/nativeAccountService.js';
 import { classifyProviderAccountById } from '../services/providerAccountClassifier.js';
 import { describeAccountProviderFeatures } from '../services/accountProviderFeatures.js';
@@ -311,6 +312,19 @@ router.put('/:id', async (req, res) => {
     }
   }
 
+  // Re-enabling an account cancels a pending removal. If the removal had started,
+  // the purge may already have deleted mail while the provider sync cursor
+  // survived, so a reindex is requested too: the next sync run rebuilds from a
+  // baseline instead of applying a valid cursor to an emptied mailbox.
+  if (updates.enabled === true) {
+    sets.push('reindex_requested_at = CASE WHEN deletion_requested_at IS NOT NULL THEN NOW() ELSE reindex_requested_at END');
+    // A cancellation starts a new recovery request: a previous request's error
+    // must not make the fresh request look failed before its worker reports.
+    sets.push('reindex_error = CASE WHEN deletion_requested_at IS NOT NULL THEN NULL ELSE reindex_error END');
+    sets.push('deletion_requested_at = NULL');
+    sets.push('deletion_generation = NULL');
+  }
+
   // Write the core columns (if any changed), then let plugins persist their own owned fields into
   // their stores (GTD: gtd_enabled/gtd_folders → plugin_account_config). A request may touch ONLY
   // plugin fields (e.g. the GTD enable toggle), in which case there are no core columns to write —
@@ -380,13 +394,28 @@ router.put('/:id', async (req, res) => {
 
 router.delete('/:id', async (req, res) => {
   try {
-    const { id } = req.params;
+    // UUIDs are case-insensitive in PostgreSQL but manager state (sync/backfill
+    // keys, advisory locks) is keyed by the lowercase database id. Normalize
+    // before any manager call so an uppercase request cannot look idle.
+    const id = String(req.params.id).toLowerCase();
     const userId = req.session.userId!;
     const plan = await accountDeletionPlan(userId, id);
     if (!plan) return res.status(404).json({ error: 'Account not found' });
     if (plan.invitationReferences > 0) {
       return res.status(409).json({ error: 'This account is still used to send calendar invitations. Cancel or transfer those invitations before deleting it.' });
     }
+
+    // Durable fence before any irreversible cleanup: enabled=false stops the
+    // connect/sync/health paths, and the timestamp records that a removal is in
+    // progress if the final delete cannot finish. Its value is also the
+    // generation of this request: a later cancel + new delete gets a new stamp,
+    // so the cleanup of the first one cannot continue under the second.
+    const fenceRow = (await query<{ deletion_generation: string | null }>(
+      'UPDATE email_accounts SET enabled = false, deletion_requested_at = COALESCE(deletion_requested_at, NOW()), deletion_generation = COALESCE(deletion_generation, gen_random_uuid()) WHERE id = $1 AND user_id = $2 RETURNING deletion_generation',
+      [id, userId],
+    )).rows[0];
+    if (!fenceRow?.deletion_generation) return res.status(404).json({ error: 'Account not found' });
+    const deletionGeneration = fenceRow.deletion_generation;
 
     // Stop provider-side push while the credentials/connection still exist.
     // Only connections that become unused are released; shared connections are
@@ -396,20 +425,65 @@ router.delete('/:id', async (req, res) => {
         .catch(error => console.warn('Provider push cleanup after account delete failed:', error instanceof Error ? error.message : error));
     }
 
-    const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan);
-    if (!deleted) return res.status(404).json({ error: 'Account not found' });
-
-    // Disconnect IMAP afterward — fire-and-forget so a slow server logout
-    // doesn't block the response.
-    imapManager.disconnectAccount(id).catch(err =>
-      console.error(`Disconnect error after delete for ${id}:`, err.message)
+    // Stop the mailbox before deleting it: a live sync or backfill that keeps
+    // inserting while the account graph is being removed both extends the
+    // deletion and can deadlock with it. Waiting here is bounded by the IMAP
+    // logout command timeout.
+    await imapManager.disconnectAccount(id).catch(error =>
+      console.warn(`Disconnect error before delete for ${id}:`, error instanceof Error ? error.message : error)
     );
-    res.json({
-      ok: true,
-      removedProviderConnections: plan.connectionsToDelete.length,
-      removedCalendars: deleted.calendars,
-      removedAddressBooks: deleted.addressBooks,
-    });
+    // A backfill that passed its enabled check before the fence may still
+    // commit one batch; let it drain before the purge starts.
+    const quiescent = await imapManager.waitForAccountQuiescence(id);
+    if (!quiescent) {
+      console.warn(`Account ${id} still had running sync/backfill work after disconnect; continuing with the bounded purge`);
+    }
+
+    // A later cancellation (re-enable) must restore history the purge removed:
+    // IMAP does not consume reindex_requested_at, so mark folders for a forced
+    // UID diff. This runs after the drain on purpose: a folder that an in-flight
+    // sync (for example an opened Gmail All Mail) populated meanwhile is seen as
+    // populated and recovered, while a still-empty duplicate view is not marked.
+    // If the drain timed out, the folders still active are marked explicitly.
+    // The markers disappear with the account if removal finishes.
+    await requireUidEpochRecheckForAllFolders(id, quiescent ? {} : { extraFolders: imapManager.activeRecoveryFolders(id) });
+
+    // The message rows are the bulk of the cascade. Removing them in bounded
+    // batches keeps every transaction well under the statement timeout and
+    // makes a retry continue where the previous run stopped; the final account
+    // delete then only has the Conversation Engine graph left.
+    try {
+      const purged = await purgeAccountMailRows(userId, id, { expectedGeneration: deletionGeneration });
+      // The fence disappeared or was replaced mid-purge: the account was
+      // re-enabled (or deletion was requested again), so stop - and still report
+      // the rows that were already removed.
+      if (purged.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged.deleted });
+
+      const deleted = await deleteAccountWithProviderArtifacts(userId, id, plan, { expectedGeneration: deletionGeneration });
+      if (!deleted) return res.status(404).json({ error: 'Account not found' });
+      if (deleted.cancelled) return res.json({ ok: true, cancelled: true, removedMessages: purged.deleted });
+
+      res.json({
+        ok: true,
+        removedProviderConnections: plan.connectionsToDelete.length,
+        removedCalendars: deleted.calendars,
+        removedAddressBooks: deleted.addressBooks,
+        removedMessages: purged.deleted,
+      });
+    } catch (error) {
+      // The purge may have committed before the final delete failed (a concurrent
+      // calendar invitation is the known cause). Keep the state explicit: the
+      // account stays fenced and its error says what to do next.
+      await query(
+        'UPDATE email_accounts SET sync_error = $3 WHERE id = $1 AND user_id = $2 AND deletion_requested_at IS NOT NULL AND deletion_generation = $4',
+        [id, userId, 'Account removal did not finish. Cancel or transfer calendar invitations, then delete the account again.', deletionGeneration],
+      ).catch(statusError => {
+        // The deletion error is more important, but an operator must know the
+        // recovery reason was not stored either.
+        console.warn(`Could not store the removal reason for account ${id}:`, statusError instanceof Error ? statusError.message : statusError);
+      });
+      throw error;
+    }
   } catch (caught) {
     const err = toAppError(caught);
     if (err.code === '23503') {

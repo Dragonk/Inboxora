@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const { withTransaction } = vi.hoisted(() => ({ withTransaction: vi.fn() }));
-vi.mock('./db.js', () => ({ withTransaction }));
+const { withTransaction, query } = vi.hoisted(() => ({ withTransaction: vi.fn(), query: vi.fn() }));
+vi.mock('./db.js', () => ({ withTransaction, query }));
 
 import {
   claimConversationIngestFailures,
+  hasUnresolvedConversationIngestFailures,
   recordConversationIngestFailure,
   resolveConversationIngestFailure,
   resolveConversationIngestFailuresForMessage,
@@ -85,5 +86,16 @@ describe('conversation ingest failures', () => {
       expect.stringContaining('UPDATE conversation_ingest_failures SET resolved_at = NOW()'),
       ['u1', 'm1'],
     );
+  });
+
+  it('reports unresolved failures as incomplete persistence, scoped to a folder', async () => {
+    query.mockResolvedValueOnce({ rows: [{ exists: 1 }] });
+    await expect(hasUnresolvedConversationIngestFailures('a1', 'INBOX')).resolves.toBe(true);
+    expect(String(query.mock.calls[0][0])).toContain('f.resolved_at IS NULL');
+    expect(query.mock.calls[0][1]).toEqual(['a1', 'INBOX']);
+
+    query.mockResolvedValueOnce({ rows: [] });
+    await expect(hasUnresolvedConversationIngestFailures('a1')).resolves.toBe(false);
+    expect(query.mock.calls[1][1]).toEqual(['a1', null]);
   });
 });

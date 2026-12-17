@@ -1479,6 +1479,7 @@
     "rebuildRunning": "正在重建…",
     "rebuildResultDry": "已检查 {{scanned}} 封邮件 — {{changes}} 封将有变化。未写入任何内容。",
     "rebuildResultApplied": "已检查 {{scanned}} 封邮件 — {{changes}} 封已重新分组。",
+    "rebuildResultFailed": "{{failed}} 封邮件未能重新分组，已加入重试队列。",
     "rebuildNoChanges": "无需操作：邮件已经分组。",
     "rebuildRateLimited": "刚刚已启动过一次重建。请等待一分钟后重试。",
     "rebuildFailed": "无法启动重建：{{message}}",

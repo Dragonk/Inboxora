@@ -211,6 +211,7 @@ jobs:
             src/services/carddavUneditedContact.integration.test.ts \
             src/services/calendarOccurrences.integration.test.ts \
             src/services/genericImapThreading.integration.test.ts \
+            src/services/conversationImapIdentity.integration.test.ts \
             src/services/providerMailCutover.integration.test.ts \
             src/services/providerGoogleMailCutover.integration.test.ts \
             src/services/imapTransportGuard.integration.test.ts \

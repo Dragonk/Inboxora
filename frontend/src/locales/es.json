@@ -1498,6 +1498,7 @@
     "rebuildRunning": "Reconstruyendo…",
     "rebuildResultDry": "{{scanned}} mensajes revisados — {{changes}} cambiarían. No se escribió nada.",
     "rebuildResultApplied": "{{scanned}} mensajes revisados — {{changes}} reagrupados.",
+    "rebuildResultFailed": "{{failed}} mensajes no se pudieron reagrupar y se encolaron para reintentar.",
     "rebuildNoChanges": "Nada que hacer: tus mensajes ya están agrupados.",
     "rebuildRateLimited": "Se inició una reconstrucción hace un momento. Espera un minuto e inténtalo de nuevo.",
     "rebuildFailed": "No se pudo iniciar la reconstrucción: {{message}}",

@@ -11,7 +11,7 @@ import { rebuildConversationCopies as __mock_rebuild } from './conversationRebui
 
 const rebuild = vi.mocked(__mock_rebuild);
 
-const batchResult = { scanned: 0, updated: 0, wouldChange: 0, changed: 0, complete: true, next: null, dryRun: true, batches: 1, totalScanned: 0, totalUpdated: 0 };
+const batchResult = { scanned: 0, updated: 0, wouldChange: 0, changed: 0, failed: 0, complete: true, next: null, dryRun: true, batches: 1, totalScanned: 0, totalUpdated: 0 };
 
 describe('conversation rebuild jobs', () => {
   beforeEach(() => {

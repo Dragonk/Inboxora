@@ -44,10 +44,16 @@ export async function retryConversationIngestFailures({ userId = null, limit = 2
           identities,
           provider: providerIdentityForCopy(row.rows[0], row.rows[0]),
           userId: failure.user_id,
+          // A rebuild repairs provisional legacy assignments; an ordinary
+          // ingest retry must preserve them. The checkpoint already passed the
+          // row, so the retry has to reach the same verdict the rebuild would.
+          repairExisting: failure.operation === 'conversation-rebuild',
         });
         await client.query(
-          'UPDATE conversation_ingest_failures SET resolved_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND message_row_id = $2 AND resolved_at IS NULL',
-          [failure.user_id, failure.message_row_id],
+          // Only the claimed failure: an ordinary retry must not resolve a
+          // rebuild failure that still needs the repair mode.
+          'UPDATE conversation_ingest_failures SET resolved_at = NOW(), updated_at = NOW() WHERE id = $1 AND user_id = $2',
+          [failure.id, failure.user_id],
         );
         return persistResult;
       }, { serializable: true, serializeKey });

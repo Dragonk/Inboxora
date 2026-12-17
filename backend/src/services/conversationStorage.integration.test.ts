@@ -66,7 +66,7 @@ describePg('conversation storage and ingest transactions (issue #16)', () => {
     const id = await insert();
     const guard = await pool.connect();
     const key = conversationSerializeKey(userId, accountId);
-    let operation: Promise<void> | undefined;
+    let operation: Promise<boolean> | undefined;
     let beforeUnlock: StoredRow | undefined;
     // The serialize lock is tried, not waited for: a backend blocked in
     // wait_event='advisory' would mean a pool client is pinned by the wait.

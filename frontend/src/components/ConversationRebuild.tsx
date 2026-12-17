@@ -35,6 +35,7 @@ interface RebuildResult {
   scanned?: number;
   would_change?: number;
   changed?: number;
+  failed?: number;
   dryRun?: boolean;
 }
 
@@ -51,13 +52,22 @@ function ResultSummary({ result, t, language }: { result: RebuildResult; t: Tran
   const scanned = format.format(result?.scanned ?? 0);
   const changes = format.format(result?.would_change ?? result?.changed ?? 0);
   const dryRun = result?.dryRun !== false;
+  const failed = result?.failed ?? 0;
   const nothingToDo = (result?.would_change ?? result?.changed ?? 0) === 0;
-  const key = nothingToDo
-    ? 'conversation.rebuildNoChanges'
+  // A batch can reject rows while reporting zero changes; "already grouped"
+  // would contradict the retry notice below it.
+  const key = failed > 0
+    ? dryRun ? 'conversation.rebuildResultDry' : 'conversation.rebuildResultApplied'
+    : nothingToDo ? 'conversation.rebuildNoChanges'
     : dryRun ? 'conversation.rebuildResultDry' : 'conversation.rebuildResultApplied';
-  return <p className="settings-choice-description" data-testid="conversation-rebuild-result">
-    {t(key, { scanned, changes })}
-  </p>;
+  return <>
+    <p className="settings-choice-description" data-testid="conversation-rebuild-result">
+      {t(key, { scanned, changes })}
+    </p>
+    {failed > 0 && <p className="settings-choice-description" data-testid="conversation-rebuild-failed">
+      {t('conversation.rebuildResultFailed', { failed: format.format(failed) })}
+    </p>}
+  </>;
 }
 
 export default function ConversationRebuild() {

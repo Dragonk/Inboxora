@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn() }));
 
 import { pool, query } from './db.js';
-import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, type PreparedIngestMessage } from './imapManager.js';
+import { ImapManager, upsertIngestedMessageRow, ingestPreparedMessages, readUidEpochRecheck, requireUidEpochRecheck, requireUidEpochRecheckForAllFolders, clearUidEpochRecheck, uidEpochRecheckKey, backfillCompleteKey, type PreparedIngestMessage } from './imapManager.js';
+import { purgeAccountMailRows } from './accountDeletionCleanup.js';
 import { drainMailFlagReadbacks } from './mailFlagState.js';
 import type { EmailAccountRow } from './imapManager.js';
 import { mockImapClient, mockImapManager } from '../test/imapClient.js';
@@ -81,7 +82,7 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     // that precise changedSince response without any external account/network.
     const calls: Array<{ range: string; changedSince?: bigint }> = [];
     const client = mockImapClient({
-      mailbox: { path: 'INBOX', exists: 300, uidValidity: 7n, uidNext: 301, highestModseq: 2n },
+      mailbox: { path: 'INBOX', exists: 300, uidValidity: 7n, uidNext: 7000, highestModseq: 2n },
       capabilities: new Map([['CONDSTORE', true]]),
       enabled: new Set(['CONDSTORE']),
       getMailboxLock: async () => ({ release() {} }),
@@ -182,5 +183,129 @@ describe.skipIf(!enabled)('IMAP protected flags (synthetic PostgreSQL)', () => {
     await manager._applyFlagUpdates(account, 'INBOX', [{ uid: 1, isRead: false, isStarred: false }]);
     expect(await message()).toEqual({ is_read: true, is_starred: false });
     expect((await query('SELECT message_id FROM mail_flag_readbacks WHERE message_id = $1', [messageId])).rows).toHaveLength(1);
+  });
+
+  it('replaces the recheck token on every observation and clears only the matching one', async () => {
+    await requireUidEpochRecheck(accountId, 'INBOX');
+    const first = await readUidEpochRecheck(accountId, 'INBOX');
+    // A repeated observation (after an in-flight run's UID search) must not keep
+    // the token that run captured.
+    await requireUidEpochRecheck(accountId, 'INBOX');
+    const second = await readUidEpochRecheck(accountId, 'INBOX');
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
+
+    await clearUidEpochRecheck(accountId, 'INBOX', first);
+    expect(await readUidEpochRecheck(accountId, 'INBOX')).toBe(second);
+    await clearUidEpochRecheck(accountId, 'INBOX', second);
+    expect(await readUidEpochRecheck(accountId, 'INBOX')).toBeNull();
+  });
+
+  it('marks selectable folders for recovery even when they are empty right now', async () => {
+    // In-flight work can populate an empty folder after the snapshot; marking
+    // every selectable folder is what covers those later rows.
+    await query("INSERT INTO folders(account_id,path,name) VALUES($1,'Archive','Archive') ON CONFLICT DO NOTHING", [accountId]);
+    await requireUidEpochRecheckForAllFolders(accountId);
+    const markers = await query<{ key: string }>(
+      "SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE 'uid_epoch_recheck:%' ORDER BY key",
+      [accountId],
+    );
+    expect(markers.rows.map(row => row.key)).toEqual(expect.arrayContaining([
+      uidEpochRecheckKey('Archive'),
+      uidEpochRecheckKey('INBOX'),
+    ]));
+    await query("DELETE FROM account_maintenance_state WHERE account_id = $1 AND key LIKE 'uid_epoch_recheck:%'", [accountId]);
+  });
+
+  it('recovers a duplicate view after a cancelled partial purge', async () => {
+    const gmailAccountId = randomUUID();
+    await query(`INSERT INTO email_accounts(id,user_id,name,email_address,protocol,imap_host,mail_transport)
+      VALUES($1,$2,'Gmail recovery','gmail-recovery@example.test','imap','imap.gmail.com','imap_smtp')`, [gmailAccountId, userId]);
+    const waitFor = async (predicate: () => Promise<boolean>, label: string) => {
+      const deadline = Date.now() + 5000;
+      while (!(await predicate())) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    };
+    try {
+      // All Mail starts empty and an on-demand sync is in flight while removal
+      // begins: its rows land during the drain, after the removal fence.
+      await query(`INSERT INTO folders(account_id,path,name,uid_validity)
+        VALUES($1,'INBOX','Inbox',11),($1,'[Gmail]/All Mail','All Mail',12)`, [gmailAccountId]);
+      await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject)
+        VALUES($1,1,'INBOX','<recovery-1@example.test>','one')`, [gmailAccountId]);
+      const generation = (await query<{ deletion_generation: string }>(
+        'UPDATE email_accounts SET deletion_requested_at = NOW(), deletion_generation = gen_random_uuid() WHERE id = $1 RETURNING deletion_generation',
+        [gmailAccountId],
+      )).rows[0].deletion_generation;
+      const removalManager = new ImapManager({ clients: new Set() });
+      clearInterval(removalManager._healthCheckTimer);
+      clearInterval(removalManager._snippetSchedulerTimer);
+      removalManager.onDemandSyncing.add(`${gmailAccountId}:[Gmail]/All Mail`);
+      const inFlightSync = (async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await query(`INSERT INTO messages(account_id,uid,folder,message_id,subject)
+          VALUES($1,2,'[Gmail]/All Mail','<recovery-2@example.test>','two'),
+                 ($1,3,'[Gmail]/All Mail','<recovery-3@example.test>','three')`, [gmailAccountId]);
+        removalManager.onDemandSyncing.delete(`${gmailAccountId}:[Gmail]/All Mail`);
+      })();
+      await expect(removalManager.waitForAccountQuiescence(gmailAccountId, 5000)).resolves.toBe(true);
+      await inFlightSync;
+      // Marking runs after the drain (as the route does), so the rows the
+      // in-flight sync wrote are visible and the folder gets its recheck.
+      await requireUidEpochRecheckForAllFolders(gmailAccountId);
+      expect(await readUidEpochRecheck(gmailAccountId, '[Gmail]/All Mail')).toBeTruthy();
+
+      // Slow each batch so the second session provably cancels mid-purge.
+      await query(`CREATE OR REPLACE FUNCTION _flags_purge_delay() RETURNS trigger AS $$
+        BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END; $$ LANGUAGE plpgsql;`);
+      await query(`CREATE TRIGGER _flags_purge_delay_trigger BEFORE DELETE ON messages
+        FOR EACH ROW WHEN (OLD.account_id = '${gmailAccountId}'::uuid) EXECUTE FUNCTION _flags_purge_delay();`);
+      const purge = purgeAccountMailRows(userId, gmailAccountId, { batchSize: 1, expectedGeneration: generation });
+      await waitFor(async () => (await query(
+        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE 'DELETE FROM messages%'",
+      )).rows.length > 0, 'an active purge batch');
+      const canceller = await pool.connect();
+      try {
+        const cancellerPid = (await canceller.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+        const cancel = canceller.query('UPDATE email_accounts SET deletion_requested_at = NULL, deletion_generation = NULL WHERE id = $1', [gmailAccountId]);
+        cancel.catch(() => {});
+        await waitFor(async () => (await query(
+          "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'", [cancellerPid],
+        )).rows.length > 0, 'the cancellation to wait for the batch lock');
+        await expect(purge).resolves.toMatchObject({ cancelled: true });
+        await cancel;
+      } finally {
+        canceller.release();
+      }
+
+      // The recovery requirement survived the cancellation...
+      expect(await readUidEpochRecheck(gmailAccountId, '[Gmail]/All Mail')).toBeTruthy();
+      const accountRow = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [gmailAccountId])).rows[0];
+      // ...and it is the ONLY reason the gate re-enables backfill: INBOX is
+      // marked complete and its own recheck is gone.
+      await query(
+        `INSERT INTO account_maintenance_state(account_id,key,completed_at) VALUES($1,$2,NOW())
+         ON CONFLICT (account_id,key) DO UPDATE SET completed_at = NOW()`,
+        [gmailAccountId, backfillCompleteKey('INBOX', 11)],
+      );
+      await query('DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2', [gmailAccountId, uidEpochRecheckKey('INBOX')]);
+      await expect(ImapManager.prototype._shouldAutoBackfillOnConnect.call({}, accountRow)).resolves.toBe(true);
+      // ...and the pass visits the normally skipped duplicate view.
+      const recoveryManager = new ImapManager({ clients: new Set() });
+      clearInterval(recoveryManager._healthCheckTimer);
+      clearInterval(recoveryManager._snippetSchedulerTimer);
+      vi.spyOn(recoveryManager, 'backfillMessages').mockResolvedValue('complete');
+      vi.spyOn(recoveryManager, 'refreshBulkFlags').mockResolvedValue(undefined);
+      vi.spyOn(recoveryManager, 'startSnippetIndexer').mockResolvedValue(undefined);
+      await recoveryManager.backfillAllFolders(accountRow);
+      expect(recoveryManager.backfillMessages).toHaveBeenCalledWith(accountRow, '[Gmail]/All Mail');
+    } finally {
+      await query('DROP TRIGGER IF EXISTS _flags_purge_delay_trigger ON messages');
+      await query('DROP FUNCTION IF EXISTS _flags_purge_delay()');
+      await query('DELETE FROM email_accounts WHERE id = $1', [gmailAccountId]);
+    }
   });
 });

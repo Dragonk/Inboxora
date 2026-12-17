@@ -1498,6 +1498,7 @@
     "rebuildRunning": "Reconstruction…",
     "rebuildResultDry": "{{scanned}} messages analysés — {{changes}} changeraient. Rien n'a été écrit.",
     "rebuildResultApplied": "{{scanned}} messages analysés — {{changes}} regroupés.",
+    "rebuildResultFailed": "{{failed}} messages n’ont pas pu être regroupés et ont été mis en file pour un nouvel essai.",
     "rebuildNoChanges": "Rien à faire : vos messages sont déjà regroupés.",
     "rebuildRateLimited": "Une reconstruction vient d'être lancée. Attendez une minute avant de réessayer.",
     "rebuildFailed": "La reconstruction n'a pas pu démarrer : {{message}}",

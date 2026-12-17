@@ -1479,6 +1479,7 @@
     "rebuildRunning": "Přestavba…",
     "rebuildResultDry": "Zkontrolováno zpráv: {{scanned}} — změnilo by se: {{changes}}. Nic nebylo zapsáno.",
     "rebuildResultApplied": "Zkontrolováno zpráv: {{scanned}} — přeseskupeno: {{changes}}.",
+    "rebuildResultFailed": "{{failed}} zpráv se nepodařilo přeseskupit a byly zařazeny k opakování.",
     "rebuildNoChanges": "Není co dělat: zprávy už jsou seskupené.",
     "rebuildRateLimited": "Přestavba byla spuštěna před chvílí. Počkejte minutu a zkuste to znovu.",
     "rebuildFailed": "Přestavbu se nepodařilo spustit: {{message}}",

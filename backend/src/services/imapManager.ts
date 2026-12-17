@@ -42,6 +42,7 @@ import { pushGmailMessageFlag, recoverGmailMessageFlag, resumeGmailMessageFlag }
 import { runProviderMutation } from './providerMutationService.js';
 import { googleConfigFromEnv, microsoftConfigFromEnv } from './providerAuthService.js';
 import { persistConversationCopyForRow } from './conversationRowIngest.js';
+import { hasUnresolvedConversationIngestFailures } from './conversationIngestFailures.js';
 import { providerFetchQuery, providerCapabilitiesFromClient } from './providerThreadAdapter.js';
 import { parseInboundCalendarInvitation } from './inboundCalendarInvitation.js';
 import { persistInboundCalendarInvitation } from './inboundCalendarInvitationPersistence.js';
@@ -120,6 +121,28 @@ function raceTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
     promise,
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms)),
   ]);
+}
+
+/**
+ * Log out of an IMAP session with a hard deadline.
+ *
+ * `logout()` sends LOGOUT and waits for the server; on a half-open socket that
+ * wait can outlive any caller. The timeout destroys the socket instead (close
+ * aborts in-flight commands), so account removal and reconnects cannot be held
+ * by an unresponsive server. The abandoned logout promise is settled quietly.
+ */
+async function logoutWithDeadline(client: { logout(): Promise<void>; close(): unknown }, ms = 10000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`IMAP logout timeout (${ms}ms)`)), ms);
+  });
+  try {
+    await Promise.race([client.logout().catch(() => {}), deadline]);
+  } catch {
+    try { client.close(); } catch { /* already closed */ }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -542,6 +565,126 @@ export function backfillCompleteKey(folder: string, uidValidity: number | string
 export function isBackfillMarkedComplete(keys: ReadonlySet<string>, folder: string, uidValidity: number | string | null | undefined): boolean {
   if (uidValidity === null || uidValidity === undefined || uidValidity === '') return false;
   return keys.has(backfillCompleteKey(folder, uidValidity));
+}
+
+/**
+ * Drop every completion marker of one folder, whatever epoch it names.
+ *
+ * A purge empties the folder locally even when the UIDVALIDITY is unchanged or
+ * unknown, so a marker from the same epoch would make the recovery backfill skip
+ * exactly the folder that needs re-walking. `folder` is escaped for LIKE: real
+ * folder names may contain `%`, `_` or `\`.
+ */
+export async function clearBackfillMarkers(accountId: string, folder: string): Promise<void> {
+  const escaped = String(folder).replace(/[\\%_]/g, character => `\\${character}`);
+  await query(
+    `DELETE FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\'`,
+    [accountId, `${BACKFILL_COMPLETE_KEY_PREFIX}%:${escaped}`],
+  );
+}
+
+// Durable "the local UID watermark looked stale" requirement. It must survive
+// the ordinary reconcile deleting the stale rows (which would make the count
+// shortcut valid again), a restart, and an already-running non-forced backfill:
+// until a run has actually compared the server UID set, no completion marker
+// may be recorded for the folder.
+const UID_EPOCH_RECHECK_PREFIX = 'uid_epoch_recheck:';
+
+export function uidEpochRecheckKey(folder: string): string {
+  return `${UID_EPOCH_RECHECK_PREFIX}${folder}`;
+}
+
+/** The pending recheck's token, or null when no recheck is required. */
+export async function readUidEpochRecheck(accountId: string, folder: string): Promise<string | null> {
+  const result = await query<{ token: string | null }>(
+    `SELECT details->>'token' AS token FROM account_maintenance_state WHERE account_id = $1 AND key = $2 LIMIT 1`,
+    [accountId, uidEpochRecheckKey(folder)],
+  );
+  return result.rows[0]?.token ?? null;
+}
+
+/**
+ * Record the requirement with a fresh token.
+ *
+ * Every observation replaces the token: a backfill that captured the previous
+ * one did its UID search before this observation, so it must not be able to
+ * clear the newer requirement with its older snapshot.
+ */
+export async function requireUidEpochRecheck(accountId: string, folder: string): Promise<void> {
+  await query(
+    `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
+     VALUES ($1, $2, NOW(), jsonb_build_object('token', gen_random_uuid()))
+     ON CONFLICT (account_id, key) DO UPDATE
+       SET completed_at = NOW(), details = EXCLUDED.details`,
+    [accountId, uidEpochRecheckKey(folder)],
+  );
+}
+
+/**
+ * Which folders need a recovery UID diff after a cancelled removal.
+ *
+ * Every folder the app maintains is included even when it is empty right now:
+ * in-flight backfill work can populate it before the purge. A duplicate-view
+ * folder the provider profile deliberately skips (Gmail All Mail/Starred/
+ * Important) is included only when it already held mail - recovery must not
+ * populate a view the app intentionally keeps empty.
+ */
+export function planUidEpochRecoveryFolders(
+  rows: Array<{ path: string; has_mail: boolean }>,
+  { skipFolderPatterns = [], skipFolderNames = [] }: { skipFolderPatterns?: string[]; skipFolderNames?: string[] } = {},
+  extraFolders: Iterable<string> = [],
+): string[] {
+  const extra = new Set([...extraFolders].map(path => String(path).toLowerCase()));
+  return rows
+    .filter(row => {
+      const lower = row.path.toLowerCase();
+      const skipped = skipFolderPatterns.some(pattern => lower.includes(pattern)) || skipFolderNames.includes(lower);
+      // An actively syncing folder is recovered even when it is still empty:
+      // its writer was observed, not guessed.
+      return !skipped || row.has_mail || extra.has(lower);
+    })
+    .map(row => row.path);
+}
+
+/**
+ * Mark folders of an account for a forced UID diff.
+ *
+ * Called when account removal starts: a purge can commit and then be cancelled
+ * (the account re-enabled), leaving historical rows absent while the folder's
+ * completion marker still claims it is indexed. The markers make the next
+ * backfill run a forced diff per folder, which restores what the purge removed.
+ * See planUidEpochRecoveryFolders for the folder selection.
+ */
+export async function requireUidEpochRecheckForAllFolders(accountId: string, { extraFolders = [] }: { extraFolders?: Iterable<string> } = {}): Promise<void> {
+  const account = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id = $1', [accountId])).rows[0];
+  if (!account) return;
+  const profile = providerProfile(account);
+  const rows = (await query<{ path: string; has_mail: boolean }>(
+    `SELECT f.path,
+            EXISTS (SELECT 1 FROM messages m WHERE m.account_id = f.account_id AND m.folder = f.path) AS has_mail
+       FROM folders f
+      WHERE f.account_id = $1 AND f.no_select IS NOT true`,
+    [accountId],
+  )).rows;
+  const paths = planUidEpochRecoveryFolders(rows, profile, extraFolders);
+  if (!paths.length) return;
+  await query(
+    `INSERT INTO account_maintenance_state (account_id, key, completed_at, details)
+     SELECT $1, $2 || path, NOW(), jsonb_build_object('token', gen_random_uuid())
+       FROM unnest($3::text[]) AS path
+     ON CONFLICT (account_id, key) DO UPDATE
+       SET completed_at = NOW(), details = EXCLUDED.details`,
+    [accountId, UID_EPOCH_RECHECK_PREFIX, paths],
+  );
+}
+
+/** Clear only the requirement this run actually covered. */
+export async function clearUidEpochRecheck(accountId: string, folder: string, token: string | null): Promise<void> {
+  if (token === null) return;
+  await query(
+    `DELETE FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND details->>'token' = $3`,
+    [accountId, uidEpochRecheckKey(folder), token],
+  );
 }
 
 export interface ReconcileBaseline {
@@ -1610,6 +1753,20 @@ async function searchUids(client: ImapClient, query: Parameters<ImapClient['sear
   return Array.isArray(result) ? result : [];
 }
 
+/**
+ * SEARCH whose answer must be an array.
+ *
+ * ImapFlow answers `false` when the command failed, and a failed search is not
+ * an empty mailbox. Treating it as `[]` would let a backfill conclude that a
+ * UID no longer exists and record completion over a real gap. A successful
+ * empty search is `[]` and remains valid.
+ */
+async function strictSearchUids(client: ImapClient, query: Parameters<ImapClient['search']>[0]): Promise<number[]> {
+  const result = await client.search(query, { uid: true });
+  if (!Array.isArray(result)) throw new Error('IMAP UID SEARCH did not return a result');
+  return result;
+}
+
 
 export async function ensureMailbox(client: ImapClient, path: string, { resolvePath = false }: { resolvePath?: boolean } = {}): Promise<{ path: string; created: boolean }> {
   const requested = String(path);
@@ -2144,7 +2301,10 @@ export class ImapManager {
   declare _pendingFlagSync: Set<string>;
   declare _pendingInboxSync: Set<string>;
   declare _pendingMoveUids: Map<string, number>;
-  declare _pollOnlyAccounts: Set<string>;
+  declare _queuedFolderBackfills: Set<string>;
+  declare _folderRecoveryRetries: Map<string, { token: string | null; attempt: number }>;
+  declare _folderRecoveryTimers: Map<string, ReturnType<typeof setTimeout>>;
+  declare _folderRecoveryGeneration: Map<string, number>;  declare _pollOnlyAccounts: Set<string>;
   declare _stalenessCheckRunning: boolean;
   declare _stalenessCheckTimer: ReturnType<typeof setInterval> | undefined;
   declare _snoozeWakeupRunning: boolean;
@@ -2228,6 +2388,10 @@ export class ImapManager {
     this._pendingFolderSyncs = new Set(); // `${accountId}:${folder}` folders detected as changed, awaiting a sync tick
     this._reconcileState = new Map(); // `${accountId}:${folder}` -> last reconciled mailbox metadata (see decideReconcileSearch)
     this._postRelocateRepairAccounts = new Set(); // accountIds with a repair run currently in flight (marker in DB decides "done")
+    this._queuedFolderBackfills = new Set(); // `${accountId}:${folder}` with an in-flight once-only recovery backfill
+    this._folderRecoveryRetries = new Map(); // `${accountId}:${folder}` -> { token, bounded retry attempt }
+    this._folderRecoveryTimers = new Map(); // `${accountId}:${folder}` -> the one pending retry timer
+    this._folderRecoveryGeneration = new Map(); // `${accountId}:${folder}` -> advances when a newer requirement or retry appears
     this._flagDebounceTimers   = new Map(); // accountId -> debounce timer for flag-change syncs
     this._expungeDebounceTimers = new Map(); // accountId -> debounce timer for expunge reconciles
     this._pendingFlagSync = new Set(); // accountId — flag sync was skipped because a full sync was running; drain after sync
@@ -2790,6 +2954,42 @@ export class ImapManager {
     }
   }
 
+  /**
+   * Wait until no sync or backfill is running for this account, bounded.
+   *
+   * Account removal fences the account (`enabled=false`) and disconnects it,
+   * but a backfill that already passed its check can still commit one fetched
+   * batch. The caller purges afterwards; waiting here keeps that purge from
+   * racing a writer it just fenced. A timeout is not fatal (the purge loop is
+   * idempotent and the final cascade handles leftovers) but it is reported.
+   */
+  async waitForAccountQuiescence(accountId: string, timeoutMs = 30000): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const isBusy = () => this.syncingAccounts.has(accountId)
+      || [...this.onDemandSyncing].some(key => key.startsWith(`${accountId}:`))
+      || this.connectingAccounts.has(accountId)
+      || this.backfillAllRunning.has(accountId)
+      || [...this.backfillRunning].some(key => key.startsWith(`${accountId}:`));
+    while (isBusy()) {
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return true;
+  }
+
+  /**
+   * Folders with work in flight for this account, used when a removal drain
+   * times out: they are the folders an in-flight write can still touch, so
+   * their recovery markers must not depend on the current row counts.
+   */
+  activeRecoveryFolders(accountId: string): string[] {
+    const paths = new Set<string>();
+    for (const key of [...this.onDemandSyncing, ...this.backfillRunning]) {
+      if (key.startsWith(`${accountId}:`)) paths.add(key.slice(accountId.length + 1));
+    }
+    return [...paths];
+  }
+
   async disconnectAccount(accountId: string) {
     this._pendingInboxSync.delete(accountId);
     const timer = this.syncIntervals.get(accountId);
@@ -2799,7 +2999,9 @@ export class ImapManager {
     this._stopPluginSyncTimers(accountId);
     const client = this.connections.get(accountId);
     if (client) {
-      try { await client.logout(); } catch { /* already disconnected */ }
+      // Bounded: an unresponsive server must not hold the caller (account
+      // removal, reconnects) in LOGOUT forever; the timeout closes the socket.
+      await logoutWithDeadline(client);
       this.connections.delete(accountId);
     }
     this.syncThrottleSkips.delete(accountId);
@@ -2854,6 +3056,10 @@ export class ImapManager {
     console.log(`Poll-only mode for ${logAccount(account)} — ${account.imap_host} at persistent-connection budget; polling INBOX on the interval instead of holding IDLE`);
     this._clearAccountError(account).catch(() => {});
     this.broadcast({ type: 'account_connected', accountId: account.id }, account.user_id);
+    // Poll-only syncs INBOX only, so a removal-recovery token for any other
+    // folder would otherwise have no automatic walker. Schedule the pending
+    // folders through the same bounded background budget as a reindex.
+    void this._schedulePendingFolderRecovery(account);
     // Initial poll now, then on the interval. Stagger the first tick so many demoted accounts on one
     // host don't all open at the same instant (mirrors _startSyncInterval's jitter).
     this._pollOnlyTick(account).catch(err => console.warn(`Poll-only initial sync failed for ${logAccount(account)}: ${err.message}`));
@@ -2867,6 +3073,27 @@ export class ImapManager {
       this.syncIntervals.set(account.id, interval);
     }, jitter);
     this.syncIntervals.set(account.id, t);
+  }
+
+  // Start a forced background backfill for every folder with a pending
+  // removal-recovery token. Used when an account connects in poll-only mode:
+  // the periodic poll only syncs INBOX, so other folders need an owner to
+  // consume their recovery requirement. `_queueFolderBackfill` acquires the
+  // per-host background budget and retries with a bounded, token-aware backoff.
+  async _schedulePendingFolderRecovery(account: EmailAccountRow): Promise<void> {
+    try {
+      const rows = await query<{ key: string }>(
+        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2',
+        [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+      );
+      for (const row of rows.rows) {
+        const folder = row.key.slice(UID_EPOCH_RECHECK_PREFIX.length);
+        this._bumpFolderRecoveryGeneration(`${account.id}:${folder}`);
+        this._queueFolderBackfill(account, folder, { once: true, force: true });
+      }
+    } catch (caught) {
+      console.warn(`Could not schedule pending folder recovery for ${logAccount(account)}:`, toAppError(caught).message);
+    }
   }
 
   // One poll-only sync cycle: a single short-lived connection (drawn from the per-host background
@@ -3029,7 +3256,15 @@ export class ImapManager {
     const profile = providerProfile(account);
     if (profile.autoBackfillExistingOnConnect === false) {
       const existing = await query('SELECT 1 FROM messages WHERE account_id = $1 LIMIT 1', [account.id]);
-      if (existing.rows.length > 0) return false;
+      if (existing.rows.length > 0) {
+        // A pending stale-watermark recheck is a recovery requirement, not
+        // routine backfill: it must run even here, and across a restart.
+        const recheck = await query(
+          'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2 LIMIT 1',
+          [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+        );
+        if (!recheck.rows.length) return false;
+      }
       return true;
     }
     // Durable per-(folder, UIDVALIDITY) completion: when every folder the
@@ -3049,10 +3284,16 @@ export class ImapManager {
       });
       if (!relevant.length) return true; // nothing known yet (fresh account)
       const markers = await query<{ key: string }>(
-        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND completed_at IS NOT NULL AND key LIKE $2',
-        [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`]
+        `SELECT key FROM account_maintenance_state
+          WHERE account_id = $1 AND completed_at IS NOT NULL AND (key LIKE $2 OR key LIKE $3)`,
+        [account.id, `${BACKFILL_COMPLETE_KEY_PREFIX}%`, `${UID_EPOCH_RECHECK_PREFIX}%`]
       );
       const keys = new Set(markers.rows.map(row => row.key));
+      // A pending stale-watermark recheck outranks a completion marker. Every
+      // token belongs to a selectable folder, and backfillAllFolders visits
+      // such a folder even when its duplicate-view pattern would normally be
+      // skipped.
+      if ([...keys].some(key => key.startsWith(UID_EPOCH_RECHECK_PREFIX))) return true;
       if (relevant.every(row => isBackfillMarkedComplete(keys, row.path, row.uid_validity))) {
         logger.debug(`Backfill skipped on connect for ${logAccount(account)} — every folder is complete for its UIDVALIDITY`);
         return false;
@@ -3079,6 +3320,124 @@ export class ImapManager {
       started++;
     }
     return started;
+  }
+
+  // Queue one folder's recovery backfill behind the per-host background budget.
+  // Used after a purge (UIDVALIDITY change) or a suspected stale UID epoch:
+  // syncMessages only re-scans the newest page, so restoring the historical rows
+  // is backfill's job. `once` coalesces the per-tick attempts of a condition the
+  // database state keeps true until the ordinary reconcile removes the rows.
+  // Fire-and-forget; the acquire stays at the call site so backfillAllFolders,
+  // which already holds the slot, can never self-deadlock at the limit.
+  _queueFolderBackfill(account: EmailAccountRow, folder: string, { once = false, force = false }: { once?: boolean; force?: boolean } = {}): void {
+    const key = `${account.id}:${folder}`;
+    if (once && this._queuedFolderBackfills.has(key)) return;
+    if (once) this._queuedFolderBackfills.add(key);
+    const host = (account.imap_host || '').toLowerCase();
+    const runOnce = async () => {
+      await this._bgConnSem.acquire(host);
+      try {
+        return await this.backfillMessages(account, folder, { force });
+      } finally {
+        this._bgConnSem.release(host);
+      }
+    };
+    setImmediate(async () => {
+      try {
+        let result = await runOnce();
+        // A forced recovery can lose the race with a backfill that is already
+        // running (and that captured an older recheck token). That run will
+        // refuse completion, so wait for it and run once more instead of
+        // leaving recovery to the next reconnect.
+        if (force && result === 'already_running') {
+          const deadline = Date.now() + 10 * 60 * 1000;
+          while (this.backfillRunning.has(key) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 5000));
+          }
+          if (!this.backfillRunning.has(key)) result = await runOnce();
+        }
+        if (force) {
+          // Any remaining token means this run did not cover the latest
+          // requirement (a newer observation, or a still-running backfill).
+          // A failed read is unknown, not "no token": retrying is bounded, so
+          // treat it like a pending one. Retry with backoff, deduplicated per
+          // folder, instead of waiting for a reconnect.
+          //
+          // The read can be delayed behind a newer token and retry; remember
+          // the recovery generation so an older `null` answer cannot clear the
+          // newer wrapper's retry.
+          const recoveryGeneration = this._folderRecoveryGeneration.get(key) ?? 0;
+          let pending: string | null | undefined;
+          try {
+            pending = await readUidEpochRecheck(account.id, folder);
+          } catch (caught) {
+            pending = undefined;
+            console.warn(`Could not read the recovery recheck for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
+          }
+          if (pending === null) {
+            if ((this._folderRecoveryGeneration.get(key) ?? 0) === recoveryGeneration) {
+              this._folderRecoveryRetries.delete(key);
+              const retryTimer = this._folderRecoveryTimers.get(key);
+              if (retryTimer) { clearTimeout(retryTimer); this._folderRecoveryTimers.delete(key); }
+            }
+          } else {
+            this._scheduleFolderRecoveryRetry(account, folder, pending);
+          }
+        }
+        return result;
+      } catch (caught) {
+        console.error(`Post-purge backfill error for ${logAccount(account)}/${folder}:`, toAppError(caught).message);
+      } finally {
+        if (once) this._queuedFolderBackfills.delete(key);
+      }
+    });
+  }
+
+  /**
+   * Bounded, deduplicated retry for a forced folder recovery that did not clear
+   * the latest recheck token. The attempt counter is per folder and resets on a
+   * run without a pending token; the delay doubles up to 30 minutes.
+   */
+  /** Advance the per-folder recovery generation so older read results become stale. */
+  _bumpFolderRecoveryGeneration(key: string): void {
+    this._folderRecoveryGeneration.set(key, (this._folderRecoveryGeneration.get(key) ?? 0) + 1);
+  }
+
+  /**
+   * Bounded, deduplicated retry for a forced folder recovery that did not clear
+   * the latest recheck token. The attempt counter is tied to the token and the
+   * delay doubles up to 30 minutes.
+   */
+  _scheduleFolderRecoveryRetry(account: EmailAccountRow, folder: string, token: string | null | undefined): void {
+    const key = `${account.id}:${folder}`;
+    // A newer requirement or retry decision invalidates an older wrapper's
+    // pending read result.
+    this._bumpFolderRecoveryGeneration(key);
+    // One pending retry per folder: a later queue request must not shorten or
+    // extend the bound through a second timer.
+    if (this._folderRecoveryTimers.has(key)) return;
+    const previous = this._folderRecoveryRetries.get(key);
+    // `undefined` means the read failed: keep the last known token and budget
+    // instead of resetting them. A new recheck token is a new requirement and
+    // gets a fresh budget; the same token keeps the existing one, so an
+    // overlapping wrapper cannot restart the chain after exhaustion.
+    const effectiveToken = token === undefined ? (previous?.token ?? null) : token;
+    const attempt = (previous && previous.token === effectiveToken ? previous.attempt : 0) + 1;
+    if (attempt > 6) {
+      this._folderRecoveryRetries.set(key, { token: effectiveToken, attempt });
+      console.warn(`Folder recovery retries exhausted for ${logAccount(account)}/${folder}`);
+      return;
+    }
+    this._folderRecoveryRetries.set(key, { token: effectiveToken, attempt });
+    const delay = Math.min(60_000 * 2 ** (attempt - 1), 30 * 60_000);
+    const timer = setTimeout(() => {
+      this._folderRecoveryTimers.delete(key);
+      // Resolved since this timer was armed: it is stale.
+      if (!this._folderRecoveryRetries.has(key)) return;
+      this._queueFolderBackfill(account, folder, { force: true });
+    }, delay);
+    timer.unref?.();
+    this._folderRecoveryTimers.set(key, timer);
   }
 
   // Extracted sync tick — runs on every interval tick for an account.
@@ -3820,24 +4179,12 @@ export class ImapManager {
             // here — so refresh GTD section data like the other sync-delete paths. Backfill re-populates
             // below; the emit just avoids a stale gap. See emitSectionsChanged.
             await emitSectionsChanged(this.pluginFacade, account, purged.rowCount ?? 0);
-            // Route through the per-host backfill cap too: a provider-side mailbox rebuild
-            // can reset UIDVALIDITY across many accounts/folders at once, which would
-            // otherwise flood connections on exactly the many-account-per-provider setup the
-            // cap protects. Acquire at the call site (not inside backfillMessages) —
-            // backfillAllFolders already holds the slot while calling it per folder, so an
-            // internal acquire would self-deadlock at the limit.
-            const reindexHost = (account.imap_host || '').toLowerCase();
-            setImmediate(async () => {
-              await this._bgConnSem.acquire(reindexHost);
-              try {
-                await this.backfillMessages(account, folder);
-              } catch (caught) {
-                const err = toAppError(caught);
-                console.error(`Post-UIDVALIDITY backfill error for ${logAccount(account)}/${folder}:`, err.message);
-              } finally {
-                this._bgConnSem.release(reindexHost);
-              }
-            });
+            // A purge empties the folder even if the epoch key is unchanged or was
+            // unknown, so any completion marker for it no longer describes reality.
+            await clearBackfillMarkers(account.id, folder);
+            // Route through the per-host backfill cap: a provider-side mailbox rebuild
+            // can reset UIDVALIDITY across many accounts/folders at once.
+            this._queueFolderBackfill(account, folder);
           }
         }
 
@@ -3877,6 +4224,26 @@ export class ImapManager {
           [account.id, folder]
         );
         const maxKnownUid = Number(max_uid);
+        // A local UID at or above the mailbox's UIDNEXT cannot belong to the
+        // current UIDVALIDITY epoch (RFC 9051), but that is only an observation:
+        // a concurrent arrival from another connection can legitimately explain
+        // it, and deleting the folder would also delete that arrival and its
+        // pending flag intents. Never purge on it. Treat the cache as
+        // untrustworthy for the watermark instead: force the full recent scan
+        // (which catches new arrivals by sequence, not by the stale watermark)
+        // and hand the historical gap to one background backfill. Rows the
+        // server no longer has are removed by the ordinary reconcile.
+        if (mailboxUidNext != null && maxKnownUid >= mailboxUidNext) {
+          console.warn(`Local UID watermark ${maxKnownUid} is at or above server UIDNEXT ${mailboxUidNext} for ${logAccount(account)}/${folder} — possible stale UIDVALIDITY epoch. Keeping rows, forcing a full recent scan and scheduling backfill.`);
+          recordSyncSignal('uid_watermark_above_uidnext', { accountId: account.id });
+          uidValidityChanged = true;
+          // Durable: the queued backfill may find an already-running one, or
+          // reconcile may remove the stale rows before it runs. Until a run has
+          // compared the server UID set, completion stays blocked.
+          await requireUidEpochRecheck(account.id, folder);
+          this._bumpFolderRecoveryGeneration(`${account.id}:${folder}`);
+          this._queueFolderBackfill(account, folder, { once: true, force: true });
+        }
 
         const manager = this;
         let newMessages: IngestUnreadMessage[] = [];
@@ -4262,7 +4629,7 @@ export class ImapManager {
   //      quickly even on a fresh account with tens of thousands of messages.
   //   4. For non-Gmail providers also store body_html/body_text during backfill so
   //      clicking an old email never needs a live IMAP round-trip.
-  async backfillMessages(account: EmailAccountRow, folder = 'INBOX'): Promise<'complete' | 'failed' | 'already_running'> {
+  async backfillMessages(account: EmailAccountRow, folder = 'INBOX', { force = false }: { force?: boolean } = {}): Promise<'complete' | 'failed' | 'already_running'> {
     const manager = this;
     const backfillKey = `${account.id}:${folder}`;
     if (this.backfillRunning.has(backfillKey)) return 'already_running';
@@ -4304,11 +4671,22 @@ export class ImapManager {
       // backfill is only needed for historical gaps and first-time population.
       // A false skip is self-correcting: the next reconnect or explicit sync will
       // re-evaluate, and syncMessages independently checks UIDVALIDITY changes.
-      const folderMeta = await query<{ uid_validity?: number | string | null; total_count?: number | string | null }>(
-        'SELECT uid_validity, total_count FROM folders WHERE account_id = $1 AND path = $2',
+      const folderMeta = await query<{ uid_validity?: number | string | null; total_count?: number | string | null; uid_next?: number | string | null }>(
+        'SELECT uid_validity, total_count, uid_next FROM folders WHERE account_id = $1 AND path = $2',
         [account.id, folder]
       );
       const meta = folderMeta.rows[0];
+      // A durable recheck requirement (the local UID watermark looked stale at
+      // some point) makes this run behave like a forced one, even when the queued
+      // forced call was discarded as already_running or reconcile has already
+      // removed the rows that triggered it.
+      let forceBackfill = force;
+      // The token captured here is the requirement this run covers. A newer
+      // requirement written after this point has a different token (the insert
+      // keeps the first one, but a cleared one is re-created) and is not cleared
+      // by this run's UID diff.
+      const recheckToken = await readUidEpochRecheck(account.id, folder);
+      if (recheckToken) forceBackfill = true;
       // The UIDVALIDITY this run is proving. Every successful completion below
       // records a durable marker for exactly this epoch, so a reconnect in the
       // same epoch never re-walks the folder (and a server rebuild, which changes
@@ -4323,25 +4701,59 @@ export class ImapManager {
           [account.id, backfillCompleteKey(folder, observedValidity)]
         );
       };
-      if (observedValidity) {
+      // A completion marker claims the folder is durably indexed, but a message
+      // row and its conversation projection are separate transactions: rows can
+      // exist while their projection failed and was recorded in
+      // conversation_ingest_failures. Never claim completion over those; the
+      // retry worker resolves them and a later backfill re-checks.
+      const completeIfProjected = async (): Promise<'complete' | 'failed'> => {
+        if (await readUidEpochRecheck(account.id, folder) !== null) {
+          console.warn(`Backfill for ${logAccount(account)}/${folder} still needs a UID diff after a stale-watermark observation; completion not recorded`);
+          return 'failed';
+        }
+        if (await hasUnresolvedConversationIngestFailures(account.id, folder)) {
+          console.warn(`Backfill for ${logAccount(account)}/${folder} has unresolved conversation projections; completion not recorded`);
+          return 'failed';
+        }
+        await markComplete();
+        return 'complete';
+      };
+      if (observedValidity && !forceBackfill) {
         const marker = await query(
           'SELECT 1 FROM account_maintenance_state WHERE account_id = $1 AND key = $2 AND completed_at IS NOT NULL',
           [account.id, backfillCompleteKey(folder, observedValidity)]
         );
         if (marker.rows.length) {
-          logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
-          return 'complete';
+          // A marker is only evidence while the folder still matches it: a stale
+          // UID epoch (local max UID ≥ cached UIDNEXT) or an unresolved
+          // projection failure means it must not short-circuit the walk.
+          const localMax = await query(
+            'SELECT COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2',
+            [account.id, folder],
+          );
+          const cachedUidNext = meta?.uid_next != null ? Number(meta.uid_next) : null;
+          const staleEpoch = cachedUidNext != null && Number(localMax.rows[0].max_uid) >= cachedUidNext;
+          if (!staleEpoch && !(await hasUnresolvedConversationIngestFailures(account.id, folder))) {
+            logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — completed for UIDVALIDITY ${observedValidity}`);
+            return 'complete';
+          }
+          console.warn(`Backfill marker for ${logAccount(account)}/${folder} is stale: ${staleEpoch ? 'local UID epoch no longer matches the server' : 'unresolved conversation projections remain'}`);
         }
       }
-      if (meta?.uid_validity && Number(meta.total_count) > 0) {
+      if (!forceBackfill && meta?.uid_validity && Number(meta.total_count) > 0) {
         const countRow = await query(
-          'SELECT COUNT(*) AS n FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
+          'SELECT COUNT(*) AS n, COALESCE(MAX(uid), 0) AS max_uid FROM messages WHERE account_id = $1 AND folder = $2 AND is_deleted = false',
           [account.id, folder]
         );
-        if (Number(countRow.rows[0].n) >= Number(meta.total_count)) {
+        // The cached UIDNEXT is a server invariant: a stored UID at or above it
+        // proves the local rows belong to an older UIDVALIDITY epoch. Never let
+        // the count shortcut hide that; proceed to the connection, which purges
+        // the stale epoch before diffing.
+        const cachedUidNext = meta.uid_next != null ? Number(meta.uid_next) : null;
+        const staleEpoch = cachedUidNext != null && Number(countRow.rows[0].max_uid) >= cachedUidNext;
+        if (!staleEpoch && Number(countRow.rows[0].n) >= Number(meta.total_count)) {
           logger.debug(`Backfill skipped for ${logAccount(account)}/${folder} — DB pre-check: ${countRow.rows[0].n} msgs ≥ cached total ${meta.total_count}`);
-          await markComplete();
-          return 'complete';
+          return await completeIfProjected();
         }
       }
 
@@ -4352,12 +4764,14 @@ export class ImapManager {
       // UID SEARCH ALL is a single lightweight command that returns a flat list of
       // integers — no message data transferred, even for 50 000-message mailboxes.
       let serverUids;
+      let observedUidNext: number | null = null;
       {
         const bf = getBfClient();
         if (!bf) throw new Error('IMAP backfill client is not connected');
         const lock = await bf.getMailboxLock(folder);
         try {
           const totalExists = openMailbox(bf)?.exists || 0;
+          observedUidNext = openMailbox(bf)?.uidNext != null ? Number(openMailbox(bf)?.uidNext) : null;
           if (totalExists === 0) {
             logger.debug(`Backfill ${logAccount(account)}: mailbox empty`);
             observedValidity = openMailbox(bf)?.uidValidity ? Number(openMailbox(bf)?.uidValidity) : observedValidity;
@@ -4365,10 +4779,11 @@ export class ImapManager {
               'UPDATE folders SET total_count = 0, unread_count = 0 WHERE account_id = $1 AND path = $2',
               [account.id, folder]
             );
-            await markComplete();
-            return 'complete';
+            // The server UID set is empty, so the UID comparison is trivially complete.
+            await clearUidEpochRecheck(account.id, folder, recheckToken);
+            return await completeIfProjected();
           }
-          serverUids = await searchUids(bf, { all: true });
+          serverUids = await strictSearchUids(bf, { all: true });
 
           // UIDVALIDITY check — if this backfill connection sees a different epoch than
           // what is stored, purge stale rows so the diff below re-fetches everything.
@@ -4414,15 +4829,23 @@ export class ImapManager {
       const maxDbUid = Number(dbSummaryResult.rows[0].max_uid);
       // serverUids from UID SEARCH ALL are in ascending order per IMAP RFC 3501
       const maxServerUid = serverUids.length > 0 ? serverUids[serverUids.length - 1] : 0;
+      // IMAP guarantees every UID is below UIDNEXT. A stored UID at or above it
+      // *may* belong to a previous UIDVALIDITY epoch (the stored validity may
+      // have been unknown when it changed), but a concurrent arrival can also
+      // take that UID after our UIDNEXT observation, and a folder-wide purge
+      // would delete that arrival and its pending flag intents. So the
+      // observation never authorizes deletion: it only suppresses the count
+      // shortcut below so the precise UID diff runs and fetches every missing
+      // server UID. Rows the server no longer has are removed by reconcile.
+      const possibleStaleEpoch = observedUidNext != null && maxDbUid >= observedUidNext;
 
       // Both conditions must hold: we have the newest message (max UID matches) AND
       // we have at least as many messages as the server.  Checking only max UID is
       // insufficient — syncMessages always fetches the most-recent N messages, so
       // maxDbUid == maxServerUid even when thousands of older messages are missing.
-      if (maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
+      if (!forceBackfill && !possibleStaleEpoch && maxServerUid > 0 && maxDbUid >= maxServerUid && dbCount >= serverTotal) {
         console.log(`Backfill already complete for ${logAccount(account)}: maxDbUid=${maxDbUid}, maxServerUid=${maxServerUid}, dbCount=${dbCount}`);
-        await markComplete();
-        return 'complete';
+        return await completeIfProjected();
       }
 
       // Step 2 — load UIDs we already have so we can diff precisely.
@@ -4453,8 +4876,9 @@ export class ImapManager {
            WHERE account_id = $1 AND path = $2`,
           [account.id, folder]
         );
-        await markComplete();
-        return 'complete';
+        // The server UID set was compared with the stored UIDs and every one is present.
+        await clearUidEpochRecheck(account.id, folder, recheckToken);
+        return await completeIfProjected();
       }
 
       console.log(`Backfill ${logAccount(account)}: ${missingUids.length} missing of ${serverTotal} (${dbCount} already in DB)`);
@@ -4473,12 +4897,15 @@ export class ImapManager {
       // can't see rows backfill already wrote (before==after). See emitSectionsChanged.
       let backfilledRows = 0;
       let hadMessageErrors = false;
+      // Requested UIDs that FETCH omitted but a follow-up search still lists.
+      const unfetchedStillPresent = new Set<number>();
 
       while (i < missingUids.length) {
-        // Stop immediately if the account was deleted while backfilling
-        const accountCheck = await query('SELECT id FROM email_accounts WHERE id = $1', [account.id]);
+        // Stop immediately if the account was deleted or fenced for removal while
+        // backfilling (a removal purges the mailbox in the background).
+        const accountCheck = await query('SELECT id FROM email_accounts WHERE id = $1 AND enabled = true', [account.id]);
         if (!accountCheck.rows.length) {
-          console.log(`Backfill stopping — account ${logAccount(account)} was deleted`);
+          console.log(`Backfill stopping — account ${logAccount(account)} was deleted or disabled`);
           return 'failed';
         }
 
@@ -4515,7 +4942,30 @@ export class ImapManager {
             // one transaction (SAVEPOINT per message), then run the per-message follow-ups
             // after it commits. Conversation projection opens its own transaction.
             const fetched: RawMessageInput[] = [];
-            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) fetched.push(msg);
+            // Per attempt: a failed FETCH is retried as the same batch, and a
+            // later attempt's answer says nothing about the UIDs the failed one
+            // returned.
+            const attemptFetchedUids = new Set<number>();
+            for await (const msg of bf.fetch(uidSet, bfQuery, { uid: true })) {
+              fetched.push(msg);
+              if (msg.uid != null) attemptFetchedUids.add(Number(msg.uid));
+            }
+            // A requested UID that FETCH never returned is not proof of an
+            // expunge. Ask the server once, under this same lock, for exactly
+            // those UIDs: only the ones it no longer lists are gone; a
+            // still-present UID defers completion instead of clearing the
+            // recheck over a gap.
+            const unfetched = batch.filter(uid => !attemptFetchedUids.has(Number(uid)));
+            if (unfetched.length) {
+              try {
+                const still = await strictSearchUids(bf, { uid: unfetched.join(',') });
+                for (const uid of still) unfetchedStillPresent.add(Number(uid));
+              } catch (caught) {
+                // Cannot prove they are gone: be conservative.
+                for (const uid of unfetched) unfetchedStillPresent.add(Number(uid));
+                console.warn(`Backfill ${logAccount(account)}/${folder}: could not re-check ${unfetched.length} unfetched UID(s): ${toAppError(caught).message}`);
+              }
+            }
             const { prepared, failed } = await prepareIngestPage(account, folder, fetched, {
               withBody: bodyParts.length > 0,
               errorLabel: 'Backfill parse error',
@@ -4530,7 +4980,8 @@ export class ImapManager {
                 continue;
               }
               backfilledRows++;
-              await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+              const projected = await persistConversationCopyForRow(row.id, account, outcome.prepared.msg);
+              if (!projected) hadMessageErrors = true;
               await persistInboundCalendarInvitationFromMessage({ client: bfClient, message: outcome.prepared.msg, messageId: row.id })
                 .catch(error => console.warn('Inbound calendar invitation persistence failed: ' + error.message));
               // Tag only: backfill classifies a whole mailbox at once, so the
@@ -4585,6 +5036,15 @@ export class ImapManager {
         }
       }
 
+      // A requested UID that FETCH never returned is not proof of an expunge.
+      // The per-batch follow-up above recorded only the ones the server still
+      // lists; those defer completion (the next run fetches them again) instead
+      // of clearing the recheck over a gap.
+      if (unfetchedStillPresent.size > 0) {
+        hadMessageErrors = true;
+        console.warn(`Backfill ${logAccount(account)}/${folder}: ${unfetchedStillPresent.size} searched UID(s) were not returned by FETCH and still exist; completion deferred`);
+      }
+
       console.log(`Backfill complete for ${logAccount(account)}/${folder}`);
       // Backfill inserts rows directly without going through adjustFolderCounts,
       // so folder counters would stay at 0 without this reconciliation step.
@@ -4602,8 +5062,9 @@ export class ImapManager {
       // on gtd_enabled + changedCount>0 only.
       await emitSectionsChanged(this.pluginFacade, account, backfilledRows);
       if (hadMessageErrors) return 'failed';
-      await markComplete();
-      return 'complete';
+      // Every missing server UID was fetched and persisted in this walk.
+      await clearUidEpochRecheck(account.id, folder, recheckToken);
+      return await completeIfProjected();
     } catch (caught) {
       const err = toAppError(caught);
       console.error(`Backfill failed for ${logAccount(account)}/${folder}:`, err.message);
@@ -4764,11 +5225,21 @@ export class ImapManager {
         "SELECT path FROM folders WHERE account_id = $1 AND path != 'INBOX' ORDER BY path",
         [account.id]
       );
+      // A pending stale-watermark recheck marks a folder whose history a purge
+      // removed. Recovery visits it even when its duplicate-view pattern (Gmail
+      // All Mail/Starred/Important) is normally skipped - otherwise the token
+      // would never resolve and the history would stay missing.
+      const recheckRows = await query<{ key: string }>(
+        'SELECT key FROM account_maintenance_state WHERE account_id = $1 AND key LIKE $2',
+        [account.id, `${UID_EPOCH_RECHECK_PREFIX}%`],
+      );
+      const recheckFolders = new Set(recheckRows.rows.map(row => row.key.slice(UID_EPOCH_RECHECK_PREFIX.length)));
 
       for (const { path } of folderResult.rows) {
+        const recovery = recheckFolders.has(path);
         const pathLower = path.toLowerCase();
-        if (skipFolderPatterns.some(pat => pathLower.includes(pat))) continue;
-        if (skipFolderNames.includes(pathLower)) continue;
+        if (!recovery && skipFolderPatterns.some(pat => pathLower.includes(pat))) continue;
+        if (!recovery && skipFolderNames.includes(pathLower)) continue;
         await backfill(path);
       }
       return outcome;

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { withTransaction } from './db.js';
+import { conversationSerializeKey } from './conversationPersistence.js';
 
 export interface AccountDeletionPlan {
   accountId: string;
@@ -13,6 +14,8 @@ export interface AccountDeletionPlan {
 export interface AccountDeletionResult {
   calendars: number;
   addressBooks: number;
+  /** The durable deletion fence was cleared (account re-enabled) before the final delete. */
+  cancelled?: boolean;
 }
 
 interface AccountRow {
@@ -20,6 +23,8 @@ interface AccountRow {
   user_id: string;
   email_address: string;
   provider_connection_id: string | null;
+  deletion_requested_at?: string | null;
+  deletion_generation?: string | null;
 }
 
 /**
@@ -110,6 +115,64 @@ export async function accountDeletionPlan(userId: string, accountId: string): Pr
   });
 }
 
+/** Rows deleted per purge transaction; large enough to be quick, small enough to stay under the statement timeout. */
+export const MAIL_PURGE_BATCH = 5000;
+
+/** Outcome of the batched message purge: rows already committed plus whether the fence cancelled it. */
+export interface MailPurgeResult {
+  deleted: number;
+  cancelled: boolean;
+}
+
+/**
+ * Remove a mailbox's message rows in bounded batches before the account row is
+ * deleted.
+ *
+ * The final `DELETE FROM email_accounts` cascades to every message (and every
+ * child table/index entry) in one transaction. On a large mailbox that is
+ * hundreds of thousands of rows under the pool's 30 s statement timeout, held
+ * against live sync writes: it timed out, or deadlocked with a conversation
+ * projection. Each batch here is its own short transaction under the same
+ * per-account advisory lock the projection uses, so the two serialize instead
+ * of forming a lock cycle, and a retry simply continues where the last run
+ * stopped (the delete is idempotent). The account row and the Conversation
+ * Engine graph are left for the final delete, which is then small.
+ *
+ * Returns the rows already committed and `cancelled: true` when the durable
+ * deletion fence is gone (the account was re-enabled, or a newer deletion
+ * request replaced this one), so the caller can stop instead of deleting a
+ * mailbox the user asked to keep - and still report what was removed.
+ */
+export async function purgeAccountMailRows(userId: string, accountId: string, { batchSize = MAIL_PURGE_BATCH, expectedGeneration = null }: { batchSize?: number; expectedGeneration?: string | null } = {}): Promise<MailPurgeResult> {
+  const size = Math.min(Math.max(Number(batchSize) || MAIL_PURGE_BATCH, 1), 20000);
+  let deleted = 0;
+  for (;;) {
+    const removed = await withTransaction(async client => {
+      // Lock the account row: a concurrent re-enable clears the fence in its
+      // own UPDATE, and this row lock makes the two serialized instead of
+      // letting a batch delete messages after the cancellation committed.
+      const owner = await client.query<{ fenced: boolean; deletion_generation: string | null }>(
+        'SELECT deletion_requested_at IS NOT NULL AS fenced, deletion_generation FROM email_accounts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+        [accountId, userId],
+      );
+      const row = owner.rows[0];
+      if (!row?.fenced) return -1;
+      // The generation identifies this exact request. A newer deletion request
+      // has a different one: an old in-flight purge must not continue under it.
+      if (expectedGeneration !== null && row.deletion_generation !== expectedGeneration) return -1;
+      const result = await client.query(
+        `DELETE FROM messages
+          WHERE id IN (SELECT id FROM messages WHERE account_id = $1 ORDER BY id LIMIT $2)`,
+        [accountId, size],
+      );
+      return result.rowCount ?? 0;
+    }, { serializeKey: conversationSerializeKey(userId, accountId) });
+    if (removed < 0) return { deleted, cancelled: true };
+    if (removed === 0) return { deleted, cancelled: false };
+    deleted += removed;
+  }
+}
+
 /**
  * Remove the account and all local projections that belong only to provider
  * connections being retired with it.
@@ -126,16 +189,30 @@ export async function deleteAccountWithProviderArtifacts(
   userId: string,
   accountId: string,
   plan: AccountDeletionPlan,
+  { expectedGeneration = null }: { expectedGeneration?: string | null } = {},
 ): Promise<AccountDeletionResult | null> {
   return withTransaction(async client => {
     const locked = await client.query<AccountRow>(
-      `SELECT id, user_id, email_address, provider_connection_id
+      `SELECT id, user_id, email_address, provider_connection_id, deletion_requested_at, deletion_generation
          FROM email_accounts
         WHERE id = $1 AND user_id = $2
         FOR UPDATE`,
       [accountId, userId],
     );
     if (!locked.rows[0]) return null;
+    // The fence is the user's decision. A concurrent re-enable (PUT clears it)
+    // either committed before this row lock - then the removal is cancelled -
+    // or waits until this transaction ends, so the two are serialized. The
+    // generation, not the timestamp, identifies the request exactly.
+    const fence = locked.rows[0].deletion_requested_at ?? null;
+    const generation = locked.rows[0].deletion_generation ?? null;
+    if (!fence) return { calendars: 0, addressBooks: 0, cancelled: true };
+    if (expectedGeneration !== null && generation !== expectedGeneration) return { calendars: 0, addressBooks: 0, cancelled: true };
+    // This transaction deletes the mailbox graph; the pool's 30 s statement
+    // timeout is too short for the remaining Conversation Engine rows on a
+    // large account. It still holds the same per-account advisory lock as the
+    // conversation projection, so the two never overlap.
+    await client.query("SET LOCAL statement_timeout = '300s'");
 
     // Re-plan under the deletion transaction so a concurrently-added account cannot
     // turn an exclusive connection into a shared one between preview and commit.
@@ -206,6 +283,14 @@ export async function deleteAccountWithProviderArtifacts(
       );
     }
 
+    // These rows point at the account or its conversations through NO ACTION
+    // foreign keys (provider_thread_mappings at 0062, alias sources at 0062,
+    // deferred override targets). Removing them first makes the cascade below
+    // independent of trigger firing order.
+    await client.query('DELETE FROM provider_thread_mappings WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+    await client.query('DELETE FROM conversation_aliases WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+    await client.query('DELETE FROM conversation_overrides WHERE user_id = $1 AND account_id = $2', [userId, accountId]);
+
     const deletedAccount = await client.query(
       'DELETE FROM email_accounts WHERE id = $1 AND user_id = $2 RETURNING id',
       [accountId, userId],
@@ -213,5 +298,5 @@ export async function deleteAccountWithProviderArtifacts(
     if (!deletedAccount.rows[0]) return null;
 
     return { calendars, addressBooks };
-  });
+  }, { serializeKey: conversationSerializeKey(userId, accountId) });
 }
