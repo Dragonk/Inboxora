@@ -4,6 +4,13 @@ import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 
 describe('migration integrity', () => {
+  it('adds opt-in catch-all sender domains after the account deletion fence without rewriting accounts', () => {
+    const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
+    expect(files[files.indexOf('0196_account_deletion_generation.sql') + 1]).toBe('0197_account_catch_all_domains.sql');
+    const sql = readFileSync(join(process.cwd(), 'migrations/0197_account_catch_all_domains.sql'), 'utf8');
+    expect(sql).toContain("ADD COLUMN IF NOT EXISTS catch_all_domains TEXT[] NOT NULL DEFAULT '{}'");
+    expect(sql).not.toMatch(/UPDATE\s+email_accounts|DELETE\s+FROM|DROP\s+/i);
+  });
   it('adds seen receipts after merge batches without rewriting delivery state or retained content', () => {
     const files = readdirSync(join(process.cwd(), 'migrations')).filter(name => name.endsWith('.sql')).sort();
     expect(files[files.indexOf('0154_mail_merge_batches.sql') + 1]).toBe('0155_scheduled_mail_seen.sql');

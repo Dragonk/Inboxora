@@ -7,6 +7,7 @@ export interface SenderAccount {
 export interface SenderDraft {
   accountId?: string;
   aliasId?: string | null;
+  fromAddress?: string | null;
   isReply?: boolean;
   isReplyAll?: boolean;
   draftUid?: number;
@@ -27,6 +28,9 @@ export function initialComposeSender({ accounts, draft, selectedAccountId, lastU
   // A saved/explicit alias must not silently fall back: the send/draft API refuses
   // unavailable aliases. Explicit null means the primary address, NOT the default.
   if (draft?.aliasId && draft.accountId) return `alias:${draft.aliasId}:${accountId}`;
+  if (typeof draft?.fromAddress === 'string' && draft.fromAddress.trim() && draft.accountId) {
+    return `catchall:${draft.fromAddress.trim()}:${accountId}`;
+  }
   const preservePrimary = draft?.aliasId === null || draft?.isReply || draft?.isReplyAll
     || draft?.draftUid != null || !!draft?.draftRowId;
   const account = accounts.find(candidate => candidate.id === accountId);

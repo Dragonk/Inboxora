@@ -73,6 +73,8 @@ interface ResolvedForwardedAttachment {
 export interface SendRequestBody {
   accountId?: string;
   aliasId?: string;
+  /** Ad-hoc catch-all sender address, validated against the account's allowed domains. */
+  fromAddress?: string;
   to?: string[];
   cc?: string[];
   bcc?: string[];
@@ -510,9 +512,11 @@ function sendResponse(status: number, body: unknown): SendExecutionResult {
 /** Shared SMTP/Gmail/Graph validation, durable submission and Sent-copy pipeline. */
 export async function executeSend(userId: string, payload: SendRequestBody, idempotencyKey: string | null,
   options: SendExecutionOptions = {}): Promise<SendExecutionResult> {
-  const { accountId, aliasId, to, cc = [], bcc = [], subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, sendKind, attachments, editedSignature, editedSignatureIsHtml, forwardedAttachments, priority }: SendRequestBody = payload;
+  const { accountId, aliasId, fromAddress, to, cc = [], bcc = [], subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, sendKind, attachments, editedSignature, editedSignatureIsHtml, forwardedAttachments, priority }: SendRequestBody = payload;
   const emailPriority = isEmailPriority(priority) ? priority : 'normal';
   if (!accountId) return sendResponse(400, { error: 'accountId required' });
+  if (fromAddress !== undefined && fromAddress !== null && typeof fromAddress !== 'string') return sendResponse(400, { error: 'fromAddress must be a string' });
+  const requestedFromAddress = typeof fromAddress === 'string' && fromAddress.length > 0 ? fromAddress : null;
   if (bodyIsHtml !== undefined && typeof bodyIsHtml !== 'boolean') return sendResponse(400, { error: 'bodyIsHtml must be a boolean' });
   if (editedSignatureIsHtml !== undefined && typeof editedSignatureIsHtml !== 'boolean') return sendResponse(400, { error: 'editedSignatureIsHtml must be a boolean' });
 
@@ -576,8 +580,10 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
   const normalizedReplyParentMessageId = typeof replyParentMessageId === 'string' && replyParentMessageId ? replyParentMessageId : null;
   const normalizedReplyParentAccountId = typeof replyParentAccountId === 'string' && replyParentAccountId ? replyParentAccountId : null;
   const normalizedSendKind = sendKind === 'reply' || sendKind === 'reply_all' || sendKind === 'forward' ? sendKind : null;
+  const fingerprintFromAddress = requestedFromAddress === null ? undefined : requestedFromAddress.trim().toLowerCase();
   const sendFingerprint = createHash('sha256').update(JSON.stringify({
     accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
+    ...(fingerprintFromAddress !== undefined ? { fromAddress: fingerprintFromAddress } : {}),
     subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
     replyToMessageId: normalizedReplyToMessageId,
     replyParentMessageId: normalizedReplyParentMessageId,
@@ -602,7 +608,7 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
   const compatibleFingerprints = [sendFingerprint];
   // d7f514c3 used the two body-format flags but had no signature-format field.
   // It is unambiguous only when no signature override was supplied.
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignature === undefined) {
+  if (!requestedFromAddress && !normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignature === undefined) {
     const priorTwoFormatFingerprint = createHash('sha256').update(JSON.stringify({
       accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
       subject: normalizedSubject, body, inputBodyIsHtml, outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
@@ -610,10 +616,10 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
     })).digest('hex');
     compatibleFingerprints.push(priorTwoFormatFingerprint);
   }
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignatureIsHtml === undefined) compatibleFingerprints.push(legacyFingerprint);
+  if (!requestedFromAddress && !normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && editedSignatureIsHtml === undefined) compatibleFingerprints.push(legacyFingerprint);
   // 2b3d927e also used its profile-derived output flag as bodyIsHtml when the
   // field was omitted. Recognise that precise historical form, never broadly.
-  if (!normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && bodyIsHtml === undefined && editedSignatureIsHtml === undefined) {
+  if (!requestedFromAddress && !normalizedReplyToMessageId && !normalizedReplyParentMessageId && !normalizedReplyParentAccountId && !normalizedSendKind && bodyIsHtml === undefined && editedSignatureIsHtml === undefined) {
     const historicalFingerprint = createHash('sha256').update(JSON.stringify({
       accountId, aliasId: aliasId || null, to: normalizedTo, cc: normalizedCc, bcc: normalizedBcc,
       subject: normalizedSubject, body, bodyIsHtml: outputBodyIsHtml, quotedBody, quotedBodyHtml, inReplyTo, references,
@@ -681,10 +687,11 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
   }
   let sender;
   try {
-    sender = await resolveSenderIdentity(account, aliasId);
+    sender = await resolveSenderIdentity(account, aliasId, requestedFromAddress);
   } catch (caught) {
     const err = toAppError(caught);
-    return sendResponse(err.status || 400, { error: err.message });
+    const failure = caught as Error & { code?: string };
+    return sendResponse(err.status || 400, { ...(failure.code ? { code: failure.code } : {}), error: err.message });
   }
   const { fromName, fromEmail, fromReplyTo, fromSignature } = sender;
   if (options.expectedSenderEmail && fromEmail.toLowerCase() !== options.expectedSenderEmail.toLowerCase()) {
@@ -1090,6 +1097,7 @@ export async function executeSend(userId: string, payload: SendRequestBody, idem
         senderName: fromName ?? null,
         payload: {
           ...payload,
+          ...(sender.fromAddress ? { fromAddress: sender.fromAddress } : {}),
           // Preserve the legacy headers-only reply contract when the kind was
           // omitted. Materialized forwards must carry the inferred action because
           // their source-reference array deliberately becomes empty below.

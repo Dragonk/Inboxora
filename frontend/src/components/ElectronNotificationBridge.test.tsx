@@ -41,6 +41,7 @@ afterEach(() => {
   delete window.inboxoraNative;
   delete window.__inboxoraPendingNativeActions;
   delete window.__inboxoraNativeBridgeReady;
+  Reflect.deleteProperty(window, '__inboxoraNativeCompat');
 });
 
 test('an Android notification tap opens its message with the unified inbox underneath', async () => {
@@ -113,6 +114,19 @@ test('unmounting the bridge cancels its in-flight notification lookup', async ()
 
   assert.equal(useStore.getState().selectedMessageId, null);
   assert.equal(useStore.getState().selectedAccountId, 'account-a');
+});
+
+test('a native bridge installed after mount becomes active on the ready event', async () => {
+  delete window.inboxoraNative;
+  render(<ElectronNotificationBridge />);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(window.__inboxoraNativeBridgeReady, undefined);
+
+  window.__inboxoraNativeCompat = true;
+  window.inboxoraNative = { platform: 'android', __compat: true, actions: { ack: async () => ({}) } };
+  window.dispatchEvent(new window.Event('inboxora:native-bridge-ready'));
+
+  await waitFor(() => assert.equal(window.__inboxoraNativeBridgeReady, true));
 });
 
 test('a persisted notification target is consumed and acknowledged', async () => {

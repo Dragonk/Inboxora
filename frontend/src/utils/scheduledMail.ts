@@ -4,7 +4,7 @@ import type { ComposeDraft } from '../store/index.ts';
 
 export interface ScheduledAttachment { filename: string; content: string; contentType?: string }
 export interface ScheduledMessage {
-  accountId: string; aliasId?: string | null; to: string[]; cc?: string[]; bcc?: string[];
+  accountId: string; aliasId?: string | null; fromAddress?: string | null; to: string[]; cc?: string[]; bcc?: string[];
   subject: string; body: string; bodyIsHtml: boolean; quotedBody?: string; quotedBodyHtml?: string | null;
   editedSignature?: string | null; editedSignatureIsHtml?: boolean;
   attachments?: ScheduledAttachment[];

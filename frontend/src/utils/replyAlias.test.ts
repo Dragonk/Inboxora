@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { collectOwnAddresses, parseAddressListField, pickReplyAlias } from './replyAlias.ts';
+import { collectOwnAddresses, parseAddressListField, pickReplyAlias, resolveReplySender } from './replyAlias.ts';
 
 const aliases = [
   { id: 'alias-1', email: 'sales@example.com' },
@@ -198,5 +198,89 @@ describe('normalized email/address fallback (CodeRabbit #21)', () => {
     const entry = { email: ' Sales <SALES@example.com> ', address: 'support@example.com' };
     assert.equal(pickReplyAlias({ aliases, deliveryAddresses: [entry] }), 'alias-1');
     assert.deepEqual([...collectOwnAddresses({ message: { delivery_addresses: [entry] } })], ['sales@example.com']);
+  });
+});
+
+
+describe('resolveReplySender catch-all identities', () => {
+  const catchAllDomains = ['catch.example.com'];
+
+  it('uses an allowed catch-all address from delivery, To or Cc with delivery first', () => {
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      deliveryAddresses: [' Shop <SHOP@catch.example.com> '],
+      toAddresses: [{ email: 'support@catch.example.com' }],
+      ccAddresses: [],
+    }), { aliasId: null, fromAddress: 'shop@catch.example.com' });
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      toAddresses: ['sales@catch.example.com'],
+      ccAddresses: ['support@catch.example.com'],
+    }), { aliasId: null, fromAddress: 'sales@catch.example.com' });
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      ccAddresses: ['support@catch.example.com'],
+    }), { aliasId: null, fromAddress: 'support@catch.example.com' });
+  });
+
+  it('keeps configured aliases and the primary mailbox ahead of catch-all addresses', () => {
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      deliveryAddresses: ['shop@catch.example.com'],
+      toAddresses: ['sales@example.com'],
+    }), { aliasId: 'alias-1', fromAddress: null });
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      deliveryAddresses: ['main@example.com', 'shop@catch.example.com'],
+      toAddresses: ['sales@catch.example.com'],
+    }), { aliasId: null, fromAddress: null });
+  });
+
+  it('never derives catch-all sender permission from From or disabled domains', () => {
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      fromEmail: 'shop@catch.example.com',
+    }), { aliasId: null, fromAddress: null });
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains: [],
+      toAddresses: ['shop@catch.example.com'],
+    }), { aliasId: null, fromAddress: null });
+    assert.deepEqual(resolveReplySender({
+      aliases,
+      accountEmail: 'main@example.com',
+      catchAllDomains,
+      toAddresses: ['shop@other.example.com'],
+    }), { aliasId: null, fromAddress: null });
+  });
+
+  it('includes catch-all domain addresses from message headers in own identities', () => {
+    assert.deepEqual([...collectOwnAddresses({
+      account: { email_address: 'main@example.com', catch_all_domains: catchAllDomains },
+      message: {
+        delivery_addresses: ['shop@catch.example.com', 'stranger@other.example.com'],
+        to_addresses: [{ email: 'support@catch.example.com' }],
+        cc_addresses: ['sales@catch.example.com'],
+      },
+    })].sort(), [
+      'main@example.com',
+      'sales@catch.example.com',
+      'shop@catch.example.com',
+      'stranger@other.example.com',
+      'support@catch.example.com',
+    ]);
   });
 });

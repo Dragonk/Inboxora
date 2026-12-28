@@ -74,4 +74,9 @@ describe('human edits of prepared MCP mail',()=>{
       {index:1,filename:'keep.pdf',contentType:'application/pdf'},
     ]});
   });
+
+  it('shows an explicit catch-all sender in the approval review',()=>{
+    const review=mailReviewFromPrepared({...existing,payload:{...existing.payload,fromAddress:'shop@catch.test'}} as never,'configured');
+    expect(review).toMatchObject({fromAddress:'shop@catch.test',senderEmail:'sender@example.test'});
+  });
 });

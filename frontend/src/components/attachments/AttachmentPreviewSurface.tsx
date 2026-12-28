@@ -7,6 +7,7 @@ import { useStore } from '../../store/index.ts';
 import { isCurrentAuthEpoch } from '../../utils/authEpoch.ts';
 import { isDangerousAttachment } from '../../utils/dangerousAttachment.ts';
 import { acquireAttachment, attachmentPath, downloadBlob, fetchOriginalAttachment } from '../../utils/attachments/fetchAttachment.ts';
+import { downloadPathThroughNative } from '../../utils/attachments/nativeDownload.ts';
 import { detectKind, isImageKind } from '../../utils/attachments/attachmentKind.ts';
 import { PREVIEW_LIMIT, type AttachmentSelection, type PreviewFile } from '../../utils/attachments/types.ts';
 import { useBackLayer } from '../../hooks/useBackNavigation.ts';
@@ -96,11 +97,7 @@ export default function AttachmentPreviewSurface({ selection, onSelect, onDetach
     if (!selection.downloadAllPath || !isCurrentAuthEpoch(selection.authEpoch)) return;
     // The Android WebView ignores <a download> clicks, so the native shell
     // hands the URL to the system DownloadManager with the session's cookie.
-    const native = window.inboxoraNative?.attachments;
-    if (native?.download) {
-      const host = await window.inboxoraNative?.getHost?.();
-      if (host) { void native.download(host + attachmentPath(selection.downloadAllPath), 'attachments.zip'); return; }
-    }
+    if (await downloadPathThroughNative(selection.downloadAllPath, 'attachments.zip')) return;
     const anchor = document.createElement('a'); anchor.href = attachmentPath(selection.downloadAllPath); anchor.download = ''; document.body.append(anchor); anchor.click(); anchor.remove();
   };
   const original = async () => {
@@ -116,11 +113,7 @@ export default function AttachmentPreviewSurface({ selection, onSelect, onDetach
         // In the native shell the system DownloadManager streams the original
         // bytes straight from the server with the CSRF header and the session
         // cookie; only the WebView needs the in-memory blob detour.
-        const native = window.inboxoraNative?.attachments;
-        const host = native?.download ? await window.inboxoraNative?.getHost?.() : null;
-        if (native?.download && host) {
-          await native.download(host + attachmentPath(source.path), source.filename);
-        } else {
+        if (!await downloadPathThroughNative(source.path, source.filename)) {
           const blob = await fetchOriginalAttachment(source.path, selection.authEpoch, controller.signal);
           controller.signal.throwIfAborted();
           if (isCurrentAuthEpoch(selection.authEpoch)) downloadBlob(blob, source.filename);

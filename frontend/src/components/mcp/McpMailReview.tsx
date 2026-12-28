@@ -54,6 +54,9 @@ export default function McpMailReview({ operationId, review }: { operationId:str
   const body=renderedBody(review);
   const download=async(part:string|undefined,filename:string|undefined)=>{
     const path=pathFor(part); if(!path)return;
+    // Read the selected bytes before handing them to the saver: a pending review
+    // edit can reindex attachment parts, so a queued index URL may later resolve
+    // to a different file. The blob path still uses the native save bridge.
     const controller=new AbortController();
     const blob=await fetchOriginalAttachment(path,authEpoch,controller.signal);
     downloadBlob(blob,filename||t('attachment.preview.unnamed'));

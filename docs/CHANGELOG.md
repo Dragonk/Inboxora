@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.15](wiki/Release-notes-4.4.15.md). Older release notes are collected in
+[Release notes 4.4.16](wiki/Release-notes-4.4.16.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -17,6 +17,18 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
+
+## [4.4.16] - 2026-12-28
+
+### Added
+- Opt-in per-account catch-all sender addresses (#285). Each mail account can list allowed bare domains in **Settings → General → Accounts → Sender addresses** (disabled by default; `email_accounts.catch_all_domains`, migration `0197_account_catch_all_domains.sql` after `0196`). When enabled, replies prefer a configured alias/primary address first and otherwise use the first allowed delivery/To/Cc address on a catch-all domain; Reply All treats those addresses as own identities. The composer and MCP compose tools accept a custom `fromAddress` validated as a bare mailbox on an allowed domain, conflicting with an alias selection (`SENDER_IDENTITY_CONFLICT`), and surface disallowed or malformed senders as `CATCH_ALL_SENDER_NOT_ALLOWED`; configured aliases keep their priority and provider/SMTP send-as authorization still applies. Drafts, scheduled mail, MCP `get_draft` and approval review preserve the chosen `fromAddress`.
+
+### Fixed
+- Android: the remote saved-host page now receives the complete native compatibility bridge at document start, so notification taps open the target message, reading a message dismisses its native notification, and attachment downloads route through the native download handler instead of a silent `<a download>` click. The Java bridge handler was brought to method parity with the in-app bridge.
+- Android: `MailApp` detects the native bridge reactively through the bridge-ready event rather than once at mount, so notification and lifecycle handlers attach even when the bridge is injected after the app boots.
+
+### Security
+- Updated backend mail and HTML parsing dependencies (`mailparser` 3.15.15, `htmlparser2` 12.0.0, `sanitize-html` 2.19.0, transitive `hono` 4.13.28 and `domutils` 4.1.2) and frontend CSV/diagram parsing dependencies (`papaparse` 5.7.2, transitive `es-toolkit` 1.54.0) to address production npm audit findings for deeply nested parsing and sanitization; both production dependency audits report no vulnerabilities.
 
 ## [4.4.15] - 2026-12-16
 

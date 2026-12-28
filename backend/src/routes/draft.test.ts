@@ -34,7 +34,7 @@ const query = vi.mocked(__mock_query);
 const ACCOUNT_ID = '11111111-1111-4111-8111-111111111111';
 const ACCOUNT_ROW = {
   id: ACCOUNT_ID, email_address: 'matthias@mailflow.sh', name: 'Matt',
-  sender_name: null, signature: null, folder_mappings: {},
+  sender_name: null, signature: null, folder_mappings: {}, catch_all_domains: ['mailflow.sh'],
 };
 const SECOND_ACCOUNT_ID = '22222222-2222-4222-8222-222222222222';
 const SECOND_ACCOUNT_ROW = {
@@ -169,6 +169,43 @@ describe('POST /api/mail/draft — local row persistence', () => {
       body: JSON.stringify({ accountId: ACCOUNT_ID, aliasId: '33333333-3333-4333-8333-333333333333', subject: 'x', body: 'y' }),
     });
     expect(res.status).toBe(409);
+    expect(imapManager.appendToFolder).not.toHaveBeenCalled();
+  });
+
+  it('saves a draft from an allowed catch-all address and persists it for reopening', async () => {
+    const res = await fetch(`${base}/api/mail/draft`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ accountId: ACCOUNT_ID, fromAddress: ' Shop@MailFlow.sh ', to: ['a@b.com'], subject: 'From catch-all', body: 'text' }),
+    });
+    expect(res.status).toBe(200);
+    const [, , , meta] = imapManager.upsertDraftMessageRecord.mock.calls[0];
+    expect(meta.fromEmail).toBe('shop@mailflow.sh');
+    expect(meta.draftComposition).toMatchObject({ version: 3, fromAddress: 'shop@mailflow.sh' });
+    const mime = imapManager.appendToFolder.mock.calls[0][2].toString();
+    expect(mime).toContain('From: Matt <shop@mailflow.sh>');
+  });
+
+  it('rejects a draft catch-all address outside the enabled domains or combined with an alias', async () => {
+    const cases: Array<{ body: Record<string, unknown>; code?: string }> = [
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'shop@other.test', subject: 'x', body: 'y' }, code: 'CATCH_ALL_SENDER_NOT_ALLOWED' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'shop@mailflow.sh', aliasId: '33333333-3333-4333-8333-333333333333', subject: 'x', body: 'y' }, code: 'SENDER_IDENTITY_CONFLICT' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'Shop <shop@mailflow.sh>', subject: 'x', body: 'y' }, code: 'CATCH_ALL_SENDER_NOT_ALLOWED' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 42, subject: 'x', body: 'y' } },
+    ];
+    for (const { body, code } of cases) {
+      query.mockReset().mockImplementation(async (statement: string) => {
+        if (statement.includes('SELECT id FROM email_accounts')) return { rows: [{ id: ACCOUNT_ID }] };
+        if (statement.includes('SELECT * FROM email_accounts WHERE id = $1')) return { rows: [ACCOUNT_ROW] };
+        return { rows: [] };
+      });
+      const res = await fetch(`${base}/api/mail/draft`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      const json = await res.json() as { code?: string; error?: string };
+      if (code) expect(json).toMatchObject({ code });
+      else expect(json).toMatchObject({ error: 'fromAddress must be a string' });
+    }
     expect(imapManager.appendToFolder).not.toHaveBeenCalled();
   });
 

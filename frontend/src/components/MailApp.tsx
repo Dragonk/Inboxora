@@ -13,6 +13,7 @@ import { conversationApi } from '../utils/conversationApi.ts';
 import { useWebSocket } from '../hooks/useWebSocket.ts';
 import { useBackLayer, useBackNavigation } from '../hooks/useBackNavigation.ts';
 import { useMobile } from '../hooks/useMobile.ts';
+import { useNativeBridgeReady } from '../hooks/useNativeBridgeReady.ts';
 import { useMobileDrawerGesture } from '../hooks/useMobileDrawerGesture.ts';
 import { useZoomedViewportPan } from '../hooks/useZoomedViewportPan.ts';
 import { useCompactLayout } from '../hooks/useCompactLayout.ts';
@@ -168,6 +169,7 @@ function MailApp() {
   const [nativeThreadId, setNativeThreadId] = useState<string | null>(null);
   const [nativeFolder, setNativeFolder] = useState<string | null>(null);
   const [nativeThreadUnavailable, setNativeThreadUnavailable] = useState(false);
+  const hasNativeBridge = useNativeBridgeReady();
   const fallbackMarkReadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedMessageIdRef = useRef(selectedMessageId);
   useEffect(() => { selectedMessageIdRef.current = selectedMessageId; }, [selectedMessageId]);
@@ -327,7 +329,6 @@ function MailApp() {
   }, [autoLockMinutes, lockScreen]);
 
   const scale = fontSize / 100;
-  const hasNativeBridge = Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.());
   // Electron and a WCO PWA share the same Inboxora title bar. The reserved
   // height follows the browser's live overlay geometry so content never ends up
   // underneath the native caption buttons.

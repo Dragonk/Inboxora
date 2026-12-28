@@ -19,7 +19,7 @@ import accountRoutes from './accounts.js';
 
 const query = vi.mocked(dbQuery);
 const id = '11111111-1111-4111-8111-111111111111';
-const initial = { id, name: 'Mailbox', default_cc: ['old@example.com'], default_bcc: ['private@example.com'] };
+const initial = { id, name: 'Mailbox', default_cc: ['old@example.com'], default_bcc: ['private@example.com'], catch_all_domains: ['old.example.com'] };
 let saved: Record<string, unknown>;
 let owned: boolean;
 
@@ -35,7 +35,7 @@ beforeEach(() => {
     if (sql.startsWith('SELECT id FROM email_accounts')) return { rows: owned ? [{ id }] : [] };
     if (sql.includes('FROM account_aliases')) return { rows: [{ id: 'alias', account_id: id, email: 'alias@example.com' }] };
     if (sql.includes('INSERT INTO email_accounts')) {
-      saved = { ...initial, default_cc: params[21], default_bcc: params[22] };
+      saved = { ...initial, default_cc: params[21], default_bcc: params[22], catch_all_domains: params[23] };
       return { rows: [{ ...saved, auth_pass: 'secret', oauth_access_token: 'token' }] };
     }
     if (sql.startsWith('UPDATE email_accounts')) {
@@ -83,7 +83,7 @@ describe('account compose defaults through the mounted router', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual([{ ...initial, aliases: [{ id: 'alias', account_id: id, email: 'alias@example.com' }] }]);
     const [sql, params] = query.mock.calls[0];
-    expect(sql).toContain('default_cc, default_bcc');
+    expect(sql).toContain('default_cc, default_bcc, catch_all_domains');
     expect(sql).toContain('WHERE user_id = $1');
     expect(params).toEqual(['owner']);
     expect(sql).not.toMatch(/auth_pass|oauth_access_token|oauth_refresh_token|SELECT \*/);
@@ -94,14 +94,15 @@ describe('account compose defaults through the mounted router', () => {
       default_bcc: ['TWO@example.com', ' Private@example.com '],
     });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ...initial, default_cc: ['one@example.com', 'two@example.com'], default_bcc: ['two@example.com', 'private@example.com'] });
+    expect(await response.json()).toEqual({ ...initial, default_cc: ['one@example.com', 'two@example.com'], default_bcc: ['two@example.com', 'private@example.com'],
+      catch_all_domains: method === 'POST' ? [] : initial.catch_all_domains });
     expect(saved.default_cc).toEqual(['one@example.com', 'two@example.com']);
     expect(saved.default_bcc).toEqual(['two@example.com', 'private@example.com']);
   });
   it('POST omission supplies empty defaults', async () => {
     const response = await request('POST', createBody);
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ default_cc: [], default_bcc: [] });
+    expect(await response.json()).toMatchObject({ default_cc: [], default_bcc: [], catch_all_domains: [] });
   });
   it('PUT omission preserves both fields and empty arrays clear each independently', async () => {
     expect((await request('PUT', { name: 'Renamed' })).status).toBe(200);
@@ -123,6 +124,29 @@ describe('account compose defaults through the mounted router', () => {
     expect((await request('PUT', { [field]: addresses })).status).toBe(200);
     expect(saved[field]).toEqual(addresses);
   });
+  it.each(['POST', 'PUT'])('%s normalizes, deduplicates and clears catch-all domains', async method => {
+    const response = await request(method, { ...createBody, catch_all_domains: [' Example.COM ', 'sub.example.com', 'example.com'] });
+    expect(response.status).toBe(200);
+    expect(saved.catch_all_domains).toEqual(['example.com', 'sub.example.com']);
+    expect(await response.json()).toMatchObject({ catch_all_domains: ['example.com', 'sub.example.com'] });
+    expect((await request('PUT', { catch_all_domains: [] })).status).toBe(200);
+    expect(saved.catch_all_domains).toEqual([]);
+  });
+  it('PUT omission preserves catch-all domains', async () => {
+    expect((await request('PUT', { name: 'Renamed' })).status).toBe(200);
+    expect(saved.catch_all_domains).toEqual(initial.catch_all_domains);
+  });
+  for (const method of ['POST', 'PUT']) {
+    it.each([null, 'example.com', ['*@example.com'], ['https://example.com'], ['example.com\r\nBcc: x@y.test'], Array(51).fill('example.com')])(
+      `${method} rejects invalid catch-all domains without writes: %j`, async value => {
+        const body = method === 'POST'
+          ? { ...createBody, catch_all_domains: value }
+          : { name: 'Changed', default_cc: ['valid@example.com'], catch_all_domains: value };
+        const response = await request(method, body);
+        expect(response.status).toBe(400);
+        expectNoWrites();
+      });
+  }
   const invalid: unknown[] = [null, '', {}, 42, true, [null], [42], [{}], [[]], [''], [' '],
     ['Name <a@example.com>'], ['<a@example.com>'], ['Friends:a@example.com;'],
     ['a@example.com,b@example.com'], ['a@@example.com'], ['a..b@example.com'], ['a@-example.com'],

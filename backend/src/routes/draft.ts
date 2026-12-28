@@ -41,6 +41,7 @@ type RecipientInput = string | string[] | null | undefined;
 type RawDraftInput = {
   accountId: string;
   aliasId?: string | null;
+  fromAddress?: string | null;
   to?: RecipientInput;
   cc?: RecipientInput;
   bcc?: RecipientInput;
@@ -155,7 +156,7 @@ function textToHtml(text: string) {
     .join('');
 }
 
-async function buildRawDraft({ accountId, aliasId, to, cc, bcc, subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml = true, hasEditedSignature = false, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority = 'normal' }: RawDraftInput) {
+async function buildRawDraft({ accountId, aliasId, fromAddress, to, cc, bcc, subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml = true, hasEditedSignature = false, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority = 'normal' }: RawDraftInput) {
   const acctResult = await query<EmailAccountRow & { email_address: string }>(
     'SELECT * FROM email_accounts WHERE id = $1',
     [accountId]
@@ -163,7 +164,7 @@ async function buildRawDraft({ accountId, aliasId, to, cc, bcc, subject, body, b
   if (!acctResult.rows.length) throw Object.assign(new Error('Account not found'), { status: 404 });
   const account = acctResult.rows[0];
 
-  const { fromName, fromEmail, fromReplyTo, fromSignature, aliasId: resolvedAliasId } = await resolveSenderIdentity(account, aliasId);
+  const { fromName, fromEmail, fromReplyTo, fromSignature, aliasId: resolvedAliasId, fromAddress: resolvedFromAddress } = await resolveSenderIdentity(account, aliasId, fromAddress);
 
   const rawSignature = hasEditedSignature ? (editedSignature || null) : fromSignature;
   const signatureIsHtml = hasEditedSignature ? editedSignatureIsHtml : true;
@@ -273,6 +274,7 @@ async function buildRawDraft({ accountId, aliasId, to, cc, bcc, subject, body, b
         replyParentMessageId: typeof replyParentMessageId === 'string' ? replyParentMessageId : null,
         replyParentAccountId: typeof replyParentAccountId === 'string' ? replyParentAccountId : null,
         replyKind: replyKind === 'reply_all' || replyKind === 'reply' ? replyKind : null,
+        ...(resolvedFromAddress ? { fromAddress: resolvedFromAddress } : {}),
       },
     },
   };
@@ -339,8 +341,9 @@ async function deleteProviderDraftByIdentity(userId: string, identity: ExistingD
 }
 
 router.post('/draft', async (req, res) => {
-  const { accountId, aliasId, to, cc, bcc, subject, body, bodyIsHtml = false, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority } = req.body;
+  const { accountId, aliasId, fromAddress, to, cc, bcc, subject, body, bodyIsHtml = false, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority } = req.body;
   if (priority !== undefined && !['low','normal','high'].includes(priority)) return res.status(400).json({ error: 'Invalid draft priority' });
+  if (fromAddress !== undefined && fromAddress !== null && typeof fromAddress !== 'string') return res.status(400).json({ error: 'fromAddress must be a string' });
   if (editedSignatureIsHtml !== undefined && typeof editedSignatureIsHtml !== 'boolean') return res.status(400).json({ error: 'editedSignatureIsHtml must be a boolean' });
   const hasEditedSignature = Object.prototype.hasOwnProperty.call(req.body || {}, 'editedSignature');
   const existingDraft = existingDraftIdentity(req.body?.existingDraft);
@@ -353,7 +356,7 @@ router.post('/draft', async (req, res) => {
   if (!ownerCheck.rows.length) return res.status(404).json({ error: 'Account not found' });
 
   try {
-    const { rawMessage, account, composed, meta } = await buildRawDraft({ accountId, aliasId, to, cc, bcc, subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml, hasEditedSignature, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority });
+    const { rawMessage, account, composed, meta } = await buildRawDraft({ accountId, aliasId, fromAddress, to, cc, bcc, subject, body, bodyIsHtml, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml, hasEditedSignature, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority });
 
     const draftsFolder = await resolveDraftsFolder(account);
     if (!draftsFolder) return res.status(422).json({ error: 'No Drafts folder found for this account' });
@@ -623,8 +626,11 @@ router.post('/draft', async (req, res) => {
     res.json({ uid, folder: draftsFolder, uidValidity });
   } catch (caught) {
     const err = toAppError(caught);
+    const failureCode = (caught as { code?: unknown }).code;
+    const code = failureCode === 'CATCH_ALL_SENDER_NOT_ALLOWED' || failureCode === 'SENDER_IDENTITY_CONFLICT'
+      ? failureCode : null;
     console.error('Save draft failed:', err.message);
-    res.status(err.status || 500).json({ error: err.message || 'Failed to save draft' });
+    res.status(err.status || 500).json({ ...(code ? { code } : {}), error: err.message || 'Failed to save draft' });
   }
 });
 

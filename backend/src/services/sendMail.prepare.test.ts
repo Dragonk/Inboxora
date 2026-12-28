@@ -27,7 +27,7 @@ import { executeSend, type SendRequestBody } from './sendMail.js';
 const accountId = 'a1a1a1a1-1111-4111-8111-a1a1a1a1a1a1';
 const messageId = 'b2b2b2b2-2222-4222-8222-b2b2b2b2b2b2';
 const userId = 'test-user';
-const account = { id: accountId, email_address: 'owner@example.test', name: 'Owner', signature: '<p>Original signature</p>' };
+const account = { id: accountId, email_address: 'owner@example.test', name: 'Owner', signature: '<p>Original signature</p>', catch_all_domains: ['catch.example.test'] };
 let signature: string | null;
 let aliasEmail: string;
 let sourceAvailable: boolean;
@@ -243,6 +243,37 @@ describe('executeSend preparation boundary', () => {
     expect(result.prepared).toBeUndefined();
     expect(mocks.fetchAttachment).not.toHaveBeenCalled();
     expectNoDeliveryClaims();
+  });
+
+  it('prepares and dispatches an allowed catch-all sender and rejects a disallowed one', async () => {
+    const result = await executeSend(userId, { ...body, fromAddress: ' Shop@Catch.Example.Test ' }, null, { prepareOnly: true });
+    expect(result.status).toBe(200);
+    if (!result.prepared) throw new Error('Expected a prepared snapshot');
+    expect(result.prepared.senderEmail).toBe('shop@catch.example.test');
+    expect(result.prepared.payload.fromAddress).toBe('shop@catch.example.test');
+    const dispatched = await executeSend(userId, result.prepared.payload, null, { expectedSenderEmail: result.prepared.senderEmail });
+    expect(dispatched.status).toBe(422);
+    expect(mocks.send.mock.calls[0][0].composed.from).toEqual({ email: 'shop@catch.example.test', name: 'Owner' });
+    expect(mocks.send.mock.calls[0][0].rendered?.raw.toString()).toMatch(/^From: Owner <shop@catch\.example\.test>/m);
+
+    const rejected = await executeSend(userId, { ...body, fromAddress: 'shop@other.test' }, 'bad-catch-key', { prepareOnly: true });
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.code).toBe('CATCH_ALL_SENDER_NOT_ALLOWED');
+    expect(rejected.prepared).toBeUndefined();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.set).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes a catch-all sender from the primary sender in idempotency fingerprints', async () => {
+    const primary = await executeSend(userId, body, 'primary-key');
+    expect(primary.status).toBe(422);
+    const catchAll = await executeSend(userId, { ...body, fromAddress: 'shop@catch.example.test' }, 'catchall-key');
+    expect(catchAll.status).toBe(422);
+    const insertCalls = mocks.query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO send_idempotency'));
+    const fingerprintFor = (key: string) => insertCalls.find(([, params]) => params?.[1] === key)?.[1]?.[2];
+    expect(fingerprintFor('primary-key')).toEqual(expect.any(String));
+    expect(fingerprintFor('catchall-key')).toEqual(expect.any(String));
+    expect(fingerprintFor('catchall-key')).not.toBe(fingerprintFor('primary-key'));
   });
 
   it('refuses a changed selected alias before claiming or submitting the frozen payload', async () => {

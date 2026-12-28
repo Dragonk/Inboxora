@@ -1,4 +1,4 @@
-import { collectOwnAddresses, pickReplyAlias } from './replyAlias.ts';
+import { collectOwnAddresses, resolveReplySender } from './replyAlias.ts';
 import type { OwnAddressAccount, OwnAddressMessage } from './replyAlias.ts';
 
 /** The message fields the reply/forward builders read. */
@@ -137,9 +137,10 @@ export async function openReplyFromMessage(message: ReplyMessageLike, { accounts
   // Cc'ing the user's own catch-all / shared alias copy back to themselves.
   const myAddresses = collectOwnAddresses({ account: myAccount, message });
 
-  const replyAliasId = pickReplyAlias({
+  const replySender = resolveReplySender({
     accountEmail: myAccount?.email_address,
     aliases: myAccount?.aliases || [],
+    catchAllDomains: myAccount?.catch_all_domains,
     deliveryAddresses: message.delivery_addresses,
     toAddresses: message.to_addresses,
     ccAddresses: message.cc_addresses,
@@ -190,7 +191,8 @@ export async function openReplyFromMessage(message: ReplyMessageLike, { accounts
     inReplyTo,
     references: referencesChain,
     accountId: message.account_id,
-    aliasId: replyAliasId,
+    aliasId: replySender.aliasId,
+    ...(replySender.fromAddress ? { fromAddress: replySender.fromAddress } : {}),
     isReply: true,
     isReplyAll: replyAll,
     originalFrom: sender,

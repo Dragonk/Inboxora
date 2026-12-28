@@ -39,14 +39,38 @@ async function callNative<T>(method: string, args: unknown = undefined, fallback
   }
 }
 
+function notifyNativeBridgeReady(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(new CustomEvent('inboxora:native-bridge-ready'));
+  } catch {
+    // Old WebViews without a constructible CustomEvent do not need the event.
+  }
+}
+
 export async function installCapacitorNativeBridge(): Promise<boolean> {
   if (installed) return true;
   if (installPromise) return installPromise;
 
-  installPromise = (async () => {
+  const attempt = (async () => {
+    // The Android WebView injects a complete window.inboxoraNative at
+    // document-start for the remote server origin. It already exposes every
+    // method below, so wrapping the absent Capacitor plugin runtime would only
+    // fail and hide the bridge.
+    if (window.__inboxoraNativeCompat && window.inboxoraNative) {
+      installed = true;
+      notifyNativeBridgeReady();
+      return true;
+    }
     if (!window.Capacitor?.isNativePlatform?.()) return false;
 
-    const { Capacitor, registerPlugin } = await import('@capacitor/core');
+    let capacitorModule: typeof import('@capacitor/core');
+    try {
+      capacitorModule = await import('@capacitor/core');
+    } catch {
+      return false;
+    }
+    const { Capacitor, registerPlugin } = capacitorModule;
     if (!Capacitor.isNativePlatform()) return false;
     registerNativePlugin = registerPlugin;
 
@@ -170,8 +194,14 @@ export async function installCapacitorNativeBridge(): Promise<boolean> {
     };
 
     installed = true;
+    notifyNativeBridgeReady();
     return true;
   })();
 
-  return installPromise;
+  installPromise = attempt;
+  attempt.then(
+    (ok) => { if (!ok && installPromise === attempt) installPromise = null; },
+    () => { if (installPromise === attempt) installPromise = null; },
+  );
+  return attempt;
 }

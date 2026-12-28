@@ -1,6 +1,7 @@
 import { writeClipboardText } from '../utils/clipboard.ts';
 import MessageBodyFind from './MessageBodyFind.tsx';
 import { sourceScanWarning } from '../utils/attachments/safety.ts';
+import { downloadPathThroughNative } from '../utils/attachments/nativeDownload.ts';
 import { useStore } from '../store/index.ts';
 import AttachmentThumbnail from './attachments/AttachmentThumbnail.tsx';
 import CalendarInvitationCard from './CalendarInvitationCard.tsx';
@@ -195,8 +196,9 @@ export default function MessageDetailContent({
       if (scope === downloadScope.current) setDownloadFailed(true);
     } finally { if (scope === downloadScope.current) setDownloadingPart(null); }
   };
-  const downloadAll = () => {
+  const downloadAll = async () => {
     if (!downloadAllUrl) return;
+    if (await downloadPathThroughNative(downloadAllUrl, 'attachments.zip')) return;
     const anchor = document.createElement('a');
     anchor.href = downloadAllUrl;
     anchor.download = '';
@@ -226,7 +228,13 @@ export default function MessageDetailContent({
     void download(attachment);
   };
   const requestDownloadAll = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (!downloadAllContainsDangerousAttachment && !attachments.some(item => sourceScanWarning(pathForAttachment(item)))) return;
+    if (!downloadAllContainsDangerousAttachment && !attachments.some(item => sourceScanWarning(pathForAttachment(item)))) {
+      if (window.inboxoraNative?.attachments?.download) {
+        event.preventDefault();
+        void downloadAll();
+      }
+      return;
+    }
     event.preventDefault();
     if (!downloadAllUrl || downloadingPart !== null) return;
     setPendingDownload({ kind: 'all' });
@@ -236,7 +244,7 @@ export default function MessageDetailContent({
     setPendingDownload(null);
     if (!target) return;
     if (target.kind === 'all') {
-      downloadAll();
+      void downloadAll();
       return;
     }
     void download(target.attachment);

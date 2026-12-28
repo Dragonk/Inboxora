@@ -159,6 +159,8 @@ interface InboxoraNativeBridge {
   // 'electron' only in the Inboxora Electron shell; Capacitor Android omits it.
   shell?: string;
   platform?: string;
+  /** Injected by the Android WebView document-start compatibility bridge. */
+  __compat?: boolean;
   getLanguage?(): Promise<{ language?: string } | null>;
   setLanguage?(language: string): Promise<unknown>;
   getHost?(): Promise<unknown>;
@@ -209,6 +211,7 @@ declare global {
   interface Window {
     // Native bridge handshake flags (Electron/Capacitor shells).
     __inboxoraNativeBridgeReady?: boolean;
+    __inboxoraNativeCompat?: boolean;
     __inboxoraPendingNativeActions?: unknown[];
     __mailflowPendingNativeActions?: unknown[];
     inboxoraNative?: InboxoraNativeBridge;

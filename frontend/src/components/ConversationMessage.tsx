@@ -16,6 +16,8 @@ import { conversationApi } from '../utils/conversationApi.ts';
 import { toAppError } from '../utils/errors.ts';
 import { formatDateTime } from '../utils/formatDate.ts';
 import AiMarkdown from './AiMarkdown.tsx';
+import { downloadBlob } from '../utils/attachments/fetchAttachment.ts';
+import { downloadPathThroughNative } from '../utils/attachments/nativeDownload.ts';
 
 // Address values come back unchanged on every card render (only the copy view wrapper is
 // rebuilt), so cache the formatted result per raw value instead of re-parsing JSON each time.
@@ -543,9 +545,12 @@ function ConversationMessage({ conversationId, message, selectedCopyId, selected
         onRemoteImages={() => onRemoteImages(message.id)}
         onUnsubscribe={handleUnsubscribe}
         onDownload={async (physicalCopyId: string, part: string, filename: string) => {
-          const response = await fetch(`/api/mail/messages/${encodeURIComponent(physicalCopyId)}/attachments/${encodeURIComponent(part)}`);
+          const path = `/api/mail/messages/${encodeURIComponent(physicalCopyId)}/attachments/${encodeURIComponent(part)}`;
+          if (await downloadPathThroughNative(path, filename)) return;
+          const response = await fetch(path, { credentials: 'include' });
           if (!response.ok) throw new Error('Download failed');
-          const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename || 'attachment'; anchor.click(); URL.revokeObjectURL(url);
+          const blob = await response.blob();
+          downloadBlob(blob, filename || 'attachment');
         }}
         onContextAction={(action: string, data: unknown, physicalCopyId?: string) => {
           if (!physicalCopyId || physicalCopyId !== copy.id) return;

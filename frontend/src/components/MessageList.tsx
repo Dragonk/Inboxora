@@ -2846,6 +2846,7 @@ function MessageList() {
         openCompose({
           accountId: message.account_id,
           aliasId: message.draft_alias_id || null,
+          ...(typeof composition?.fromAddress === 'string' && composition.fromAddress ? { fromAddress: composition.fromAddress } : {}),
           draftUid: message.uid,
           draftUidValidity: draftUidValidity(message.draft_uid_validity),
           draftRowId: message.id,
