@@ -164,11 +164,16 @@ export default function ElectronNotificationBridge() {
 
   useEffect(() => {
     let cancelled = false;
-    installCapacitorNativeBridge().then(() => {
-      if (!cancelled) setNativeBridgeReady(Boolean(window.inboxoraNative));
-    });
+    const refreshNativeBridge = () => {
+      void installCapacitorNativeBridge().then(() => {
+        if (!cancelled) setNativeBridgeReady(Boolean(window.inboxoraNative));
+      });
+    };
+    refreshNativeBridge();
+    window.addEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
     return () => {
       cancelled = true;
+      window.removeEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
     };
   }, []);
 

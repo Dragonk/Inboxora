@@ -7,37 +7,31 @@
 <p align="center">
   <a href="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml"><img src="https://github.com/Dragonk/Inboxora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-4.4.15-informational" alt="Version 4.4.15">
+  <img src="https://img.shields.io/badge/version-4.4.16-informational" alt="Version 4.4.16">
 </p>
 
 Inboxora brings email, contacts and calendars into one self-hosted workspace. Use existing
 accounts over **IMAP/SMTP**, or connect **Gmail, Google Calendar and People APIs** and
 **Microsoft Graph**. CalDAV and CardDAV keep your other applications and devices connected.
 
-**Current release: 4.4.15.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.15)
+**Current release: 4.4.16.** [Download the apps](https://github.com/Dragonk/Inboxora/releases/tag/v4.4.16)
 or deploy the versioned Docker images. Full documentation lives in the
 [Wiki](https://github.com/Dragonk/Inboxora/wiki).
 
-## What's new in 4.4.15
+## What's new in 4.4.16
 
-A reliability release for Gmail over IMAP.
+An opt-in catch-all sender feature and Android shell fixes.
 
-- **One message, several folders, one identity.** Gmail's message id is the same for every
-  folder/label copy, so storing it as the unique provider identity made the second copy fail and
-  stay unattached. It is now stored only for the native Gmail API and Microsoft Graph transports;
-  IMAP keeps physical `(account, uid, folder)` identity and RFC Message-ID threading.
-- **Conversations survive their own cleanup.** Automatic merges move provider thread mappings to
-  the surviving conversation, the schema cascades them, and cross-conversation parent edges are no
-  longer written or allowed to abort a reconcile.
-- **Missing mail behind a stale UID watermark.** Local rows whose UID is at or above the server's
-  UIDNEXT belong to an old UIDVALIDITY epoch; they are now purged and re-synced instead of hiding
-  every new message above them forever.
-- **Backfill completion means persisted.** A folder is marked complete only when its messages
-  were also projected into conversations, and a rebuild keeps going past a failing row.
-- **Large account removal.** Message rows are purged in bounded batches against a disconnected
-  mailbox instead of one cascade that could time out or deadlock.
+- **Catch-all sender addresses.** Enable per-account domains in **Settings → General → Accounts →
+  Sender addresses** to reply and compose from ad-hoc addresses on those domains, with validation
+  in the composer, replies, drafts, scheduled mail and MCP compose tools.
+- **Android notifications and downloads.** The remote saved-host page now receives the complete
+  native bridge at document start, so notification taps open the target message, reading dismisses
+  the notification and attachment downloads route through the native handler.
+- **Security dependencies.** Updated mail and HTML parsing packages resolve production npm audit
+  findings.
 
-See the release notes for [4.4.15](docs/wiki/Release-notes-4.4.15.md) for the full changes and
+See the release notes for [4.4.16](docs/wiki/Release-notes-4.4.16.md) for the full changes and
 upgrade notes.
 
 ## Highlights
@@ -108,8 +102,8 @@ Use Docker Compose with the prebuilt release images:
 
 ```bash
 mkdir inboxora && cd inboxora
-curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.15/docker-compose.ghcr.yml
-curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.15/.env.example
+curl -o docker-compose.yml https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.16/docker-compose.ghcr.yml
+curl -o .env https://raw.githubusercontent.com/Dragonk/Inboxora/v4.4.16/.env.example
 # Edit .env: set APP_URL, SESSION_SECRET, DB_PASSWORD and ENCRYPTION_KEY.
 # Add INBOXORA_VERSION=4.4.6 to pin both app images.
 docker compose up -d
@@ -131,7 +125,7 @@ separate, mutable test build. Native apps connect to your server rather than rep
 
 **Upgrading?** Back up PostgreSQL and the matching `.env`, retain your current database/volume
 names, and update backend and frontend together. Startup applies the migration chain through
-**0176**. Follow the [upgrade guide](docs/wiki/Upgrading.md#upgrading-to-447); do not delete an
+**0197**. Follow the [upgrade guide](docs/wiki/Upgrading.md#upgrading-to-447); do not delete an
 account, reset cursors or recreate volumes to clear a migration error.
 
 ## Platforms

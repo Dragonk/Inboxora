@@ -287,22 +287,17 @@ public class InboxoraLivePushService extends android.app.Service {
 
     /** Cancel one message's notification and forget its dedup entry. */
     static void cancelMessageNotification(Context context, String eventId) {
-        try {
-            androidx.core.app.NotificationManagerCompat.from(context)
-                .cancel(InboxoraNotificationDedup.stableNotificationId(eventId));
-        } catch (Exception ignored) {}
-        boolean empty;
         synchronized (InboxoraNotificationDedupStore.LOCK) {
+            try {
+                androidx.core.app.NotificationManagerCompat.from(context)
+                    .cancel(InboxoraNotificationDedup.stableNotificationId(eventId));
+            } catch (Exception ignored) {}
             InboxoraNotificationDedup dedup = InboxoraNotificationDedupStore.load(context);
             dedup.forget(eventId);
             InboxoraNotificationDedupStore.save(context, dedup);
-            empty = dedup.snapshot().isEmpty();
-        }
-        if (empty) {
-            try {
-                androidx.core.app.NotificationManagerCompat.from(context)
-                    .cancel(InboxoraNativePlugin.NOTIFICATION_SUMMARY_ID);
-            } catch (Exception ignored) {}
+            // Active notifications, not the expiring dedup cache, decide whether
+            // the group summary still has a card to represent.
+            InboxoraNativePlugin.cancelNewMailSummaryIfEmpty(context);
         }
     }
 

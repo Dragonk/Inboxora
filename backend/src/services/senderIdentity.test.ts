@@ -41,6 +41,7 @@ describe('resolveSenderIdentity', () => {
     await expect(resolveSenderIdentity(catchAll, null, 'shop@other.test')).rejects.toMatchObject({ status: 400, code: 'CATCH_ALL_SENDER_NOT_ALLOWED' });
     await expect(resolveSenderIdentity(catchAll, null, 'Shop <shop@example.com>')).rejects.toMatchObject({ status: 400 });
     await expect(resolveSenderIdentity(catchAll, null, 'shop@example.com\r\nBcc: x@y.test')).rejects.toMatchObject({ status: 400 });
+    await expect(resolveSenderIdentity(catchAll, null, 42 as unknown as string)).rejects.toMatchObject({ status: 400 });
   });
 
   it('rejects an ambiguous alias plus custom address selection', async () => {

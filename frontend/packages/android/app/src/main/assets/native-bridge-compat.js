@@ -45,8 +45,22 @@
       return true;
     };
 
-    var nativeCall = function (method, args, fallback) {
-      attachNativeMessageHandler();
+    var pendingNativeCalls = [];
+    var nativeReadyAnnounced = false;
+    var announceNativeReady = function () {
+      if (nativeReadyAnnounced) return;
+      nativeReadyAnnounced = true;
+      try {
+        window.dispatchEvent(new CustomEvent('inboxora:native-bridge-ready'));
+      } catch (error) {
+        try {
+          var readyEvent = document.createEvent('Event');
+          readyEvent.initEvent('inboxora:native-bridge-ready', false, false);
+          window.dispatchEvent(readyEvent);
+        } catch (ignored) {}
+      }
+    };
+    var sendNativeRequest = function (method, args, fallback) {
       var bridge = window.InboxoraAndroid;
       if (!bridge || typeof bridge.postMessage !== 'function') {
         return Promise.resolve(fallback === undefined ? null : fallback);
@@ -75,6 +89,23 @@
           window.clearTimeout(timer);
           reject(error);
         }
+      });
+    };
+    var flushPendingNativeCalls = function () {
+      if (!attachNativeMessageHandler()) return false;
+      var queued = pendingNativeCalls;
+      pendingNativeCalls = [];
+      for (var index = 0; index < queued.length; index += 1) {
+        var entry = queued[index];
+        sendNativeRequest(entry.method, entry.args, entry.fallback).then(entry.resolve, entry.reject);
+      }
+      return true;
+    };
+    var nativeCall = function (method, args, fallback) {
+      if (attachNativeMessageHandler()) return sendNativeRequest(method, args, fallback);
+      if (attempts >= 100) return Promise.resolve(fallback === undefined ? null : fallback);
+      return new Promise(function (resolve, reject) {
+        pendingNativeCalls.push({ method: method, args: args, fallback: fallback, resolve: resolve, reject: reject });
       });
     };
     var safeNative = function (method, args, fallback) {
@@ -133,13 +164,18 @@
       return safeNative('downloadAttachment', args, { queued: false });
     };
     native.attachments.saveBlob = function (blob, filename) {
-      return nativeCall('saveAttachmentBegin', {
-        filename: filename,
-        mimeType: (blob && blob.type) || 'application/octet-stream',
-        size: blob ? blob.size : 0,
-      }, null).then(function (begin) {
-        if (!begin || !begin.id) throw new Error('native attachment save unavailable');
-        return blob.arrayBuffer().then(function (buffer) {
+      if (!blob || typeof blob.arrayBuffer !== 'function') {
+        return Promise.reject(new Error('native attachment save unavailable'));
+      }
+      // Read the blob before allocating a native session so a rejected read
+      // never leaves an open media-store stream behind.
+      return blob.arrayBuffer().then(function (buffer) {
+        return nativeCall('saveAttachmentBegin', {
+          filename: filename,
+          mimeType: blob.type || 'application/octet-stream',
+          size: blob.size || 0,
+        }, null).then(function (begin) {
+          if (!begin || !begin.id) throw new Error('native attachment save unavailable');
           var bytes = new Uint8Array(buffer);
           var chunkBytes = 384 * 1024;
           var offset = 0;
@@ -264,21 +300,24 @@
       return function () { window.removeEventListener('inboxora:native-action', handler); };
     };
 
-    attachNativeMessageHandler();
+    var attachedAtStart = flushPendingNativeCalls();
+    if (attachedAtStart) announceNativeReady();
     var attempts = 0;
     var attachTimer = window.setInterval(function () {
       attempts += 1;
-      if (attachNativeMessageHandler() || attempts >= 100) window.clearInterval(attachTimer);
+      var attached = flushPendingNativeCalls();
+      if (attached) announceNativeReady();
+      if (attached || attempts >= 100) {
+        if (!attached) {
+          var timedOut = pendingNativeCalls;
+          pendingNativeCalls = [];
+          for (var index = 0; index < timedOut.length; index += 1) {
+            var entry = timedOut[index];
+            entry.resolve(entry.fallback === undefined ? null : entry.fallback);
+          }
+        }
+        window.clearInterval(attachTimer);
+      }
     }, 50);
-
-    try {
-      window.dispatchEvent(new CustomEvent('inboxora:native-bridge-ready'));
-    } catch (error) {
-      try {
-        var readyEvent = document.createEvent('Event');
-        readyEvent.initEvent('inboxora:native-bridge-ready', false, false);
-        window.dispatchEvent(readyEvent);
-      } catch (ignored) {}
-    }
   } catch (error) {}
 })();

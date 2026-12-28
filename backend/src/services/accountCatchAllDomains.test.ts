@@ -45,8 +45,11 @@ describe('catch-all sender address validation', () => {
   it.each([
     'Name <shop@example.com>', '<shop@example.com>', 'shop@example.com, other@example.com',
     'shop@example.com\r\nBcc: hidden@example.test', 'shop@example.com\n', 'shop@example.com\0',
+    '*@example.com', 'shop*@example.com', 'shop?@example.com',
     'a b@example.com', 'a..b@example.com', '@example.com', 'shop@', 'shop@@example.com',
     'a'.repeat(65) + '@example.com', 'shop@' + 'b'.repeat(64) + '.com',
+    'a@' + ['b'.repeat(63), 'c'.repeat(63), 'd'.repeat(63), 'e'.repeat(62)].join('.'),
+    'a'.repeat(250) + '@example.com',
     '', '   ', 42, null, {},
   ])('rejects malformed or unsafe address %j', address => {
     expect(normalizeCatchAllSenderAddress(address, ['example.com'])).toEqual({ error: expect.any(String) });

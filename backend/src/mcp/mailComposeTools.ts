@@ -135,7 +135,8 @@ async function prepareDraft(grant: Grant, args: Compose & { messageId?: string }
     sender = await resolveSenderIdentity(account, payload.aliasId, payload.fromAddress);
   } catch (caught) {
     const failure = caught as Error & { status?: number; code?: string };
-    throw new McpError(failure.code || 'SENDER_UNAVAILABLE', failure.message, failure.status || 400);
+    if (typeof failure.status !== 'number') throw caught;
+    throw new McpError(failure.code || 'SENDER_UNAVAILABLE', failure.message, failure.status);
   }
   if (args.messageId) {
     const existing = (await query<{ draft_composition: Record<string, unknown> | null; draft_in_reply_to: string | null; draft_references: string | null }>(

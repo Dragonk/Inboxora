@@ -343,6 +343,7 @@ async function deleteProviderDraftByIdentity(userId: string, identity: ExistingD
 router.post('/draft', async (req, res) => {
   const { accountId, aliasId, fromAddress, to, cc, bcc, subject, body, bodyIsHtml = false, quotedBody, quotedBodyHtml, editedSignature, editedSignatureIsHtml, inReplyTo, references, replyToMessageId, replyParentMessageId, replyParentAccountId, replyKind, attachments, priority } = req.body;
   if (priority !== undefined && !['low','normal','high'].includes(priority)) return res.status(400).json({ error: 'Invalid draft priority' });
+  if (fromAddress !== undefined && fromAddress !== null && typeof fromAddress !== 'string') return res.status(400).json({ error: 'fromAddress must be a string' });
   if (editedSignatureIsHtml !== undefined && typeof editedSignatureIsHtml !== 'boolean') return res.status(400).json({ error: 'editedSignatureIsHtml must be a boolean' });
   const hasEditedSignature = Object.prototype.hasOwnProperty.call(req.body || {}, 'editedSignature');
   const existingDraft = existingDraftIdentity(req.body?.existingDraft);
@@ -625,8 +626,11 @@ router.post('/draft', async (req, res) => {
     res.json({ uid, folder: draftsFolder, uidValidity });
   } catch (caught) {
     const err = toAppError(caught);
+    const failureCode = (caught as { code?: unknown }).code;
+    const code = failureCode === 'CATCH_ALL_SENDER_NOT_ALLOWED' || failureCode === 'SENDER_IDENTITY_CONFLICT'
+      ? failureCode : null;
     console.error('Save draft failed:', err.message);
-    res.status(err.status || 500).json({ error: err.message || 'Failed to save draft' });
+    res.status(err.status || 500).json({ ...(code ? { code } : {}), error: err.message || 'Failed to save draft' });
   }
 });
 

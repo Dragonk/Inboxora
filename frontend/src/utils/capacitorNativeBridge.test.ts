@@ -78,10 +78,17 @@ function runCompatScript(bridge: ReturnType<typeof createBridge>['bridge'] | nul
       this.detail = init?.detail;
     }
   };
+  const events: string[] = [];
+  const originalDispatch = target.dispatchEvent as (event: { type: string; detail?: unknown }) => boolean;
+  target.dispatchEvent = (event: { type: string; detail?: unknown }) => {
+    events.push(event.type);
+    return originalDispatch(event);
+  };
   runInNewContext(script, target);
   return {
     target,
     listeners,
+    events,
     tickInterval() {
       intervalCallback?.();
       return intervalCleared;
@@ -148,12 +155,23 @@ test('document-start compat script installs the full native API and resolves nat
     async arrayBuffer() { return new Uint8Array([65]).buffer; },
   };
   await assert.rejects(native.attachments.saveBlob(blob, 'note.txt'), /No write access/);
+
+  const beforeReadFailure = requests.length;
+  const unreadable = {
+    type: 'text/plain',
+    size: 1,
+    async arrayBuffer() { throw new Error('blob read failed'); },
+  };
+  await assert.rejects(native.attachments.saveBlob(unreadable, 'broken.txt'), /blob read failed/);
+  assert.equal(requests.slice(beforeReadFailure).some(request => request.method === 'saveAttachmentBegin'), false);
 });
 
-test('document-start compat script waits for a late InboxoraAndroid bridge', async () => {
-  const { target, tickInterval } = runCompatScript(null);
+test('document-start compat script waits for a late InboxoraAndroid bridge and queues early calls', async () => {
+  const { target, tickInterval, events } = runCompatScript(null);
   const native = target.inboxoraNative as { getHost(): Promise<string | null> };
-  assert.equal(await native.getHost(), null);
+  assert.equal(events.includes('inboxora:native-bridge-ready'), false);
+  // Called before the native listener exists: it must wait instead of dropping the call.
+  const pendingHost = native.getHost();
 
   const { bridge, requests } = createBridge(request => {
     if (request.method === 'getHost') return { result: { host: 'https://late.example.test' } };
@@ -163,8 +181,9 @@ test('document-start compat script waits for a late InboxoraAndroid bridge', asy
   // Simulate the native WebView listener appearing after document-start.
   tickInterval();
   assert.equal(typeof bridge.onmessage, 'function');
-  assert.equal(await native.getHost(), 'https://late.example.test');
+  assert.equal(await pendingHost, 'https://late.example.test');
   assert.equal(requests[0].method, 'getHost');
+  assert.equal(events.includes('inboxora:native-bridge-ready'), true);
 });
 
 test('Capacitor bridge install retries after an unavailable attempt and accepts the compat bridge', async context => {
@@ -182,7 +201,8 @@ test('Capacitor bridge install retries after an unavailable attempt and accepts 
     assert.equal(await installCapacitorNativeBridge(), true);
     assert.equal(globalWindow.inboxoraNative, compatNative);
     assert.equal(dispatched.mock.callCount(), 1);
-    assert.equal(dispatched.mock.calls[0].arguments[0].type, 'inboxora:native-bridge-ready');
+    const readyEvent = dispatched.mock.calls[0].arguments[0] as { type?: string } | undefined;
+    assert.equal(readyEvent?.type, 'inboxora:native-bridge-ready');
     assert.equal(await installCapacitorNativeBridge(), true);
     assert.equal(dispatched.mock.callCount(), 1);
   } finally {

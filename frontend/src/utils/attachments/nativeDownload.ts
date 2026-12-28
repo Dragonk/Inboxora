@@ -17,8 +17,12 @@ function readHost(value: unknown): string | null {
  * Returns true only when the native layer actually queued the download; false
  * lets the caller fall back to the in-memory blob path.
  */
-export async function downloadPathThroughNative(path: string, filename?: string): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
+export async function downloadPathThroughNative(
+  path: string,
+  filename?: string,
+  isCancelled?: () => boolean,
+): Promise<boolean> {
+  if (typeof window === 'undefined' || isCancelled?.()) return false;
   const native = window.inboxoraNative?.attachments;
   if (!native?.download) return false;
 
@@ -29,12 +33,23 @@ export async function downloadPathThroughNative(path: string, filename?: string)
   } catch {
     return false;
   }
+  if (isCancelled?.()) return false;
   const host = readHost(hostValue);
-  if (!host || !/^https?:\/\//i.test(host)) return false;
+  if (!host) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(host);
+  } catch {
+    return false;
+  }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    || parsed.username || parsed.password
+    || (parsed.pathname !== '' && !/^\/+$/.test(parsed.pathname))
+    || parsed.search || parsed.hash) return false;
 
   try {
-    const result = await native.download(host.replace(/\/+$/, '') + validatedPath, filename);
-    return result?.queued !== false;
+    const result = await native.download(parsed.origin + validatedPath, filename);
+    return result?.queued === true;
   } catch {
     return false;
   }

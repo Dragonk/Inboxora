@@ -1,7 +1,7 @@
 // Mirrors backend accountCatchAllDomains.ts validation so the composer and
 // account settings can refuse invalid input before a request is made. The
 // server remains authoritative.
-const LOCAL_PART = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/i;
+const LOCAL_PART = /^[a-z0-9!#$%&'+/=^_`{|}~-]+(?:\.[a-z0-9!#$%&'+/=^_`{|}~-]+)*$/i;
 const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
@@ -55,8 +55,8 @@ export function validateCatchAllSenderAddress(
   const address = value.trim().toLowerCase();
   const parts = address.split('@');
   const [local, domain] = parts;
-  if (parts.length !== 2 || !local || local.length > 64 || !LOCAL_PART.test(local)
-    || !domain || !domain.includes('.') || !domain.split('.').every(label => DOMAIN_LABEL.test(label))) {
+  if (address.length > 254 || parts.length !== 2 || !local || local.length > 64 || !LOCAL_PART.test(local)
+    || !domain || domain.length > 253 || !domain.includes('.') || !domain.split('.').every(label => DOMAIN_LABEL.test(label))) {
     return { error: 'invalid' };
   }
   const allowed = Array.isArray(catchAllDomains)

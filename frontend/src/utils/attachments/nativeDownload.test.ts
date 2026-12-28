@@ -29,7 +29,7 @@ test('native downloads use the saved host and validated attachment path', async 
     // A plain string host returned by older compat bridges is accepted too.
     setNative({
       getHost: async () => 'https://legacy.example.test/',
-      attachments: { download: async (url: string) => { calls.push([url, undefined]); return {}; } },
+      attachments: { download: async (url: string) => { calls.push([url, undefined]); return { queued: true }; } },
     });
     assert.equal(await downloadPathThroughNative('/api/mail/scheduled/q/attachments/0?revision=2'), true);
     assert.deepEqual(calls.at(-1), ['https://legacy.example.test/api/mail/scheduled/q/attachments/0?revision=2', undefined]);
@@ -52,19 +52,22 @@ test('native downloads refuse unsafe paths, non-http hosts and failed queueing',
   }
   assert.equal(await downloadPathThroughNative('/api/mail/messages/m1/attachments/0'), false);
 
-  for (const host of ['ftp://files.example.test', '', null, { host: 'javascript:alert(1)' }]) {
+  for (const host of ['ftp://files.example.test', '', null, { host: 'javascript:alert(1)' },
+    'https://user:pass@mail.example.test', 'https://mail.example.test/subpath', 'https://mail.example.test/?x=1']) {
     setNative({
       getHost: async () => host,
       attachments: { download: async () => ({ queued: true }) },
     });
-    assert.equal(await downloadPathThroughNative('/api/mail/messages/m1/attachments/0'), false);
+    assert.equal(await downloadPathThroughNative('/api/mail/messages/m1/attachments/0'), false, String(host));
   }
 
-  setNative({
-    getHost: async () => ({ host: 'https://mail.example.test' }),
-    attachments: { download: async () => ({ queued: false }) },
-  });
-  assert.equal(await downloadPathThroughNative('/api/mail/messages/m1/attachments/0'), false);
+  for (const result of [{ queued: false }, {}, null, undefined]) {
+    setNative({
+      getHost: async () => ({ host: 'https://mail.example.test' }),
+      attachments: { download: async () => result },
+    });
+    assert.equal(await downloadPathThroughNative('/api/mail/messages/m1/attachments/0'), false, JSON.stringify(result));
+  }
 
   setNative({
     getHost: async () => { throw new Error('bridge gone'); },
@@ -109,4 +112,29 @@ test('downloadMailAttachment routes through the native queue and falls back to f
   assert.equal(fetched.mock.callCount(), 1);
   assert.equal(anchor.download, 'second.pdf');
   assert.equal(created.mock.callCount(), 1);
+});
+
+test('a cancelled scheduled download does not queue after the host lookup', async () => {
+  const downloads: string[] = [];
+  let releaseHost!: (value: { host: string }) => void;
+  setNative({
+    getHost: () => new Promise(resolve => { releaseHost = resolve; }),
+    attachments: {
+      download: async (url: string) => { downloads.push(url); return { queued: true }; },
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const pending = downloadPathThroughNative(
+      '/api/mail/messages/m1/attachments/0',
+      'cancelled.pdf',
+      () => controller.signal.aborted,
+    );
+    controller.abort();
+    releaseHost({ host: 'https://mail.example.test' });
+    assert.equal(await pending, false);
+    assert.deepEqual(downloads, []);
+  } finally {
+    clearNative();
+  }
 });

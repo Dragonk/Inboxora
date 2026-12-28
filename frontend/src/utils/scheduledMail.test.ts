@@ -4,7 +4,7 @@ import { scheduledApi, scheduledEditToDraft, scheduledFastPoll, type ScheduledEd
 
 const edit: ScheduledEdit = {
   id: 'queued-1', revision: 3, state: 'editing', scheduledAt: '2030-07-01T08:30:00Z', timeZone: 'Europe/Warsaw',
-  message: { accountId: 'account-1', aliasId: 'alias-1', to: ['rejected@example.test'], cc: [], bcc: [], subject: 'Retry',
+  message: { accountId: 'account-1', aliasId: 'alias-1', fromAddress: 'shop@catch.example.test', to: ['rejected@example.test'], cc: [], bcc: [], subject: 'Retry',
     body: '<p>Body</p>', bodyIsHtml: true, editedSignature: '<p>Frozen</p>', editedSignatureIsHtml: true,
     attachments: [{ filename: 'bytes.bin', content: 'AAEC/w==', contentType: 'application/octet-stream' }],
     priority: 'high', sendKind: 'reply_all', inReplyTo: '<parent@example.test>', references: '<root@example.test>',
@@ -40,6 +40,7 @@ test('queued primary sender stays explicit even when backend omits alias', () =>
   const message = { ...edit.message }; delete message.aliasId;
   assert.equal(scheduledEditToDraft({ ...edit, message }).aliasId, null);
   assert.equal(scheduledEditToDraft(edit).aliasId, 'alias-1');
+  assert.equal(scheduledEditToDraft(edit).fromAddress, 'shop@catch.example.test');
 });
 
 test('dismiss uses only the versioned dismissal route and exact replay retains its old revision', async () => {

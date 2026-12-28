@@ -1176,7 +1176,9 @@ export default function ComposeModal() {
 
   /** Submit only after all autosave acknowledgements reconcile the queued revision. */
   const handleSend = async ({ skipSubjectWarn = false, skipAttachWarn = false, merge = false } = {}) => {
-    if (customFromError) return;
+    // A frozen request already contains the validated sender snapshot; replay it
+    // even if settings changed since, so an uncertain receipt can be reconciled.
+    if (customFromError && !frozenQueueRef.current) return;
     if (pendingReads.current.size) { setError(t('attachment.compose.reading')); return; }
     if (!frozenQueueRef.current) {
       const known = attachmentBatchIssue([...attachmentValues.current, ...forwardedValues.current].map(value => ({ name: String(value.name || value.filename || ''), size: Number(value.size) || 0 })), 0, 0, sendLimits?.limits || {});
@@ -1462,7 +1464,6 @@ export default function ComposeModal() {
   /** Serialize saves; replay an uncertain autosave verbatim before capturing any newer edits. */
   const doSaveDraft = async ({ closeAfter = false, silent = false } = {}) => {
     if (sendingRef.current || frozenQueueRef.current || savingDraftRef.current || !currentCompose()) return;
-    if (customFromError) return;
     if (queuedConflictRef.current) return;
     if (autosaveReceiptRef.current) {
       await autosaveReceiptRef.current();
@@ -1474,6 +1475,9 @@ export default function ComposeModal() {
       }
       return;
     }
+    // Retained receipt replay above uses its immutable snapshot; only fresh
+    // saves must validate the live catch-all sender selection.
+    if (customFromError) return;
     const { accountId, aliasId } = resolveFrom(fromValue);
     if (!accountId) return;
     const requestAuthEpoch = useStore.getState().authEpoch;

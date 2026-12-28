@@ -26,6 +26,9 @@ export async function resolveSenderIdentity(
     fromSignature: account.signature,
     fromAddress: null,
   };
+  if (fromAddress !== undefined && fromAddress !== null && typeof fromAddress !== 'string') {
+    throw Object.assign(new Error('fromAddress must be a string'), { status: 400 });
+  }
   const customAddress = typeof fromAddress === 'string' && fromAddress.length > 0 ? fromAddress : null;
   if (aliasId && customAddress !== null) {
     throw Object.assign(new Error('Select either a sender alias or a custom From address, not both'), {

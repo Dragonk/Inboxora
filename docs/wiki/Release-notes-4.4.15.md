@@ -1,57 +1,12 @@
 # Release notes 4.4.15
 
-Released 2026-12-16. A reliability release for Gmail over IMAP (duplicate message identities,
+Released 2026-12-16. A reliability release for Gmail over IMAP: duplicate message identities,
 conversation persistence failures, missing mail behind a stale UID watermark, misleading backfill
-completion and long account removals), plus opt-in catch-all sender addresses and Android shell
-fixes.
+completion and long account removals.
 
 [Downloads](https://github.com/Dragonk/Inboxora/releases) -
 [Changelog](https://github.com/Dragonk/Inboxora/blob/main/docs/CHANGELOG.md) -
 [Upgrading](Upgrading.md)
-
-## Catch-all sender addresses
-
-Accounts on a catch-all domain can now reply and compose from ad-hoc addresses without creating an
-alias row for every address (#285). The feature is opt-in per mail account and disabled by default:
-in **Settings → General → Accounts → Sender addresses** enable the switch and list one or more bare
-domains (for example `example.com`). Nothing changes for accounts that leave it off.
-
-When domains are configured:
-
-- Replies still prefer a configured alias or the primary mailbox address. If neither matches, the
-  first allowed address from the message's delivery, To or Cc headers is used as the From address
-  (the From header itself is not trusted for this choice). Reply All also treats addresses on an
-  allowed domain as the account's own addresses and does not copy them back into the recipient list.
-- The composer shows a custom From field for the account. The address must be a bare mailbox whose
-  domain exactly matches one of the configured domains; wildcards, schemes, paths, display names
-  and header control characters are rejected. The same validation applies to drafts, scheduled
-  mail and the MCP `send_email`, `reply_email`, `create_draft` and `update_draft` tools through a
-  `fromAddress` field, and `get_draft` plus the approval review return the saved value.
-- Selecting both a configured alias and a custom From address is refused (`SENDER_IDENTITY_CONFLICT`);
-  a malformed or disallowed address is refused (`CATCH_ALL_SENDER_NOT_ALLOWED`). Configured aliases
-  keep their own display name, Reply-To, signature and default recipients.
-- The provider or SMTP server must still authorize the chosen From address (send-as). Inboxora
-  does not bypass that permission; a rejection is surfaced like an existing alias send failure.
-
-## Android shell fixes
-
-The Android app can load a remote saved host instead of the bundled local page. On that path the
-native compatibility bridge was missing or incomplete at boot, which caused three user-visible
-problems fixed here:
-
-- Tapping a new-mail notification now opens the target message instead of the last used tab. The
-  complete `window.inboxoraNative` compatibility API is injected at document start for the
-  configured host, and the app refreshes its native-bridge detection when the bridge becomes ready,
-  so the notification and lifecycle handlers attach even when the page was already running.
-- Reading a message now dismisses its native notification; the read path had no working native
-  bridge to call `cancelMessageNotifications`.
-- Attachment Download buttons now do something on Android. A plain `<a download>` click is ignored by
-  the WebView, so attachment links are handed to the native download handler with the saved server
-  origin and validated attachment path, falling back to the existing in-memory blob download only
-  when the native call cannot be queued.
-- The Java bridge handler now exposes the same methods as the in-app bridge (host and session
-  state, unread counts and updates, notifications, push, reminders, actions and attachments), and a
-  missing method no longer aborts the whole bridge request.
 
 ## One Gmail message, several folders, one identity
 
@@ -161,20 +116,13 @@ not report the fresh recovery as failed before its worker reports.
 
 - Migrations `0193_imap_provider_identity_normalization.sql`,
   `0194_provider_mapping_conversation_cascade.sql`,
-  `0195_account_deletion_fence.sql`,
-  `0196_account_deletion_generation.sql` and
-  `0197_account_catch_all_domains.sql` run on startup, in that order after `0192`.
-  Apply all five before rolling out the application. They change no column
+  `0195_account_deletion_fence.sql` and
+  `0196_account_deletion_generation.sql` run on startup, in that order after `0192`.
+  Apply all four before rolling out the application. They change no column
   destructively, delete no row and are safe to run on an existing database;
   `0193` only clears an id column for IMAP accounts, `0194` re-creates one
-  foreign key on a small table, `0195`/`0196` add nullable columns, and `0197`
-  adds `email_accounts.catch_all_domains` as `TEXT[] NOT NULL DEFAULT '{}'`
-  (catch-all stays disabled for every existing account).
-- No configuration change is required. Catch-all sending must be enabled and
-  given domains per account in settings before it takes effect, and the SMTP
-  provider must allow sending from those addresses.
-- The Android fixes ship in the app shell; install the updated Android build to
-  receive them. The server and WebView remote host need no extra configuration.
+  foreign key on a small table and `0195`/`0196` add nullable columns.
+- No configuration change is required.
 - Rows left unprojected by an older build are picked up by the existing retry worker after the
   upgrade; running a conversation rebuild (Settings → Accounts → Diagnostics) also re-projects
   them.
@@ -194,15 +142,6 @@ not report the fresh recovery as failed before its worker reports.
   transfer that invitation first; deleting the account again then completes the removal.
 - The recovery backfill re-downloads the folder metadata from the server, so a large
   affected folder costs one backfill pass.
-- Catch-all domains are exact, case-insensitive bare domains only: no wildcard matches
-  subdomains implicitly and every subdomain must be listed explicitly. Catch-all sending
-  only chooses a custom From address from the account's allowed domains; it does not
-  grant SMTP/Graph send-as permission, so a server that rejects the address still
-  rejects the send with a visible error. Catch-all replies use the account's sender name
-  and signature and have no Reply-To override.
-- The Android attachment download handoff requires a saved `http`/`https` host; if no
-  native bridge or valid host is available, the app falls back to the existing in-memory
-  download path.
 
 ### Validation
 
@@ -225,15 +164,3 @@ not report the fresh recovery as failed before its worker reports.
   the cancellation waiting on a batch's account row lock before asserting that the purge stops.
   A populated Gmail All Mail is partially purged, cancelled and then recovered: the connect gate
   honours its marker and the backfill pass visits the normally skipped view.
-- Catch-all sender coverage: domain/address validation, sender resolution (alias priority,
-  conflict and disallowed errors), draft and scheduled mail preservation, Reply-To/Reply All own
-  identity handling, migration integrity for `0197`, account route persistence including disabled
-  defaults, and MCP compose/draft/approval `fromAddress` behavior. Focused backend suites passed
-  (405 tests across the catch-all, identity, send, draft, scheduled, ingest and migration files,
-  plus 19 MCP compose/approval tests), with backend type checking and ESLint.
-- Frontend: full suite 4235 passed, type checking, ESLint, `npm run test:i18n` (2732 tests across
-  all ten locales) and a production build.
-- Android: `:app:testDebugUnitTest --offline` passed, including the new compatibility-asset test
-  (asset API markers, plugin asset loading and document-start injection wiring). The native
-  download routing helper and bridge installation/retry behavior have unit coverage in the
-  frontend suite.

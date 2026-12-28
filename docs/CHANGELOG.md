@@ -5,7 +5,7 @@ All notable changes to Inboxora are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 For user-facing changes, upgrade requirements and limitations, see
-[Release notes 4.4.15](wiki/Release-notes-4.4.15.md). Older release notes are collected in
+[Release notes 4.4.16](wiki/Release-notes-4.4.16.md). Older release notes are collected in
 [Archive](wiki/Archive.md).
 
 ## How entries are kept
@@ -18,7 +18,7 @@ in the same commit that makes it, not gathered afterwards from the commit log, w
 The matching `wiki/Release-notes-<x.y.z>.md` is the narrative — user and operator impact, migration and
 configuration requirements, the **known safe limitations**, and what was verified.
 
-## [4.4.15] - 2026-12-16
+## [4.4.16] - 2026-12-28
 
 ### Added
 - Opt-in per-account catch-all sender addresses (#285). Each mail account can list allowed bare domains in **Settings → General → Accounts → Sender addresses** (disabled by default; `email_accounts.catch_all_domains`, migration `0197_account_catch_all_domains.sql` after `0196`). When enabled, replies prefer a configured alias/primary address first and otherwise use the first allowed delivery/To/Cc address on a catch-all domain; Reply All treats those addresses as own identities. The composer and MCP compose tools accept a custom `fromAddress` validated as a bare mailbox on an allowed domain, conflicting with an alias selection (`SENDER_IDENTITY_CONFLICT`), and surface disallowed or malformed senders as `CATCH_ALL_SENDER_NOT_ALLOWED`; configured aliases keep their priority and provider/SMTP send-as authorization still applies. Drafts, scheduled mail, MCP `get_draft` and approval review preserve the chosen `fromAddress`.
@@ -26,6 +26,13 @@ configuration requirements, the **known safe limitations**, and what was verifie
 ### Fixed
 - Android: the remote saved-host page now receives the complete native compatibility bridge at document start, so notification taps open the target message, reading a message dismisses its native notification, and attachment downloads route through the native download handler instead of a silent `<a download>` click. The Java bridge handler was brought to method parity with the in-app bridge.
 - Android: `MailApp` detects the native bridge reactively through the bridge-ready event rather than once at mount, so notification and lifecycle handlers attach even when the bridge is injected after the app boots.
+
+### Security
+- Updated backend mail and HTML parsing dependencies (`mailparser` 3.15.15, `htmlparser2` 12.0.0, `sanitize-html` 2.19.0, transitive `hono` 4.13.28 and `domutils` 4.1.2) and frontend CSV/diagram parsing dependencies (`papaparse` 5.7.2, transitive `es-toolkit` 1.54.0) to address production npm audit findings for deeply nested parsing and sanitization; both production dependency audits report no vulnerabilities.
+
+## [4.4.15] - 2026-12-16
+
+### Fixed
 - Gmail over IMAP keeps one physical row per folder/label copy without violating the provider-identity index. The conversation projection wrote Gmail's mailbox-wide X-GM-MSGID into `messages.provider_message_id` (`UNIQUE (account_id, provider_message_id)`), so the second copy of a self-sent or labelled message failed its whole projection transaction with `23505` (`messages_provider_identity_key`) and stayed unattached. Provider identity is now written only for the native transports (`gmail_api`, `microsoft_graph`), which really have one row per message; IMAP keeps `(account_id, uid, folder)` as physical identity, X-GM-THRID in `provider_thread_id` and the RFC Message-ID as logical identity. Migration `0193_imap_provider_identity_normalization.sql` (after `0192`) clears values written by older builds.
 - An automatic conversation merge or duplicate consolidation no longer fails on `fk_provider_mapping_conversation_account`. A provider thread mapping that referenced a conversation being deleted now follows the surviving conversation (or is dropped when none survives), only a genuinely empty conversation is retired, and on a partial move a provider key follows the moved subtree only when the source conversation no longer represents it and the mapping still points at that source. Migration `0194_provider_mapping_conversation_cascade.sql` (after `0193`) re-creates the constraint with `ON DELETE CASCADE` so every other deletion path is safe too.
 - The conversation reconcile no longer plants or aborts on cross-conversation parent edges. A message is linked to its RFC parent only when that parent belongs to the same conversation; a pre-existing crossing edge is detached during reconcile instead of throwing `delayed parent reconcile left a cross-conversation parent edge` and discarding the ingest transaction. The override check that decides whether a subtree may move now also reads the message-level lock it was meant to read.

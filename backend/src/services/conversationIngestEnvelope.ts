@@ -91,6 +91,7 @@ interface OwnIdentityRow {
   email_address?: string | null;
   aliases?: IdentityAddress[] | null;
   catch_all_domains?: unknown;
+  folder_mappings?: unknown;
 }
 
 /** The DB slice resolveOwnIdentityAddresses uses: one account/alias lookup returning OwnIdentityRow. */
@@ -112,14 +113,18 @@ interface IngestMessageInput {
 export async function resolveOwnIdentityAddresses(db: OwnIdentityLookup, accountId: string, message: IngestMessageInput | null = null) {
   // Direction is account-local. Another managed account owned by the same user is
   // an external correspondent from this account's perspective.
+  // Read catch_all_domains through the row image so historical upgrade gates
+  // that rebuild rows against an older schema (before migration 0197) still
+  // run this query and treat the missing column as no catch-all domains.
   const result = await db.query(`
-    SELECT a.user_id, a.email_address, a.catch_all_domains,
+    SELECT a.user_id, a.email_address, to_jsonb(a)->'catch_all_domains' AS catch_all_domains,
+           to_jsonb(a)->'folder_mappings' AS folder_mappings,
            COALESCE(json_agg(DISTINCT jsonb_build_object('email', aa.email))
              FILTER (WHERE aa.email IS NOT NULL), '[]'::json) AS aliases
       FROM email_accounts a
       LEFT JOIN account_aliases aa ON aa.account_id = a.id
      WHERE a.id = $1
-     GROUP BY a.user_id, a.email_address, a.catch_all_domains
+     GROUP BY a.id, a.user_id, a.email_address
   `, [accountId]);
   const account: OwnIdentityRow = result?.rows?.[0] || {};
   const aliases = Array.isArray(account.aliases) ? account.aliases : [];
@@ -143,7 +148,21 @@ export async function resolveOwnIdentityAddresses(db: OwnIdentityLookup, account
     }
     if (Array.isArray(list)) for (const item of list) addCatchAllAddress(item);
   };
-  addCatchAllAddress(message?.from_email);
+  // An inbound From header on an enabled domain is not proof of account
+  // ownership (another mailbox on a shared domain must remain a correspondent).
+  // Only accept a From catch-all identity for a copy stored in an outbound
+  // folder; To/Cc/delivery addresses still identify the mailbox's own aliases.
+  const folderMappings = isRecord(account.folder_mappings) ? account.folder_mappings : null;
+  const outboundFolders = new Set<string>();
+  for (const candidate of [folderMappings?.sent, folderMappings?.drafts]) {
+    if (typeof candidate === 'string' && candidate) outboundFolders.add(candidate.toLowerCase());
+  }
+  const messageFolder = typeof message?.folder === 'string' ? message.folder : '';
+  const outboundCopy = Boolean(messageFolder) && (
+    outboundFolders.has(messageFolder.toLowerCase())
+    || /(^|[^a-z])(sent|drafts?)([^a-z]|$)/i.test(messageFolder)
+  );
+  if (outboundCopy) addCatchAllAddress(message?.from_email);
   addCatchAllList(message?.to_addresses);
   addCatchAllList(message?.cc_addresses);
   addCatchAllList(message?.delivery_addresses);

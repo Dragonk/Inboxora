@@ -2,7 +2,7 @@
 // path or port. Sender addresses built from them must be bare dot-atom mailboxes
 // on one of those exact domains, so header injection and display-name forms are
 // rejected before they reach the transport.
-const LOCAL_PART = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/i;
+const LOCAL_PART = /^[a-z0-9!#$%&'+/=^_`{|}~-]+(?:\.[a-z0-9!#$%&'+/=^_`{|}~-]+)*$/i;
 const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
@@ -62,8 +62,8 @@ export function normalizeCatchAllSenderAddress(
   const address = value.trim().toLowerCase();
   const parts = address.split('@');
   const [local, domain] = parts;
-  if (parts.length !== 2 || !local || local.length > 64 || !LOCAL_PART.test(local)
-    || !domain || !domain.includes('.') || !domain.split('.').every(label => DOMAIN_LABEL.test(label))) {
+  if (address.length > 254 || parts.length !== 2 || !local || local.length > 64 || !LOCAL_PART.test(local)
+    || !domain || domain.length > 253 || !domain.includes('.') || !domain.split('.').every(label => DOMAIN_LABEL.test(label))) {
     return { error: 'Sender address must be a bare email address' };
   }
   if (!catchAllDomains.includes(domain)) {

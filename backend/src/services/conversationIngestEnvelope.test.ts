@@ -22,20 +22,34 @@ describe('conversation ingest envelope', () => {
 
   it('recognizes enabled catch-all domain addresses without granting arbitrary external domains', async () => {
     const { resolveOwnIdentityAddresses } = await import('./conversationIngestEnvelope.js');
-    const db = { query: async () => ({ rows: [{ email_address: 'me@example', aliases: [], catch_all_domains: ['catch.example'] }] }) };
+    const db = { query: async () => ({ rows: [{ email_address: 'me@example', aliases: [], catch_all_domains: ['catch.example'], folder_mappings: { sent: 'Sent' } }] }) };
     await expect(resolveOwnIdentityAddresses(db, 'a1', {
+      folder: 'Sent',
       from_email: 'Shop <shop@catch.example>',
       to_addresses: [{ email: 'support@catch.example' }, { email: 'outside@other.example' }],
       cc_addresses: JSON.stringify(['sales@catch.example']),
     })).resolves.toEqual(expect.arrayContaining(['shop@catch.example', 'support@catch.example', 'sales@catch.example']));
     const resolved = await resolveOwnIdentityAddresses(db, 'a1', {
+      folder: 'INBOX',
       from_email: 'Shop <shop@catch.example>', to_addresses: [{ email: 'outside@other.example' }],
     });
     expect(resolved).not.toContain('outside@other.example');
+    expect(resolved).not.toContain('shop@catch.example');
     const disabledDb = { query: async () => ({ rows: [{ email_address: 'me@example', aliases: [] }] }) };
     await expect(resolveOwnIdentityAddresses(disabledDb, 'a1', {
       from_email: 'shop@catch.example', to_addresses: ['support@catch.example'],
     })).resolves.toEqual(['me@example']);
+  });
+
+  it('does not let another mailbox on an enabled domain become an own identity', async () => {
+    const { resolveOwnIdentityAddresses } = await import('./conversationIngestEnvelope.js');
+    const db = { query: async () => ({ rows: [{ email_address: 'me@example.com', aliases: [], catch_all_domains: ['example.com'], folder_mappings: { sent: 'Sent' } }] }) };
+    await expect(resolveOwnIdentityAddresses(db, 'a1', {
+      folder: 'INBOX', from_email: 'colleague@example.com', to_addresses: ['me@example.com'],
+    })).resolves.toEqual(expect.arrayContaining(['me@example.com']));
+    await expect(resolveOwnIdentityAddresses(db, 'a1', {
+      folder: 'INBOX', from_email: 'colleague@example.com', to_addresses: ['me@example.com'],
+    })).resolves.not.toContain('colleague@example.com');
   });
 
   it('persists Outlook MIME threading headers from the parsed ingest shape', () => {

@@ -14,7 +14,11 @@ test('compose exposes an opt-in per-account catch-all From input and sends its a
   assert.match(source, /data-testid="compose-from-custom"/);
   assert.match(source, /data-testid="compose-from-error"/);
   assert.match(source, /aria-invalid=\{Boolean\(customFromError\)\}/);
-  assert.match(source, /if \(customFromError\) return;/);
+  assert.match(source, /if \(customFromError && !frozenQueueRef\.current\) return;/);
+  const replayBranch = source.indexOf('if (autosaveReceiptRef.current) {');
+  const liveValidation = source.indexOf('if (customFromError) return;');
+  const snapshot = source.indexOf('const draftSnapshot = {');
+  assert.ok(replayBranch >= 0 && liveValidation > replayBranch && snapshot > liveValidation);
   assert.match(source, /fromAddress: resolvedFromAddress/);
   assert.match(source, /if \(val\.startsWith\('catchall:'\)\)/);
   assert.match(source, /const end = val\.lastIndexOf\(':'\);/);

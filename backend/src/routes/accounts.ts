@@ -179,7 +179,8 @@ router.post('/', async (req, res) => {
 
   const defaults = normalizeDefaultRecipients(req.body);
   if ('error' in defaults) return res.status(400).json({ error: defaults.error });
-  const catchAll = normalizeCatchAllDomains(req.body.catch_all_domains ?? []);
+  const catchAllInput = Object.hasOwn(req.body || {}, 'catch_all_domains') ? req.body.catch_all_domains : [];
+  const catchAll = normalizeCatchAllDomains(catchAllInput);
   if (!Array.isArray(catchAll)) return res.status(400).json({ error: catchAll.error });
 
   const policy = await getConnectionPolicy();

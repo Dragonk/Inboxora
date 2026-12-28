@@ -1,7 +1,7 @@
 {
   "name": "inboxora-frontend",
   "productName": "Inboxora",
-  "version": "4.4.15",
+  "version": "4.4.16",
   "description": "A self-hosted inbox for email, contacts and calendars.",
   "homepage": "https://github.com/Dragonk/Inboxora",
   "author": {
@@ -213,7 +213,7 @@
     "mammoth": "1.13.0",
     "marked": "^18.0.6",
     "mermaid": "12.2.0",
-    "papaparse": "5.7.0",
+    "papaparse": "5.7.2",
     "pdfjs-dist": "6.3.289",
     "postcss": "^8.4.35",
     "react": "^18.2.0",

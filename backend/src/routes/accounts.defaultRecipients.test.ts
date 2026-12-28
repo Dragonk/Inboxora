@@ -136,12 +136,17 @@ describe('account compose defaults through the mounted router', () => {
     expect((await request('PUT', { name: 'Renamed' })).status).toBe(200);
     expect(saved.catch_all_domains).toEqual(initial.catch_all_domains);
   });
-  it.each([null, 'example.com', ['*@example.com'], ['https://example.com'], ['example.com\r\nBcc: x@y.test'], Array(51).fill('example.com')])(
-    'rejects invalid catch-all domains without writes: %j', async value => {
-      const response = await request('PUT', { name: 'Changed', default_cc: ['valid@example.com'], catch_all_domains: value });
-      expect(response.status).toBe(400);
-      expectNoWrites();
-    });
+  for (const method of ['POST', 'PUT']) {
+    it.each([null, 'example.com', ['*@example.com'], ['https://example.com'], ['example.com\r\nBcc: x@y.test'], Array(51).fill('example.com')])(
+      `${method} rejects invalid catch-all domains without writes: %j`, async value => {
+        const body = method === 'POST'
+          ? { ...createBody, catch_all_domains: value }
+          : { name: 'Changed', default_cc: ['valid@example.com'], catch_all_domains: value };
+        const response = await request(method, body);
+        expect(response.status).toBe(400);
+        expectNoWrites();
+      });
+  }
   const invalid: unknown[] = [null, '', {}, 42, true, [null], [42], [{}], [[]], [''], [' '],
     ['Name <a@example.com>'], ['<a@example.com>'], ['Friends:a@example.com;'],
     ['a@example.com,b@example.com'], ['a@@example.com'], ['a..b@example.com'], ['a@-example.com'],

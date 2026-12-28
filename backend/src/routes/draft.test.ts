@@ -186,11 +186,13 @@ describe('POST /api/mail/draft — local row persistence', () => {
   });
 
   it('rejects a draft catch-all address outside the enabled domains or combined with an alias', async () => {
-    for (const body of [
-      { accountId: ACCOUNT_ID, fromAddress: 'shop@other.test', subject: 'x', body: 'y' },
-      { accountId: ACCOUNT_ID, fromAddress: 'shop@mailflow.sh', aliasId: '33333333-3333-4333-8333-333333333333', subject: 'x', body: 'y' },
-      { accountId: ACCOUNT_ID, fromAddress: 'Shop <shop@mailflow.sh>', subject: 'x', body: 'y' },
-    ]) {
+    const cases: Array<{ body: Record<string, unknown>; code?: string }> = [
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'shop@other.test', subject: 'x', body: 'y' }, code: 'CATCH_ALL_SENDER_NOT_ALLOWED' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'shop@mailflow.sh', aliasId: '33333333-3333-4333-8333-333333333333', subject: 'x', body: 'y' }, code: 'SENDER_IDENTITY_CONFLICT' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 'Shop <shop@mailflow.sh>', subject: 'x', body: 'y' }, code: 'CATCH_ALL_SENDER_NOT_ALLOWED' },
+      { body: { accountId: ACCOUNT_ID, fromAddress: 42, subject: 'x', body: 'y' } },
+    ];
+    for (const { body, code } of cases) {
       query.mockReset().mockImplementation(async (statement: string) => {
         if (statement.includes('SELECT id FROM email_accounts')) return { rows: [{ id: ACCOUNT_ID }] };
         if (statement.includes('SELECT * FROM email_accounts WHERE id = $1')) return { rows: [ACCOUNT_ROW] };
@@ -200,6 +202,9 @@ describe('POST /api/mail/draft — local row persistence', () => {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
       expect(res.status).toBe(400);
+      const json = await res.json() as { code?: string; error?: string };
+      if (code) expect(json).toMatchObject({ code });
+      else expect(json).toMatchObject({ error: 'fromAddress must be a string' });
     }
     expect(imapManager.appendToFolder).not.toHaveBeenCalled();
   });

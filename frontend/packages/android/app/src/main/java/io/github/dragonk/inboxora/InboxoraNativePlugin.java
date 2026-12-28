@@ -2,6 +2,7 @@ package io.github.dragonk.inboxora;
 
 import android.Manifest;
 import android.app.AlertDialog;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -16,6 +17,7 @@ import android.app.AlarmManager;
 import android.os.Environment;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.webkit.WebView;
 import android.app.DownloadManager;
@@ -114,6 +116,10 @@ public class InboxoraNativePlugin extends Plugin {
     private File downloadedUpdate = null;
     private boolean updateCheckStarted = false;
     private boolean installPendingPermission = false;
+
+    static android.app.Activity currentActivity() {
+        return instance != null ? instance.getActivity() : null;
+    }
 
     @Override
     public void load() {
@@ -473,10 +479,22 @@ public class InboxoraNativePlugin extends Plugin {
         }
         // The group summary has no message of its own; drop it once no card remains.
         synchronized (InboxoraNotificationDedupStore.LOCK) {
-            if (InboxoraNotificationDedupStore.load(context).snapshot().isEmpty()) {
-                try { NotificationManagerCompat.from(context).cancel(NOTIFICATION_SUMMARY_ID); } catch (Exception ignored) {}
-            }
+            cancelNewMailSummaryIfEmpty(context);
         }
+    }
+
+    /** Cancel the new-mail group summary only when no new-mail card is active. */
+    static void cancelNewMailSummaryIfEmpty(Context context) {
+        if (context == null) return;
+        try {
+            NotificationManagerCompat manager = NotificationManagerCompat.from(context);
+            for (StatusBarNotification active : manager.getActiveNotifications()) {
+                if (active == null || active.getId() == NOTIFICATION_SUMMARY_ID) continue;
+                Notification notification = active.getNotification();
+                if (notification != null && NOTIFICATION_GROUP.equals(notification.getGroup())) return;
+            }
+            manager.cancel(NOTIFICATION_SUMMARY_ID);
+        } catch (Exception ignored) {}
     }
 
     // Settings action: refresh the AlarmManager calendar reminder set now.
@@ -946,6 +964,7 @@ public class InboxoraNativePlugin extends Plugin {
 
     static void injectCapacitorCompat(WebView webView) {
         if (webView == null || webView.getContext() == null) return;
+        if (!InboxoraNativeMessageBridge.hasActiveListener()) return;
         String script = buildCompatScript(webView.getContext());
         if (script.isEmpty()) return;
         webView.post(() -> webView.evaluateJavascript(script, null));
@@ -1710,7 +1729,7 @@ public class InboxoraNativePlugin extends Plugin {
         return "default";
     }
 
-    private static JSObject notificationPermissionResult(String permission) {
+    static JSObject notificationPermissionResult(String permission) {
         JSObject result = new JSObject();
         result.put("permission", permission);
         return result;
@@ -1758,8 +1777,9 @@ public class InboxoraNativePlugin extends Plugin {
             return new JSObject();
         }
         if ("setUnreadCount".equals(method)) {
-            if (params.has("count")) {
-                int count = params.optInt("count", 0);
+            Object rawCount = params.opt("count");
+            if (rawCount instanceof Number) {
+                int count = Math.max(0, ((Number) rawCount).intValue());
                 InboxoraBackgroundWorker.updateUnreadBaseline(context, count);
                 InboxoraBackgroundSync.schedule(context);
             }
@@ -1889,6 +1909,29 @@ public class InboxoraNativePlugin extends Plugin {
 
     // --- Attachment downloads ------------------------------------------------
     //
+    // Only application attachment URLs are accepted here; the bridge is reachable
+    // from the configured page, but must not become a same-origin download proxy
+    // for arbitrary API paths.
+    private static final Pattern ATTACHMENT_PATH = Pattern.compile(
+        "^(?:/api/mail/(?:messages|scheduled)/[^/?#]+/(?:attachments/[^/?#]+(?:\\?revision=\\d+)?|attachments\\.zip)"
+        + "|/api/mcp/operations/[0-9a-f-]+/attachments/\\d+)$"
+    );
+
+    static boolean isAllowedAttachmentPath(String path) {
+        return path != null && ATTACHMENT_PATH.matcher(path).matches();
+    }
+
+    private static boolean isAllowedAttachmentUrl(Context context, String url) {
+        if (url == null || !isConfiguredHost(context, url)) return false;
+        Uri uri = Uri.parse(url);
+        if (uri.getUserInfo() != null || uri.getEncodedFragment() != null) return false;
+        String path = uri.getEncodedPath();
+        if (path == null) return false;
+        String query = uri.getEncodedQuery();
+        if (query != null) path += "?" + query;
+        return isAllowedAttachmentPath(path);
+    }
+
     // The WebView cannot save files: an <a download> click that works in Chrome
     // silently does nothing inside the app. Two shapes exist:
     //   - an attachment the server can serve by URL (top-level files, the zip):
@@ -1935,7 +1978,7 @@ public class InboxoraNativePlugin extends Plugin {
     private static final Map<String, AttachmentSaveSession> attachmentSaves = new HashMap<>();
 
     static JSObject enqueueAttachmentDownload(Context context, String url, String filenameValue) throws Exception {
-        if (url == null || !isConfiguredHost(context, url)) {
+        if (url == null || !isAllowedAttachmentUrl(context, url)) {
             throw new Exception("Attachments can only be downloaded from the configured Inboxora server.");
         }
         String filename = sanitizeAttachmentName(filenameValue);
