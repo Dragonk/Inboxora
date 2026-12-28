@@ -21,7 +21,7 @@ export function mailReviewFromPrepared(prepared: PreparedSend, signatureMode: Ma
   const signature = payload.editedSignature ?? '';
   return {
     kind: 'mail',
-    senderName: prepared.senderName ?? null, senderEmail: prepared.senderEmail, accountId: payload.accountId ?? null, aliasId: payload.aliasId ?? null,
+    senderName: prepared.senderName ?? null, senderEmail: prepared.senderEmail, accountId: payload.accountId ?? null, aliasId: payload.aliasId ?? null, fromAddress: payload.fromAddress ?? null,
     to: payload.to ?? [], cc: payload.cc ?? [], bcc: payload.bcc ?? [], subject: payload.subject ?? '', priority: payload.priority ?? 'normal',
     bodyText: payload.bodyIsHtml ? plainMailText(payload.body) : payload.body ?? '',
     bodyHtml: payload.bodyIsHtml ? payload.body ?? '' : '', bodyIsHtml: payload.bodyIsHtml === true,

@@ -168,6 +168,16 @@ function MailApp() {
   const [nativeThreadId, setNativeThreadId] = useState<string | null>(null);
   const [nativeFolder, setNativeFolder] = useState<string | null>(null);
   const [nativeThreadUnavailable, setNativeThreadUnavailable] = useState(false);
+  const [hasNativeBridge, setHasNativeBridge] = useState(() => Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.()));
+
+  useEffect(() => {
+    const refreshNativeBridge = () => {
+      setHasNativeBridge(Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.()));
+    };
+    refreshNativeBridge();
+    window.addEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
+    return () => window.removeEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
+  }, []);
   const fallbackMarkReadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedMessageIdRef = useRef(selectedMessageId);
   useEffect(() => { selectedMessageIdRef.current = selectedMessageId; }, [selectedMessageId]);
@@ -327,7 +337,6 @@ function MailApp() {
   }, [autoLockMinutes, lockScreen]);
 
   const scale = fontSize / 100;
-  const hasNativeBridge = Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.());
   // Electron and a WCO PWA share the same Inboxora title bar. The reserved
   // height follows the browser's live overlay geometry so content never ends up
   // underneath the native caption buttons.

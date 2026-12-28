@@ -1404,6 +1404,7 @@ export type EmailAccountRow = {
   default_alias_id?: string | null;
   default_cc?: string[];
   default_bcc?: string[];
+  catch_all_domains?: string[];
   folder_mappings?: FolderMappings | null;
   categorization_enabled?: boolean;
   antispam_enabled?: boolean | null;

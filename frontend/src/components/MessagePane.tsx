@@ -28,6 +28,8 @@ import { createScrollContainerExpander } from './messageBodyLayout.ts';
 import { getEmailSurface } from '../themes.ts';
 import MessageDetailContent from './MessageDetailContent.tsx';
 import { toAppError } from '../utils/errors.ts';
+import { downloadBlob } from '../utils/attachments/fetchAttachment.ts';
+import { downloadPathThroughNative } from '../utils/attachments/nativeDownload.ts';
 const USE_DIV_RENDER = import.meta.env.VITE_EMAIL_DIV_RENDER === 'true';
 const MESSAGE_OPENING_EVENT = 'inboxora:message-opening';
 const physicalMailActions = createPhysicalMailActions({ getState: useStore.getState, refresh: requestMailRefresh });
@@ -1255,19 +1257,12 @@ ${bodyContent}
   const handleDownload = async (messageId: string, part: string, filename: string) => {
     setDownloadingPart(part);
     try {
-      const res = await fetch(`/api/mail/messages/${messageId}/attachments/${encodeURIComponent(part)}`, {
-        credentials: 'include'
-      });
+      const path = `/api/mail/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(part)}`;
+      if (await downloadPathThroughNative(path, filename)) return;
+      const res = await fetch(path, { credentials: 'include' });
       if (!res.ok) throw new Error('Download failed');
       const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      downloadBlob(blob, filename || 'attachment');
     } catch (err) {
       console.error('Download error:', err);
     } finally {

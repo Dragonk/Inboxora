@@ -80,6 +80,7 @@ export interface ComposeDraft {
   sendKind?: 'new' | 'reply' | 'reply_all' | 'forward';
   accountId?: string;
   aliasId?: string | null;
+  fromAddress?: string | null;
   to?: string | string[] | Array<{ email: string; name?: string | null }>;
   cc?: string | string[] | Array<{ email: string; name?: string | null }>;
   bcc?: string | string[] | Array<{ email: string; name?: string | null }>;
@@ -129,7 +130,7 @@ export interface StoreState extends AttachmentState {
   lockScreen: () => void;
   autoLockMinutes: number;
   setAutoLockMinutes: (m: number) => void;
-  accounts: Array<{ id: string; name?: string | null; email_address?: string | null; sender_name?: string | null; default_alias_id?: string | null; default_cc?: string[]; default_bcc?: string[]; color?: string | null; signature?: string | null; sync_error?: string | null; last_sync?: string | number | null; imap_host?: string | null; imap_port?: number | string | null; categorization_enabled?: boolean; enabled?: boolean; include_in_unified_inbox?: boolean; aliases?: Array<{ id: string; email?: string | null; name?: string | null; signature?: string | null; default_cc?: string[] | null; default_bcc?: string[] | null; [key: string]: unknown }>; folder_mappings?: { inbox?: string | null; spam?: string | null; sent?: string | null; drafts?: string | null; trash?: string | null; archive?: string | null; [key: string]: unknown } | null; [key: string]: unknown }>;
+  accounts: Array<{ id: string; name?: string | null; email_address?: string | null; sender_name?: string | null; default_alias_id?: string | null; default_cc?: string[]; default_bcc?: string[]; catch_all_domains?: string[] | null; color?: string | null; signature?: string | null; sync_error?: string | null; last_sync?: string | number | null; imap_host?: string | null; imap_port?: number | string | null; categorization_enabled?: boolean; enabled?: boolean; include_in_unified_inbox?: boolean; aliases?: Array<{ id: string; email?: string | null; name?: string | null; signature?: string | null; default_cc?: string[] | null; default_bcc?: string[] | null; [key: string]: unknown }>; folder_mappings?: { inbox?: string | null; spam?: string | null; sent?: string | null; drafts?: string | null; trash?: string | null; archive?: string | null; [key: string]: unknown } | null; [key: string]: unknown }>;
   accountsReady: boolean;
   setAccounts: (accounts: Array<{
       id: string;
@@ -428,7 +429,7 @@ export interface StoreMessageRow {
   draft_alias_id?: string | null;
   draft_in_reply_to?: string | null;
   draft_references?: string | null;
-  draft_composition?: { version?: number; authoredBody?: string; bodyIsHtml?: boolean; signatureHtml?: string | null; signatureText?: string | null; quotedBody?: string | null; quotedBodyHtml?: string | null; replyToMessageId?: string | null; replyParentMessageId?: string | null; replyParentAccountId?: string | null; replyKind?: 'reply' | 'reply_all' | null } | null;
+  draft_composition?: { version?: number; authoredBody?: string; bodyIsHtml?: boolean; signatureHtml?: string | null; signatureText?: string | null; quotedBody?: string | null; quotedBodyHtml?: string | null; fromAddress?: string | null; replyToMessageId?: string | null; replyParentMessageId?: string | null; replyParentAccountId?: string | null; replyKind?: 'reply' | 'reply_all' | null } | null;
   reply_to?: string | null;
   delivery_addresses?: string | Array<{ email?: string | null; address?: string | null } | string> | null;
   category?: string | null;

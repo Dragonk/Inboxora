@@ -498,6 +498,8 @@ const SAME_VALUE_ALLOWED: Record<string, SameValueRule> = {
   'admin.push.instantTransportFcm': 'any',
   // Emoji is an established loanword in these languages.
   'compose.toolbar.emoji': [['cs', 'de', 'en', 'es', 'it', 'pl']],
+  // Example hostname placeholder shared by all locales for catch-all domain settings.
+  'admin.accounts.catchAllDomainsPh': 'any',
   // Czech/Polish both use "faktura"; from: is untranslated search syntax.
   'messageList.searchHelp.example': [['cs', 'pl']],
   // Shared date nouns: Date (English/French), Data (Italian/Polish), Datum (Czech/German).

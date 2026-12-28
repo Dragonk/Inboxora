@@ -1,3 +1,5 @@
+import { allowedCatchAllDomains, validateCatchAllSenderAddress } from './catchAllSenders.ts';
+
 /** A name/email entry as stored in a message address-list field. */
 export interface AddressListEntry {
   name?: string | null;
@@ -67,10 +69,26 @@ export interface ReplyAlias {
 export interface OwnAddressAccount {
   email_address?: string | null;
   aliases?: Array<ReplyAlias> | null;
+  catch_all_domains?: string[] | null;
 }
 
 export interface OwnAddressMessage {
   delivery_addresses?: string | Array<{ email?: string | null; address?: string | null } | string> | null;
+  to_addresses?: unknown;
+  cc_addresses?: unknown;
+}
+
+function rawAddressList(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 export function collectOwnAddresses({ account, message }: { account?: OwnAddressAccount | null; message?: OwnAddressMessage | null } = {}): Set<string> {
@@ -87,31 +105,39 @@ export function collectOwnAddresses({ account, message }: { account?: OwnAddress
   }
 
   if (message) {
-    const raw = message.delivery_addresses;
-    const list: unknown = Array.isArray(raw)
-      ? raw
-      : (typeof raw === 'string'
-          ? (() => { try { return JSON.parse(raw); } catch { return []; } })()
-          : []);
-    if (Array.isArray(list)) {
-      for (const item of list) push(addressOf(item));
+    for (const item of rawAddressList(message.delivery_addresses)) push(addressOf(item));
+  }
+
+  // With opt-in catch-all sending, every address on an allowed domain belongs
+  // to this account. Delivery/To/Cc addresses there are own identities and must
+  // not be copied back by Reply All.
+  const catchAllDomains = account ? allowedCatchAllDomains(account) : [];
+  if (message && catchAllDomains.length) {
+    for (const raw of [message.delivery_addresses, message.to_addresses, message.cc_addresses]) {
+      for (const item of rawAddressList(raw)) {
+        const email = addressOf(item);
+        if (!email) continue;
+        const domain = email.slice(email.lastIndexOf('@') + 1);
+        if (catchAllDomains.includes(domain)) own.add(email);
+      }
     }
   }
 
   return own;
 }
 
-/** Only configured identities may become From; delivery metadata cannot grant send-as rights. */
-export function pickReplyAlias({
-  aliases = [], accountEmail, deliveryAddresses, toAddresses, ccAddresses, fromEmail,
-}: {
+type ReplyAliasLookup = {
   aliases?: Array<ReplyAlias> | null;
   accountEmail?: string | null;
   deliveryAddresses?: unknown;
   toAddresses?: unknown;
   ccAddresses?: unknown;
   fromEmail?: string | null;
-}): string | null {
+};
+
+function configuredReplySender({
+  aliases = [], accountEmail, deliveryAddresses, toAddresses, ccAddresses, fromEmail,
+}: ReplyAliasLookup): { matched: boolean; aliasId: string | null } {
   const identities = new Map<string, string | null>();
   const primary = normalizeAddress(accountEmail);
   if (primary) identities.set(primary, null);
@@ -135,8 +161,48 @@ export function pickReplyAlias({
   ]) {
     for (const candidate of candidates) {
       const email = addressOf(candidate);
-      if (email && identities.has(email)) return identities.get(email) ?? null;
+      if (email && identities.has(email)) return { matched: true, aliasId: identities.get(email) ?? null };
     }
   }
-  return null;
+  return { matched: false, aliasId: null };
+}
+
+/** Only configured identities may become From; delivery metadata cannot grant send-as rights. */
+export function pickReplyAlias(input: ReplyAliasLookup): string | null {
+  return configuredReplySender(input).aliasId;
+}
+
+export interface ReplySender {
+  aliasId: string | null;
+  fromAddress: string | null;
+}
+
+/**
+ * Pick the reply sender: a configured alias or the primary mailbox first, then
+ * an opt-in catch-all address from the message's delivery/To/Cc metadata.
+ * From is intentionally excluded from catch-all matching.
+ */
+export function resolveReplySender({
+  aliases = [], accountEmail, catchAllDomains, deliveryAddresses, toAddresses, ccAddresses, fromEmail,
+}: ReplyAliasLookup & { catchAllDomains?: readonly string[] | null }): ReplySender {
+  const configured = configuredReplySender({ aliases, accountEmail, deliveryAddresses, toAddresses, ccAddresses, fromEmail });
+  if (configured.matched) return { aliasId: configured.aliasId, fromAddress: null };
+
+  const allowed = allowedCatchAllDomains({ catch_all_domains: catchAllDomains });
+  if (!allowed.length) return { aliasId: null, fromAddress: null };
+  const primary = normalizeAddress(accountEmail);
+  const delivered = parseAddressListField<unknown>(deliveryAddresses);
+  for (const candidates of [
+    delivered.filter(candidate => addressOf(candidate) !== primary),
+    parseAddressListField<unknown>(toAddresses),
+    parseAddressListField<unknown>(ccAddresses),
+  ]) {
+    for (const candidate of candidates) {
+      const email = addressOf(candidate);
+      if (!email) continue;
+      const validated = validateCatchAllSenderAddress(email, allowed);
+      if ('address' in validated) return { aliasId: null, fromAddress: validated.address };
+    }
+  }
+  return { aliasId: null, fromAddress: null };
 }

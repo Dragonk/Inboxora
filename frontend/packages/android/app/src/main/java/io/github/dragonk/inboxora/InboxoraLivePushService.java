@@ -291,10 +291,18 @@ public class InboxoraLivePushService extends android.app.Service {
             androidx.core.app.NotificationManagerCompat.from(context)
                 .cancel(InboxoraNotificationDedup.stableNotificationId(eventId));
         } catch (Exception ignored) {}
+        boolean empty;
         synchronized (InboxoraNotificationDedupStore.LOCK) {
             InboxoraNotificationDedup dedup = InboxoraNotificationDedupStore.load(context);
             dedup.forget(eventId);
             InboxoraNotificationDedupStore.save(context, dedup);
+            empty = dedup.snapshot().isEmpty();
+        }
+        if (empty) {
+            try {
+                androidx.core.app.NotificationManagerCompat.from(context)
+                    .cancel(InboxoraNativePlugin.NOTIFICATION_SUMMARY_ID);
+            } catch (Exception ignored) {}
         }
     }
 

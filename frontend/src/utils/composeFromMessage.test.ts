@@ -428,3 +428,23 @@ describe('Reply All excludes normalized delivery-address fallbacks (#21)', () =>
     assert.deepEqual(h.payload().allRecipients, [{ email: 'keep@example.com' }]);
   });
 });
+
+
+describe('Reply from an enabled catch-all address', () => {
+  it('selects the delivered catch-all address and excludes own addresses from Reply All', async () => {
+    const h = harness();
+    await openReplyFromMessage({
+      account_id: 'a', from_email: 'sender@example.com',
+      delivery_addresses: ['Shop <shop@catch.example.com>'],
+      to_addresses: [{ email: 'shop@catch.example.com' }, { email: 'keep@example.com' }],
+      cc_addresses: [{ email: 'support@catch.example.com' }, { email: 'cckeep@example.com' }],
+    }, {
+      accounts: [{ id: 'a', email_address: 'primary@example.com', catch_all_domains: ['catch.example.com'] }],
+      openCompose: h.openCompose, getMessageBody: h.getMessageBody, replyAll: true,
+    });
+    assert.equal(h.payload().aliasId, null);
+    assert.equal(h.payload().fromAddress, 'shop@catch.example.com');
+    assert.deepEqual(h.payload().cc, [{ email: 'keep@example.com' }, { email: 'cckeep@example.com' }]);
+    assert.deepEqual(h.payload().allRecipients, [{ email: 'keep@example.com' }, { email: 'cckeep@example.com' }]);
+  });
+});

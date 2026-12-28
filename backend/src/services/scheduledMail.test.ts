@@ -40,15 +40,16 @@ describe('scheduled mail input validation', () => {
     const source = { ...message, to: ['To <to@example.test>'], cc: ['cc@example.test'], bcc: ['private@example.test'],
       attachments: [{ filename: 'bytes.bin', content: 'AAH/', contentType: 'application/octet-stream', path: '/secret' }],
       forwardedAttachments: [{ messageId: randomUUID(), part: '2', accountId: randomUUID() }],
+      fromAddress: 'shop@example.test',
       editedSignature: 'frozen', editedSignatureIsHtml: false, subject: 'subject', lease_token: randomUUID(), user_id: randomUUID(), state: 'sent' };
     expect(validateScheduledPayload(source)).toEqual({ ...message, to: source.to, cc: source.cc, bcc: source.bcc,
       attachments: [{ filename: 'bytes.bin', content: 'AAH/', contentType: 'application/octet-stream' }],
       forwardedAttachments: [{ messageId: source.forwardedAttachments[0].messageId, part: '2' }],
-      editedSignature: 'frozen', editedSignatureIsHtml: false, subject: 'subject' });
+      editedSignature: 'frozen', editedSignatureIsHtml: false, subject: 'subject', fromAddress: 'shop@example.test' });
     expect(validateScheduledPayload(message)).toEqual({ ...message, to: [], cc: [], bcc: [] });
   });
   it.each([null, [], 'body', { ...message, body: null }, { ...message, bodyIsHtml: 'true' },
-    { ...message, accountId: 'invalid' }, { ...message, aliasId: 'invalid' }, { ...message, subject: 7 },
+    { ...message, accountId: 'invalid' }, { ...message, aliasId: 'invalid' }, { ...message, fromAddress: 7 }, { ...message, subject: 7 },
     { ...message, to: 'a@example.test' }, { ...message, bcc: [null] }, { ...message, cc: Array(1001).fill('a@example.test') },
     { ...message, attachments: null }, { ...message, attachments: [null] },
     { ...message, attachments: [{ filename: ' ', content: '' }] }, { ...message, attachments: [{ filename: 'a', content: 2 }] },

@@ -4,6 +4,7 @@ import { Switch as SettingSwitch, IconButton as AccountIconButton } from './acco
 import { DavAccountsList, DavAccountEditor, type DavAccount } from './accountUi/DavAccounts.tsx';
 import MailIndexDiagnostics from './accountUi/MailIndexDiagnostics.tsx';
 import { splitDefaultRecipients } from '../utils/defaultRecipients.ts';
+import { parseCatchAllDomainsInput } from '../utils/catchAllSenders.ts';
 import StorageRetentionSettings from './StorageRetentionSettings.tsx';
 import MailPrefetchSettings from './MailPrefetchSettings.tsx';
 import UndoSendSettings from './UndoSendSettings.tsx';
@@ -83,6 +84,7 @@ interface AdminAlias {
 interface AdminAccount {
   default_cc?: string[];
   default_bcc?: string[];
+  catch_all_domains?: string[] | null;
   id: string;
   default_alias_id?: string | null;
   email_address?: string | null;
@@ -146,6 +148,7 @@ function isMicrosoftImapHost(host: string): boolean {
 interface AccountFormState {
   default_cc?: string[];
   default_bcc?: string[];
+  catch_all_domains?: string[] | null;
   id?: string;
   name?: string;
   email_address?: string | null;
@@ -212,6 +215,8 @@ function AccountForm({ initial = undefined, onSave, onCancel, onReload, onComple
   });
   const [defaultCc, setDefaultCc] = useState(() => (initial?.default_cc ?? []).join(', '));
   const [defaultBcc, setDefaultBcc] = useState(() => (initial?.default_bcc ?? []).join(', '));
+  const [catchAllEnabled, setCatchAllEnabled] = useState(() => (initial?.catch_all_domains ?? []).length > 0);
+  const [catchAllDomains, setCatchAllDomains] = useState(() => (initial?.catch_all_domains ?? []).join(', '));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -251,10 +256,21 @@ function AccountForm({ initial = undefined, onSave, onCancel, onReload, onComple
       setError(t('admin.accounts.errorPasswordRequired'));
       return;
     }
+    let catchAllDomainsValue: string[] = [];
+    if (catchAllEnabled) {
+      const parsed = parseCatchAllDomainsInput(catchAllDomains);
+      if ('error' in parsed || !parsed.domains.length) {
+        setError(t(!('error' in parsed) || parsed.error === 'invalid'
+          ? 'admin.accounts.catchAllInvalid'
+          : 'admin.accounts.catchAllTooMany'));
+        return;
+      }
+      catchAllDomainsValue = parsed.domains;
+    }
     setSaving(true);
     setError('');
     try {
-      await onSave({ ...form, default_cc: splitDefaultRecipients(defaultCc), default_bcc: splitDefaultRecipients(defaultBcc) });
+      await onSave({ ...form, default_cc: splitDefaultRecipients(defaultCc), default_bcc: splitDefaultRecipients(defaultBcc), catch_all_domains: catchAllDomainsValue });
       if (useStore.getState().authEpoch !== sessionEpoch) return;
       // Provider intent changes share the edit form's explicit Save/Cancel
       // boundary. The account update is already durable if one feature fails,
@@ -518,6 +534,28 @@ function AccountForm({ initial = undefined, onSave, onCancel, onReload, onComple
         </Field>
         <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('admin.accounts.defaultRecipientsHelp')}</p>
       </div>
+
+      <div style={{ height: 1, background: 'var(--border-subtle)', margin: '16px 0' }} />
+      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+        {t('admin.accounts.catchAllSection')}
+      </div>
+      <div className="settings-switch-row" style={{ display: 'flex', flexDirection: 'row-reverse', justifyContent: 'space-between', alignItems: 'center', gap: 16, padding: '12px 0' }}>
+        <SettingSwitch checked={catchAllEnabled} label={t('admin.accounts.catchAllEnabled')} onChange={setCatchAllEnabled} data-testid="account-catch-all-enabled" />
+        <div>
+          <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('admin.accounts.catchAllEnabled')}</div>
+          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>{t('admin.accounts.catchAllEnabledDesc')}</div>
+        </div>
+      </div>
+      {catchAllEnabled && (
+        <div style={{ marginTop: 8 }}>
+          <Field label={t('admin.accounts.catchAllDomains')}>
+            <input style={inputStyle} aria-label={t('admin.accounts.catchAllDomains')} data-testid="account-catch-all-domains"
+              value={catchAllDomains} onChange={event => setCatchAllDomains(event.target.value)}
+              placeholder={t('admin.accounts.catchAllDomainsPh')} autoComplete="off" spellCheck={false} />
+          </Field>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('admin.accounts.catchAllDomainsHelp')}</p>
+        </div>
+      )}
 
       {isEdit && (
         <>
@@ -863,7 +901,7 @@ function AccountsTab({ onNavigate = undefined }: { onNavigate?: (tab: string) =>
   const handleEdit = async (form: AccountFormState) => {
     const sessionEpoch = useStore.getState().authEpoch;
     if (!editTarget) return;
-    const updates: Record<string, unknown> = { default_cc: form.default_cc, default_bcc: form.default_bcc, name: form.name, sender_name: form.sender_name || null, color: form.color, imap_host: form.imap_host, imap_port: form.imap_port, imap_skip_tls_verify: !!form.imap_skip_tls_verify, smtp_host: form.smtp_host, smtp_port: form.smtp_port, smtp_tls: form.smtp_tls, signature: form.signature || null, categorization_enabled: !!form.categorization_enabled, antispam_enabled: !!form.antispam_enabled, trusted_authserv_id: form.trusted_authserv_id ?? null, include_in_unified_inbox: form.include_in_unified_inbox !== false };
+    const updates: Record<string, unknown> = { default_cc: form.default_cc, default_bcc: form.default_bcc, catch_all_domains: Array.isArray(form.catch_all_domains) ? form.catch_all_domains : [], name: form.name, sender_name: form.sender_name || null, color: form.color, imap_host: form.imap_host, imap_port: form.imap_port, imap_skip_tls_verify: !!form.imap_skip_tls_verify, smtp_host: form.smtp_host, smtp_port: form.smtp_port, smtp_tls: form.smtp_tls, signature: form.signature || null, categorization_enabled: !!form.categorization_enabled, antispam_enabled: !!form.antispam_enabled, trusted_authserv_id: form.trusted_authserv_id ?? null, include_in_unified_inbox: form.include_in_unified_inbox !== false };
     if (form.auth_pass) updates.auth_pass = form.auth_pass;
     if (form.auth_user) updates.auth_user = form.auth_user;
     // Separate SMTP credentials (optional). A username sends both (a blank password on

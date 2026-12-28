@@ -38,6 +38,7 @@ import { normalizeMailbox, partitionRejectedRecipients } from '../utils/retryRec
 import { postSendRefreshManager } from '../utils/postSendRefresh.ts';
 import { DefaultRecipients, defaultRecipientsForSender, type RecipientField } from '../utils/defaultRecipients.ts';
 import { initialComposeSender } from '../utils/composeSender.ts';
+import { allowedCatchAllDomains, validateCatchAllSenderAddress } from '../utils/catchAllSenders.ts';
 
 const ComposeAttachmentPreview = lazy(() => import('./attachments/ComposeAttachmentPreview.tsx'));
 
@@ -244,7 +245,10 @@ export default function ComposeModal() {
       selectedAccountId: useStore.getState().selectedAccountId,
       lastUsedAccountId: localStorage.getItem('mailflow_last_from_account') });
     const senderParts = sender.startsWith('alias:') ? sender.split(':') : null;
-    const accountId = senderParts ? senderParts[2] : sender.replace('account:', '');
+    const catchAllEnd = sender.startsWith('catchall:') ? sender.lastIndexOf(':') : -1;
+    const accountId = senderParts ? senderParts[2]
+      : catchAllEnd > 'catchall:'.length ? sender.slice(catchAllEnd + 1)
+        : sender.replace('account:', '');
     const aliasId = senderParts?.[1] ?? null;
     const recipients = { to: parseChips(composeData?.to), cc: parseChips(composeData?.cc), bcc: parseChips(composeData?.bcc) };
     const account = accounts.find(candidate => candidate.id === accountId);
@@ -391,10 +395,80 @@ export default function ComposeModal() {
     lastUsedAccountId: localStorage.getItem('mailflow_last_from_account'),
   });
   const [fromValue, setFromValueState] = useState(initialFromValue);
-  /** Change the sender while retaining explicit recipients and the partial-delivery retry destination set. */
-  const setFromValue = (value: string) => {
-    if (sendingRef.current || frozenQueueRef.current || !currentCompose()) return;
-    const resolved = resolveFrom(value);
+  const [customFrom, setCustomFromState] = useState(() => {
+    const stored = composeData?.fromAddress;
+    if (typeof stored === 'string' && stored.trim()) return stored;
+    if (fromValue.startsWith('catchall:')) {
+      const end = fromValue.lastIndexOf(':');
+      if (end > 'catchall:'.length) return fromValue.slice('catchall:'.length, end);
+    }
+    return '';
+  });
+  if (initialFromRef.current === null) initialFromRef.current = fromValue;
+
+  const resolveFrom = (val: string | null | undefined) => {
+    if (!val) return { accountId: '', aliasId: null, fromAddress: null };
+    if (val.startsWith('alias:')) {
+      const parts = val.split(':');
+      return { aliasId: parts[1], accountId: parts[2], fromAddress: null };
+    }
+    if (val.startsWith('catchall:')) {
+      const end = val.lastIndexOf(':');
+      if (end > 'catchall:'.length) {
+        return { accountId: val.slice(end + 1), aliasId: null, fromAddress: val.slice('catchall:'.length, end) };
+      }
+      return { accountId: '', aliasId: null, fromAddress: null };
+    }
+    return { accountId: val.replace('account:', ''), aliasId: null, fromAddress: null };
+  };
+
+  const fromResolved = resolveFrom(fromValue);
+  const fromAccount = accounts.find(a => a.id === fromResolved.accountId);
+  const fromCatchAllDomains = allowedCatchAllDomains(fromAccount);
+  const customFromValidation = fromResolved.fromAddress !== null
+    ? validateCatchAllSenderAddress(fromResolved.fromAddress, fromCatchAllDomains)
+    : null;
+  const customFromError = customFromValidation && !('address' in customFromValidation)
+    ? t(customFromValidation.error === 'domain' ? 'compose.fromDomainNotAllowed' : 'compose.fromInvalidAddress')
+    : '';
+  const resolvedFromAddress = customFromValidation && 'address' in customFromValidation ? customFromValidation.address : null;
+  const showCustomFrom = fromCatchAllDomains.length > 0 || customFrom.length > 0 || fromResolved.fromAddress !== null;
+  const senderBaseKey = fromResolved.fromAddress !== null ? `account:${fromResolved.accountId}` : fromValue;
+
+  const renderFromOptions = () => (
+    <>
+      {accounts.map(a => {
+        const aliases = a.aliases || [];
+        const displayName = a.sender_name || a.name;
+        if (!aliases.length) {
+          return (
+            <option key={a.id} value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
+              {displayName} &lt;{a.email_address}&gt;
+            </option>
+          );
+        }
+        return (
+          <optgroup key={a.id} label={a.name ?? undefined} style={{ background: 'var(--bg-tertiary)' }}>
+            <option value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
+              {displayName} &lt;{a.email_address}&gt;
+            </option>
+            {aliases.map(alias => (
+              <option key={alias.id} value={`alias:${alias.id}:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
+                {alias.name} &lt;{alias.email}&gt;
+              </option>
+            ))}
+          </optgroup>
+        );
+      })}
+      {customFrom.trim() && fromResolved.fromAddress !== null && (
+        <option value={fromValue} style={{ background: 'var(--bg-tertiary)' }}>
+          {t('compose.customSenderOption', { address: customFrom.trim() })}
+        </option>
+      )}
+    </>
+  );
+
+  const switchSenderDefaults = (resolved: { accountId: string; aliasId: string | null }) => {
     const account = accounts.find(candidate => candidate.id === resolved.accountId);
     const next = recipientSeed.owner.switchAccount(defaultRecipientsForSender(account, resolved.aliasId),
       { to: toChips, cc: ccChips, bcc: bccChips }, { to: toInput, cc: ccInput, bcc: bccInput });
@@ -402,22 +476,38 @@ export default function ComposeModal() {
     for (const field of ['to', 'cc', 'bcc'] as const) recipientRevisionRef.current[field] += 1;
     if (next.cc.length) setShowCc(true);
     if (next.bcc.length) setShowBcc(true);
+  };
+
+  /** Change the sender while retaining explicit recipients and the partial-delivery retry destination set. */
+  const setFromValue = (value: string) => {
+    if (sendingRef.current || frozenQueueRef.current || !currentCompose()) return;
+    const resolved = resolveFrom(value);
+    switchSenderDefaults(resolved);
     cancelAttachmentReads(); setSendLimits(null);
     recordDraftEdit(); setFromValueState(value);
   };
-  if (initialFromRef.current === null) initialFromRef.current = fromValue;
 
-  const resolveFrom = (val: string | null | undefined) => {
-    if (!val) return { accountId: '', aliasId: null };
-    if (val.startsWith('alias:')) {
-      const parts = val.split(':');
-      return { aliasId: parts[1], accountId: parts[2] };
-    }
-    return { accountId: val.replace('account:', ''), aliasId: null };
+  const handleFromSelectChange = (value: string) => {
+    if (sendingRef.current || frozenQueueRef.current || !currentCompose()) return;
+    const resolved = resolveFrom(value);
+    setCustomFromState(resolved.fromAddress ?? '');
+    setFromValue(value);
   };
 
-  const fromResolved = resolveFrom(fromValue);
-  const fromAccount = accounts.find(a => a.id === fromResolved.accountId);
+  /** Edit a catch-all From without resetting the signature or cancelling attachment work. */
+  const setCustomFrom = (value: string) => {
+    if (sendingRef.current || frozenQueueRef.current || !currentCompose()) return;
+    const accountId = fromResolved.accountId;
+    if (!accountId) return;
+    setCustomFromState(value);
+    recordDraftEdit();
+    if (fromResolved.aliasId) switchSenderDefaults({ accountId, aliasId: null });
+    if (!value.trim()) {
+      setFromValueState(`account:${accountId}`);
+      return;
+    }
+    setFromValueState(`catchall:${value}:${accountId}`);
+  };
 
   const sendingAccountId = fromResolved.accountId;
   // Ask once per sending account; a late answer must not apply to a later session or another account.
@@ -542,7 +632,7 @@ export default function ComposeModal() {
   const signatureContentRef = useRef(composeData?.editedSignature ?? '');
   // Prevents the signature from being reset by a store refresh (same fromValue, accounts updated).
   const signatureInitializedRef = useRef(composeData?.editedSignature !== undefined);
-  const prevFromValueRef = useRef(fromValue);
+  const prevSenderBaseKeyRef = useRef(senderBaseKey);
   // Refs avoid a component render on every editor transaction.
   const lastEditAtRef = useRef(Date.now());
   const lastSaveAtRef = useRef(Date.now());
@@ -842,9 +932,9 @@ export default function ComposeModal() {
   // reference) so that user edits survive background IMAP sync re-renders.
   useEffect(() => {
     if (initialComposeDataRef.current?.queuedMail) return;
-    const fromValueChanged = fromValue !== prevFromValueRef.current;
+    const fromValueChanged = senderBaseKey !== prevSenderBaseKeyRef.current;
     if (fromValueChanged) {
-      prevFromValueRef.current = fromValue;
+      prevSenderBaseKeyRef.current = senderBaseKey;
       signatureInitializedRef.current = false;
     }
     if (!signatureInitializedRef.current && fromSignature != null) {
@@ -858,7 +948,7 @@ export default function ComposeModal() {
       signatureContentRef.current = '';
       setPlainSigState('');
     }
-  }, [fromValue, fromSignature]);
+  }, [senderBaseKey, fromSignature]);
 
   // Initialise quoted HTML from the compose snapshot without React managing its editable DOM.
   useEffect(() => {
@@ -1038,6 +1128,7 @@ export default function ComposeModal() {
     return {
         accountId,
         ...(aliasId ? { aliasId } : {}),
+        ...(resolvedFromAddress ? { fromAddress: resolvedFromAddress } : {}),
         // The saved draft this send supersedes. The backend consumes the provider draft
         // and its local rows once delivery is confirmed, so no draft survives the message
         // it became — including sends routed through the undo/scheduled queue or a merge,
@@ -1085,6 +1176,7 @@ export default function ComposeModal() {
 
   /** Submit only after all autosave acknowledgements reconcile the queued revision. */
   const handleSend = async ({ skipSubjectWarn = false, skipAttachWarn = false, merge = false } = {}) => {
+    if (customFromError) return;
     if (pendingReads.current.size) { setError(t('attachment.compose.reading')); return; }
     if (!frozenQueueRef.current) {
       const known = attachmentBatchIssue([...attachmentValues.current, ...forwardedValues.current].map(value => ({ name: String(value.name || value.filename || ''), size: Number(value.size) || 0 })), 0, 0, sendLimits?.limits || {});
@@ -1370,6 +1462,7 @@ export default function ComposeModal() {
   /** Serialize saves; replay an uncertain autosave verbatim before capturing any newer edits. */
   const doSaveDraft = async ({ closeAfter = false, silent = false } = {}) => {
     if (sendingRef.current || frozenQueueRef.current || savingDraftRef.current || !currentCompose()) return;
+    if (customFromError) return;
     if (queuedConflictRef.current) return;
     if (autosaveReceiptRef.current) {
       await autosaveReceiptRef.current();
@@ -1402,6 +1495,7 @@ export default function ComposeModal() {
       recipientRevisions: { ...recipientRevisionRef.current },
       accountId,
       aliasId,
+      fromAddress: resolvedFromAddress,
       fromValue,
       to: [...toChips, ...(pendingTo ? [pendingTo] : [])],
       cc: [...ccChips, ...(pendingCc ? [pendingCc] : [])],
@@ -1442,6 +1536,7 @@ export default function ComposeModal() {
         const result = pausedSave ? await api.put(pausedSave.path, pausedSave.body) : await api.saveDraft({
           accountId: draftSnapshot.accountId,
           ...(draftSnapshot.aliasId ? { aliasId: draftSnapshot.aliasId } : {}),
+          ...(draftSnapshot.fromAddress ? { fromAddress: draftSnapshot.fromAddress } : {}),
           to: draftSnapshot.to,
           cc: draftSnapshot.cc,
           bcc: draftSnapshot.bcc,
@@ -1840,40 +1935,41 @@ export default function ComposeModal() {
         {/* Scrollable fields + body */}
         <div {...dropHandlers} data-file-drag={fileDropActive} data-testid="compose-body-scroll" style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
           {/* From */}
-          <div style={fieldStyle}>
-            <span style={labelStyle}>{t('compose.from')}</span>
-            <select
-              value={fromValue}
-            aria-label={t('compose.from')}
-            data-testid="compose-from"
-            disabled={sending || queueRetry}
-              onChange={ (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setFromValue(e.target.value)}
-              style={{ ...mobileInputStyle, cursor: 'pointer' }}
-            >
-              {accounts.map(a => {
-                const aliases = a.aliases || [];
-                const displayName = a.sender_name || a.name;
-                if (!aliases.length) {
-                  return (
-                    <option key={a.id} value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                      {displayName} &lt;{a.email_address}&gt;
-                    </option>
-                  );
-                }
-                return (
-                  <optgroup key={a.id} label={a.name ?? undefined} style={{ background: 'var(--bg-tertiary)' }}>
-                    <option value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                      {displayName} &lt;{a.email_address}&gt;
-                    </option>
-                    {aliases.map(alias => (
-                      <option key={alias.id} value={`alias:${alias.id}:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                        {alias.name} &lt;{alias.email}&gt;
-                      </option>
-                    ))}
-                  </optgroup>
-                );
-              })}
-            </select>
+          <div style={{ ...fieldStyle, alignItems: showCustomFrom || customFromError ? 'flex-start' : 'center' }}>
+            <span style={{ ...labelStyle, paddingTop: showCustomFrom ? 13 : 0 }}>{t('compose.from')}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <select
+                value={fromValue}
+                aria-label={t('compose.from')}
+                aria-invalid={Boolean(customFromError)}
+                data-testid="compose-from"
+                disabled={sending || queueRetry}
+                onChange={(e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => handleFromSelectChange(e.target.value)}
+                style={{ ...mobileInputStyle, flex: 'none', cursor: 'pointer' }}
+              >
+                {renderFromOptions()}
+              </select>
+              {showCustomFrom && (
+                <input
+                  type="text"
+                  value={customFrom}
+                  onChange={event => setCustomFrom(event.target.value)}
+                  disabled={sending || queueRetry}
+                  aria-label={t('compose.customFromLabel')}
+                  aria-invalid={Boolean(customFromError)}
+                  data-testid="compose-from-custom"
+                  placeholder={t('compose.customFromPlaceholder')}
+                  autoComplete="off"
+                  spellCheck={false}
+                  style={{ ...mobileInputStyle, flex: 'none', padding: '10px 0', fontSize: 14, borderTop: '1px solid var(--border-subtle)' }}
+                />
+              )}
+              {customFromError && (
+                <div role="alert" data-testid="compose-from-error" style={{ color: 'var(--red)', fontSize: 12, padding: '0 0 8px' }}>
+                  {customFromError}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* To */}
@@ -2498,40 +2594,41 @@ export default function ComposeModal() {
         ? { flexShrink: 1, minHeight: 0, maxHeight: '35vh', overflowY: 'auto' }
         : { flexShrink: 0 }}>
         {/* From */}
-        <div style={{ display: 'flex', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)', padding: '0 12px' }}>
-          <span style={{ fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 10, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--text-tertiary)', width: 52, flexShrink: 0 }}>{t('compose.from')}</span>
-          <select
-            value={fromValue}
-            aria-label={t('compose.from')}
-            data-testid="compose-from"
-            disabled={sending || queueRetry}
-            onChange={ (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setFromValue(e.target.value)}
-            style={{ flex: 1, padding: '8px 4px', background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: 13, outline: 'none', cursor: 'pointer' }}
-          >
-            {accounts.map(a => {
-              const aliases = a.aliases || [];
-              const displayName = a.sender_name || a.name;
-              if (!aliases.length) {
-                return (
-                  <option key={a.id} value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                    {displayName} &lt;{a.email_address}&gt;
-                  </option>
-                );
-              }
-              return (
-                <optgroup key={a.id} label={a.name ?? undefined} style={{ background: 'var(--bg-tertiary)' }}>
-                  <option value={`account:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                    {displayName} &lt;{a.email_address}&gt;
-                  </option>
-                  {aliases.map(alias => (
-                    <option key={alias.id} value={`alias:${alias.id}:${a.id}`} style={{ background: 'var(--bg-tertiary)' }}>
-                      {alias.name} &lt;{alias.email}&gt;
-                    </option>
-                  ))}
-                </optgroup>
-              );
-            })}
-          </select>
+        <div style={{ display: 'flex', alignItems: showCustomFrom || customFromError ? 'flex-start' : 'center', borderBottom: '1px solid var(--border-subtle)', padding: '0 12px' }}>
+          <span style={{ fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: 10, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--text-tertiary)', width: 52, flexShrink: 0, paddingTop: showCustomFrom ? 10 : 0 }}>{t('compose.from')}</span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <select
+              value={fromValue}
+              aria-label={t('compose.from')}
+              aria-invalid={Boolean(customFromError)}
+              data-testid="compose-from"
+              disabled={sending || queueRetry}
+              onChange={(e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => handleFromSelectChange(e.target.value)}
+              style={{ width: '100%', padding: '8px 4px', background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: 13, outline: 'none', cursor: 'pointer' }}
+            >
+              {renderFromOptions()}
+            </select>
+            {showCustomFrom && (
+              <input
+                type="text"
+                value={customFrom}
+                onChange={event => setCustomFrom(event.target.value)}
+                disabled={sending || queueRetry}
+                aria-label={t('compose.customFromLabel')}
+                aria-invalid={Boolean(customFromError)}
+                data-testid="compose-from-custom"
+                placeholder={t('compose.customFromPlaceholder')}
+                autoComplete="off"
+                spellCheck={false}
+                style={{ width: '100%', padding: '7px 4px', background: 'transparent', border: 'none', borderTop: '1px solid var(--border-subtle)', color: 'var(--text-primary)', fontSize: 12, outline: 'none' }}
+              />
+            )}
+            {customFromError && (
+              <div role="alert" data-testid="compose-from-error" style={{ color: 'var(--red)', fontSize: 11, padding: '0 0 6px' }}>
+                {customFromError}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* To */}

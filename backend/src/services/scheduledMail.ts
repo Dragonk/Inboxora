@@ -83,7 +83,7 @@ export function validateScheduledPayload(value: unknown): SendRequestBody {
   if (typeof input.accountId !== 'string' || !UUID.test(input.accountId)) invalid('Invalid sending account');
   if (typeof input.body !== 'string' || typeof input.bodyIsHtml !== 'boolean') invalid('Message body and format are required');
   const out: Record<string, unknown> = { accountId: input.accountId, body: input.body, bodyIsHtml: input.bodyIsHtml };
-  for (const key of ['aliasId', 'subject', 'quotedBody', 'quotedBodyHtml', 'inReplyTo', 'references',
+  for (const key of ['aliasId', 'fromAddress', 'subject', 'quotedBody', 'quotedBodyHtml', 'inReplyTo', 'references',
     'replyToMessageId', 'replyParentMessageId', 'replyParentAccountId', 'sendKind', 'editedSignature', 'priority']) {
     if (input[key] === undefined || input[key] === null) continue;
     if (typeof input[key] !== 'string') invalid(`${key} must be a string`);

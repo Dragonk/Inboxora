@@ -55,6 +55,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -80,7 +81,7 @@ public class InboxoraNativePlugin extends Plugin {
     static final String CHANNEL_CALENDAR_REMINDERS = "calendar_reminders";
     static final String CHANNEL_CALENDAR_ALARM = "calendar_alarm";
     private static final String NOTIFICATION_GROUP = "inboxora_new_mail";
-    private static final int NOTIFICATION_SUMMARY_ID = 0x494e424f; // "INBO"
+    static final int NOTIFICATION_SUMMARY_ID = 0x494e424f; // "INBO"
     private static final String PREFS_NAME = "inboxora-native";
     private static final String PREF_HOST = "host";
     private static final String PREF_INTENT_SECRET = "intent_secret";
@@ -174,72 +175,86 @@ public class InboxoraNativePlugin extends Plugin {
             getActivity().runOnUiThread(() -> new AlertDialog.Builder(getActivity())
                 .setTitle(InboxoraNativeLocale.text(getContext(), R.string.native_http_title))
                 .setMessage(InboxoraNativeLocale.text(getContext(), R.string.native_http_message) + "\n\n" + InboxoraNativeLocale.text(getContext(), R.string.native_http_detail))
-                .setPositiveButton(InboxoraNativeLocale.text(getContext(), R.string.native_http_allow), (dialog, which) -> persistHost(call, normalizedHost))
+                .setPositiveButton(InboxoraNativeLocale.text(getContext(), R.string.native_http_allow), (dialog, which) -> {
+                    persistHostAndLoad(getContext(), normalizedHost);
+                    JSObject result = new JSObject();
+                    result.put("host", normalizedHost);
+                    call.resolve(result);
+                })
                 .setNegativeButton(InboxoraNativeLocale.text(getContext(), R.string.native_cancel), (dialog, which) -> call.reject(InboxoraNativeLocale.text(getContext(), R.string.native_http_cancelled)))
                 .setOnCancelListener((dialog) -> call.reject(InboxoraNativeLocale.text(getContext(), R.string.native_http_cancelled)))
                 .show());
             return;
         }
 
-        persistHost(call, normalizedHost);
+        persistHostAndLoad(getContext(), normalizedHost);
+        JSObject result = new JSObject();
+        result.put("host", normalizedHost);
+        call.resolve(result);
         } catch (Exception error) {
             call.reject(InboxoraNativeLocale.text(getContext(), R.string.native_host_save_failed));
         }
     }
 
-    private void persistHost(PluginCall call, String normalizedHost) {
-        String previousHost = getSavedHost(getContext());
+    private static void persistHostAndLoad(Context context, String normalizedHost) {
+        String previousHost = getSavedHost(context);
         // Switching servers must not leave a native push subscription (and the
         // device token that authenticates it) alive for the previous account.
         if (previousHost != null && !previousHost.equals(normalizedHost)) {
-            try { InboxoraPushManager.unregister(getContext()); } catch (Throwable ignored) {}
-            InboxoraNotificationDedupStore.clear(getContext());
+            try { InboxoraPushManager.unregister(context); } catch (Throwable ignored) {}
+            InboxoraNotificationDedupStore.clear(context);
             // An intent queued for the previous server must not run against the next one.
             discardPendingActions();
         }
-        getPrefs(getContext()).edit().putString(PREF_HOST, normalizedHost).apply();
-        if (getActivity() instanceof MainActivity) {
-            ((MainActivity) getActivity()).configureNativeMessageBridge(normalizedHost);
+        getPrefs(context).edit().putString(PREF_HOST, normalizedHost).apply();
+        android.app.Activity activity = instance != null ? instance.getActivity() : null;
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).configureNativeMessageBridge(normalizedHost);
         }
         // Background side effects must never stop the host from being saved or
         // the app from navigating to the server.
-        try { InboxoraBackgroundSync.schedule(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraPushManager.ensureRegistered(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraNativePush.enqueueRegistration(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraLivePushService.ensureStarted(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraNativePush.enqueueReminderSync(getContext()); } catch (Throwable ignored) {}
+        try { InboxoraBackgroundSync.schedule(context); } catch (Throwable ignored) {}
+        try { InboxoraPushManager.ensureRegistered(context); } catch (Throwable ignored) {}
+        try { InboxoraNativePush.enqueueRegistration(context); } catch (Throwable ignored) {}
+        try { InboxoraLivePushService.ensureStarted(context); } catch (Throwable ignored) {}
+        try { InboxoraNativePush.enqueueReminderSync(context); } catch (Throwable ignored) {}
 
         // Load the server natively. The setup screen also calls
         // window.location.replace(), but a JS-initiated navigation can race the
         // preference write and be treated as an external URL, which made
         // "Continue" look like it did nothing. A direct loadUrl() bypasses the
         // URL-override hook and always lands in the configured host.
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            WebView webView = getBridge().getWebView();
+        WebView webView = instance != null && instance.getBridge() != null ? instance.getBridge().getWebView() : null;
+        if (webView != null) {
             webView.post(() -> {
                 try { webView.loadUrl(normalizedHost); } catch (Throwable ignored) {}
             });
         }
+    }
 
-        JSObject result = new JSObject();
-        result.put("host", normalizedHost);
-        call.resolve(result);
+    private static void resetHostAndLoad(Context context) {
+        // Forget the server-side device registration and every local trace of it
+        // before the host is dropped.
+        try { InboxoraLivePushService.stop(context); } catch (Throwable ignored) {}
+        try { InboxoraReminderScheduler.cancelAll(context); } catch (Throwable ignored) {}
+        try { InboxoraPushManager.unregister(context); } catch (Throwable ignored) {}
+        InboxoraNotificationDedupStore.clear(context);
+        getPrefs(context).edit().remove(PREF_HOST).apply();
+        discardPendingActions();
+        android.app.Activity activity = instance != null ? instance.getActivity() : null;
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).configureNativeMessageBridge(null);
+        }
+        WebView webView = instance != null && instance.getBridge() != null ? instance.getBridge().getWebView() : null;
+        if (webView != null) {
+            if (activity != null) activity.runOnUiThread(() -> webView.loadUrl(SETUP_URL));
+            else webView.post(() -> webView.loadUrl(SETUP_URL));
+        }
     }
 
     @PluginMethod
     public void resetHost(PluginCall call) {
-        // Forget the server-side device registration and every local trace of it
-        // before the host is dropped.
-        try { InboxoraLivePushService.stop(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraReminderScheduler.cancelAll(getContext()); } catch (Throwable ignored) {}
-        InboxoraPushManager.unregister(getContext());
-        InboxoraNotificationDedupStore.clear(getContext());
-        getPrefs(getContext()).edit().remove(PREF_HOST).apply();
-        discardPendingActions();
-        if (getActivity() instanceof MainActivity) {
-            ((MainActivity) getActivity()).configureNativeMessageBridge(null);
-        }
-        getActivity().runOnUiThread(() -> getBridge().getWebView().loadUrl(SETUP_URL));
+        resetHostAndLoad(getContext());
         call.resolve();
     }
 
@@ -361,28 +376,40 @@ public class InboxoraNativePlugin extends Plugin {
         call.resolve(notificationPermissionResult(getNotificationPermissionState()));
     }
 
+    static String notificationPermissionState(Context context) {
+        if (hasNotificationPermission(context)) return "granted";
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return "denied";
+        return "default";
+    }
+
     @PluginMethod
     public void openNotificationSettings(PluginCall call) {
+        openNotificationSettings(getContext());
+        call.resolve();
+    }
+
+    static void openNotificationSettings(Context context) {
         Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-            .putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
         try {
-            getContext().startActivity(intent);
+            context.startActivity(intent);
         } catch (ActivityNotFoundException err) {
             Intent fallbackIntent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(Uri.parse("package:" + getContext().getPackageName()));
+                .setData(Uri.parse("package:" + context.getPackageName()));
             fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(fallbackIntent);
+            try { context.startActivity(fallbackIntent); } catch (Exception ignored) {}
         }
-
-        call.resolve();
     }
 
     // Native push status for the settings screen. Exposes no endpoint or token.
     @PluginMethod
     public void getPushStatus(PluginCall call) {
-        Context context = getContext();
+        call.resolve(pushStatus(getContext()));
+    }
+
+    static JSObject pushStatus(Context context) {
         JSObject result = new JSObject();
         result.put("status", InboxoraPushManager.status(context));
         result.put("transport", InboxoraNativePush.transport(context));
@@ -390,7 +417,7 @@ public class InboxoraNativePlugin extends Plugin {
         result.put("hasDeviceToken", InboxoraNativePush.deviceToken(context) != null);
         result.put("hasEndpoint", InboxoraNativePush.endpoint(context) != null);
         result.put("live", InboxoraNativePush.liveStatus(context));
-        call.resolve(result);
+        return result;
     }
 
     // Settings action: retry provider + server registration now.
@@ -407,13 +434,17 @@ public class InboxoraNativePlugin extends Plugin {
     // device token so no notification can arrive for the old session.
     @PluginMethod
     public void clearPush(PluginCall call) {
-        try { InboxoraLivePushService.stop(getContext()); } catch (Throwable ignored) {}
-        try { InboxoraReminderScheduler.cancelAll(getContext()); } catch (Throwable ignored) {}
-        InboxoraPushManager.unregister(getContext());
-        InboxoraNotificationDedupStore.clear(getContext());
+        call.resolve(clearPush(getContext()));
+    }
+
+    static JSObject clearPush(Context context) {
+        try { InboxoraLivePushService.stop(context); } catch (Throwable ignored) {}
+        try { InboxoraReminderScheduler.cancelAll(context); } catch (Throwable ignored) {}
+        InboxoraPushManager.unregister(context);
+        InboxoraNotificationDedupStore.clear(context);
         JSObject result = new JSObject();
-        result.put("status", InboxoraPushManager.status(getContext()));
-        call.resolve(result);
+        result.put("status", InboxoraPushManager.status(context));
+        return result;
     }
 
     // Open the live-push channel settings so the persistent foreground card can
@@ -430,53 +461,67 @@ public class InboxoraNativePlugin extends Plugin {
     @PluginMethod
     public void cancelMessageNotifications(PluginCall call) {
         JSArray ids = call.getArray("messageIds", null);
-        Context context = getContext();
-        if (ids != null) {
-            for (int i = 0; i < ids.length(); i++) {
-                String id = ids.optString(i, null);
-                if (id != null && !id.isEmpty()) InboxoraLivePushService.cancelMessageNotification(context, id);
+        cancelMessageNotifications(getContext(), ids);
+        call.resolve();
+    }
+
+    static void cancelMessageNotifications(Context context, JSONArray ids) {
+        if (context == null || ids == null) return;
+        for (int i = 0; i < ids.length(); i++) {
+            String id = ids.optString(i, null);
+            if (id != null && !id.isEmpty()) InboxoraLivePushService.cancelMessageNotification(context, id);
+        }
+        // The group summary has no message of its own; drop it once no card remains.
+        synchronized (InboxoraNotificationDedupStore.LOCK) {
+            if (InboxoraNotificationDedupStore.load(context).snapshot().isEmpty()) {
+                try { NotificationManagerCompat.from(context).cancel(NOTIFICATION_SUMMARY_ID); } catch (Exception ignored) {}
             }
         }
-        call.resolve();
     }
 
     // Settings action: refresh the AlarmManager calendar reminder set now.
     @PluginMethod
     public void syncReminders(PluginCall call) {
-        Context context = getContext();
+        call.resolve(syncReminders(getContext()));
+    }
+
+    static JSObject syncReminders(Context context) {
         InboxoraNativePush.enqueueReminderSync(context);
         JSObject result = new JSObject();
         result.put("scheduled", InboxoraReminderScheduler.scheduledCount(context));
-        call.resolve(result);
+        return result;
     }
 
     // Reminder health for the settings screen. No secrets.
     @PluginMethod
     public void getReminderStatus(PluginCall call) {
-        Context context = getContext();
+        call.resolve(reminderStatus(getContext()));
+    }
+
+    static JSObject reminderStatus(Context context) {
         JSObject result = new JSObject();
-        boolean exactGranted = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-            exactGranted = manager != null && manager.canScheduleExactAlarms();
-        }
-        result.put("exactAlarmsGranted", exactGranted);
+        result.put("exactAlarmsGranted", exactAlarmsGranted(context));
         result.put("remindersScheduled", InboxoraReminderScheduler.scheduledCount(context));
         PowerManager power = context.getSystemService(PowerManager.class);
         result.put("batteryOptimized", power == null || !power.isIgnoringBatteryOptimizations(context.getPackageName()));
         result.put("live", InboxoraNativePush.liveStatus(context));
-        call.resolve(result);
+        return result;
+    }
+
+    private static boolean exactAlarmsGranted(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+        AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        return manager == null || manager.canScheduleExactAlarms();
     }
 
     // Deep-link to the Android 12+ exact alarm permission prompt.
     @PluginMethod
     public void requestExactAlarmPermission(PluginCall call) {
-        Context context = getContext();
-        boolean granted = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            AlarmManager manager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-            granted = manager != null && manager.canScheduleExactAlarms();
-        }
+        call.resolve(requestExactAlarmPermission(getContext()));
+    }
+
+    static JSObject requestExactAlarmPermission(Context context) {
+        boolean granted = exactAlarmsGranted(context);
         if (!granted) {
             try {
                 Intent intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
@@ -487,13 +532,16 @@ public class InboxoraNativePlugin extends Plugin {
         }
         JSObject result = new JSObject();
         result.put("granted", granted);
-        call.resolve(result);
+        return result;
     }
 
     // Deep-link to the battery-optimization exemption prompt.
     @PluginMethod
     public void requestIgnoreBatteryOptimizations(PluginCall call) {
-        Context context = getContext();
+        call.resolve(requestIgnoreBatteryOptimizations(getContext()));
+    }
+
+    static JSObject requestIgnoreBatteryOptimizations(Context context) {
         PowerManager power = context.getSystemService(PowerManager.class);
         boolean ignoring = power != null && power.isIgnoringBatteryOptimizations(context.getPackageName());
         if (!ignoring) {
@@ -506,7 +554,7 @@ public class InboxoraNativePlugin extends Plugin {
         }
         JSObject result = new JSObject();
         result.put("ignored", ignoring);
-        call.resolve(result);
+        return result;
     }
     @PluginMethod
     public void showNewMail(PluginCall call) {
@@ -649,11 +697,15 @@ public class InboxoraNativePlugin extends Plugin {
 
     @PluginMethod
     public void getPendingActions(PluginCall call) {
+        call.resolve(pendingActionsResult());
+    }
+
+    private static JSObject pendingActionsResult() {
         JSObject result = new JSObject();
         synchronized (pendingActions) {
             result.put("actions", new JSArray(new ArrayList<>(pendingActions)));
         }
-        call.resolve(result);
+        return result;
     }
 
     // The web app declares whether an authenticated, unlocked session is on
@@ -661,29 +713,34 @@ public class InboxoraNativePlugin extends Plugin {
     // logout or lock so they cannot act on a later, unrelated session.
     @PluginMethod
     public void setSessionReady(PluginCall call) {
-        boolean ready = Boolean.TRUE.equals(call.getBoolean("ready", false));
-        // Only the configured Inboxora origin may open the gate: an SSO page
-        // loaded in the same WebView during login must not.
-        if (ready && !isConfiguredHost(getContext(), currentWebViewUrl())) ready = false;
-        sessionReady = ready;
-        if (ready) injectPendingActionsToWebView();
+        setSessionReady(getContext(), Boolean.TRUE.equals(call.getBoolean("ready", false)));
         call.resolve();
     }
 
-    private String currentWebViewUrl() {
-        if (getBridge() == null || getBridge().getWebView() == null) return null;
-        return getBridge().getWebView().getUrl();
+    static void setSessionReady(Context context, boolean ready) {
+        // Only the configured Inboxora origin may open the gate: an SSO page
+        // loaded in the same WebView during login must not.
+        if (ready && !isConfiguredHost(context, currentWebViewUrl())) ready = false;
+        sessionReady = ready;
+        if (ready && instance != null) instance.injectPendingActionsToWebView();
+    }
+
+    private static String currentWebViewUrl() {
+        if (instance == null || instance.getBridge() == null || instance.getBridge().getWebView() == null) return null;
+        return instance.getBridge().getWebView().getUrl();
     }
 
     @PluginMethod
     public void ackAction(PluginCall call) {
-        String id = call.getString("id", null);
-        if (id != null) {
-            synchronized (pendingActions) {
-                pendingActions.removeIf((action) -> id.equals(action.getString("id")));
-            }
-        }
+        ackAction(call.getString("id", null));
         call.resolve();
+    }
+
+    private static void ackAction(String id) {
+        if (id == null) return;
+        synchronized (pendingActions) {
+            pendingActions.removeIf((action) -> id.equals(action.getString("id")));
+        }
     }
 
     static String getSavedHost(Context context) {
@@ -872,53 +929,25 @@ public class InboxoraNativePlugin extends Plugin {
         webView.post(() -> webView.evaluateJavascript(script, null));
     }
 
+    private static volatile String compatScriptCache;
+
+    static String buildCompatScript(Context context) {
+        String cached = compatScriptCache;
+        if (cached != null) return cached;
+        try (InputStream stream = context.getAssets().open("native-bridge-compat.js")) {
+            String script = readStream(stream);
+            compatScriptCache = script;
+            return script;
+        } catch (Exception error) {
+            Log.w(TAG, "Native bridge compatibility script could not be loaded", error);
+            return "";
+        }
+    }
+
     static void injectCapacitorCompat(WebView webView) {
-        if (webView == null) return;
-
-        String script = "(function(){try{"
-            + "window.Capacitor=window.Capacitor||{};"
-            + "if(typeof window.Capacitor.triggerEvent!=='function'){"
-            + "window.Capacitor.triggerEvent=function(eventName,target,eventData){"
-            + "var receiver=target==='document'?document:window;"
-            + "var event;"
-            + "try{event=new CustomEvent(eventName,{detail:eventData});}"
-            + "catch(e){event=document.createEvent('CustomEvent');event.initCustomEvent(eventName,false,false,eventData);}"
-            + "receiver.dispatchEvent(event);"
-            + "return true;"
-            + "};"
-            + "}"
-            + "var androidBridge=window.InboxoraAndroid;"
-            + "var nativeRequests=window.__inboxoraAndroidRequests=window.__inboxoraAndroidRequests||{};"
-            + "if(androidBridge&&typeof androidBridge.postMessage==='function'){androidBridge.onmessage=function(event){try{var response=JSON.parse(event.data||'{}');var resolve=nativeRequests[response.id];if(!resolve)return;delete nativeRequests[response.id];resolve(response.result||null);}catch(e){}};}"
-            + "var nativeCall=function(method,args,fallback){if(!androidBridge||typeof androidBridge.postMessage!=='function')return Promise.resolve(fallback||null);return new Promise(function(resolve){var id=String(Date.now())+Math.random();nativeRequests[id]=resolve;androidBridge.postMessage(JSON.stringify({id:id,method:method,args:args||{}}));});};"
-            + "var plugin=function(){return window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.InboxoraNative;};"
-            + "var call=function(method,args,fallback){var p=plugin();if(!p||typeof p[method]!=='function')return Promise.resolve(fallback||null);return p[method](args||{}).catch(function(){return fallback||null;});};"
-            + "window.inboxoraNative=window.inboxoraNative||{};"
-            + "window.inboxoraNative.platform='android';"
-            + "window.inboxoraNative.getLanguage=function(){return nativeCall('getLanguage',{},null).then(function(result){return result||call('getLanguage',{});});};"
-            + "window.inboxoraNative.setLanguage=function(language){return nativeCall('setLanguage',{language:language},null).then(function(result){return result||call('setLanguage',{language:language});});};"
-            + "window.inboxoraNative.updates=window.inboxoraNative.updates||{};"
-            + "window.inboxoraNative.updates.check=function(verbose){return call('checkForUpdates',{verbose:!!verbose});};"
-            + "window.inboxoraNative.updates.installDownloaded=function(){return nativeCall('installDownloadedUpdate',{},null).then(function(result){return result||call('installDownloadedUpdate',{}, {installed:false,reason:'unavailable'});});};"
-            + "window.inboxoraNative.updates.installAuto=window.inboxoraNative.updates.installDownloaded;"
-            + "window.inboxoraNative.updates.openDownload=function(){return call('openDownloadedUpdate',{});};"
-            + "window.inboxoraNative.updates.onStatus=function(callback){if(typeof callback!=='function')return function(){};var handler=function(event){callback(event.detail);};window.addEventListener('inboxora:update-status',handler);return function(){window.removeEventListener('inboxora:update-status',handler);};};"
-            + "window.inboxoraNative.notifications=window.inboxoraNative.notifications||{};"
-            + "window.inboxoraNative.notifications.showNewMail=function(notification){return nativeCall('showNewMail',notification||{},null).then(function(result){return result||call('showNewMail',notification||{});});};"
-            + "window.inboxoraNative.notifications.checkPermission=function(){return call('checkNotificationPermission',{},{}).then(function(result){return result&&result.permission||'default';});};"
-            + "window.inboxoraNative.notifications.requestPermission=function(){return call('requestNotificationPermission',{},{}).then(function(result){return result&&result.permission||'default';});};"
-            + "window.inboxoraNative.notifications.openSettings=function(){return call('openNotificationSettings',{});};"
-            + "window.inboxoraNative.notifications.getStatus=function(){return call('getPushStatus',{},{});};"
-            + "window.inboxoraNative.notifications.register=function(){return call('registerPush',{},{});};"
-            + "window.inboxoraNative.notifications.clear=function(){return call('clearPush',{},{});};"
-            + "window.inboxoraNative.notifications.openLiveChannelSettings=function(){return call('openLiveChannelSettings',{},{});};"
-            + "window.inboxoraNative.notifications.cancelMessageNotifications=function(ids){return call('cancelMessageNotifications',{messageIds:ids||[]},{});};"
-            + "window.inboxoraNative.notifications.syncReminders=function(){return call('syncReminders',{},{});};"
-            + "window.inboxoraNative.notifications.getReminderStatus=function(){return call('getReminderStatus',{},{});};"
-            + "window.inboxoraNative.notifications.requestExactAlarmPermission=function(){return call('requestExactAlarmPermission',{},{});};"
-            + "window.inboxoraNative.notifications.requestIgnoreBatteryOptimizations=function(){return call('requestIgnoreBatteryOptimizations',{},{});};"
-            + "}catch(e){}})();";
-
+        if (webView == null || webView.getContext() == null) return;
+        String script = buildCompatScript(webView.getContext());
+        if (script.isEmpty()) return;
         webView.post(() -> webView.evaluateJavascript(script, null));
     }
 
@@ -1681,24 +1710,117 @@ public class InboxoraNativePlugin extends Plugin {
         return "default";
     }
 
-    private JSObject notificationPermissionResult(String permission) {
+    private static JSObject notificationPermissionResult(String permission) {
         JSObject result = new JSObject();
         result.put("permission", permission);
         return result;
     }
 
     static JSObject handleNativeBridgeRequest(Context context, String method, JSONObject args) throws JSONException {
+        if (context == null || method == null) throw new JSONException("Native request is unavailable");
+        JSONObject params = args == null ? new JSONObject() : args;
+
         if ("getLanguage".equals(method) || "setLanguage".equals(method)) {
             JSObject result = new JSObject();
-            String language = args == null ? "" : args.optString("language", "");
+            String language = params.optString("language", "");
             if ("setLanguage".equals(method) && language.length() <= 24) {
                 result.put("language", InboxoraNativeLocale.setLanguage(context, language));
                 createNotificationChannel(context);
             } else result.put("language", InboxoraNativeLocale.language(context));
             return result;
         }
+        if ("getHost".equals(method)) {
+            JSObject result = new JSObject();
+            String host = getSavedHost(context);
+            if (host != null) result.put("host", host);
+            return result;
+        }
+        if ("saveHost".equals(method)) {
+            String normalizedHost = normalizeHost(params.optString("host", ""));
+            if (normalizedHost == null) {
+                throw new JSONException(InboxoraNativeLocale.text(context, R.string.native_host_https_required));
+            }
+            // Cleartext hosts require the interactive warning on the setup screen.
+            if (normalizedHost.startsWith("http://") && !normalizedHost.equals(getSavedHost(context))) {
+                throw new JSONException(InboxoraNativeLocale.text(context, R.string.native_http_cancelled));
+            }
+            persistHostAndLoad(context, normalizedHost);
+            JSObject result = new JSObject();
+            result.put("host", normalizedHost);
+            return result;
+        }
+        if ("resetHost".equals(method)) {
+            resetHostAndLoad(context);
+            return new JSObject();
+        }
+        if ("setSessionReady".equals(method)) {
+            setSessionReady(context, params.optBoolean("ready", false));
+            return new JSObject();
+        }
+        if ("setUnreadCount".equals(method)) {
+            if (params.has("count")) {
+                int count = params.optInt("count", 0);
+                InboxoraBackgroundWorker.updateUnreadBaseline(context, count);
+                InboxoraBackgroundSync.schedule(context);
+            }
+            return new JSObject();
+        }
+        if ("checkForUpdates".equals(method)) {
+            if (instance != null) {
+                instance.checkForUpdatesInBackground(params.optBoolean("verbose", false), null);
+            }
+            JSObject result = new JSObject();
+            result.put("started", instance != null);
+            return result;
+        }
+        if ("installDownloadedUpdate".equals(method) || "openDownloadedUpdate".equals(method)) {
+            if (instance != null) return instance.showUpdateReadyDialog();
+            JSObject result = new JSObject();
+            result.put("installed", false);
+            result.put("reason", "unavailable");
+            return result;
+        }
+        if ("requestNotificationPermission".equals(method)) {
+            if (hasNotificationPermission(context)) return notificationPermissionResult("granted");
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return notificationPermissionResult("denied");
+            android.app.Activity activity = instance != null ? instance.getActivity() : null;
+            if (activity != null) {
+                try {
+                    activity.requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 0x4e50);
+                } catch (Exception ignored) {}
+            }
+            return notificationPermissionResult(notificationPermissionState(context));
+        }
+        if ("checkNotificationPermission".equals(method)) {
+            return notificationPermissionResult(notificationPermissionState(context));
+        }
+        if ("openNotificationSettings".equals(method)) {
+            openNotificationSettings(context);
+            return new JSObject();
+        }
+        if ("getPushStatus".equals(method)) return pushStatus(context);
+        if ("registerPush".equals(method)) {
+            InboxoraPushManager.ensureRegistered(context);
+            InboxoraNativePush.enqueueRegistration(context);
+            JSObject result = new JSObject();
+            result.put("status", InboxoraPushManager.status(context));
+            return result;
+        }
+        if ("clearPush".equals(method)) return clearPush(context);
+        if ("openLiveChannelSettings".equals(method)) {
+            InboxoraLivePushService.openChannelSettings(context);
+            return new JSObject();
+        }
+        if ("cancelMessageNotifications".equals(method)) {
+            cancelMessageNotifications(context, params.optJSONArray("messageIds"));
+            return new JSObject();
+        }
+        if ("syncReminders".equals(method)) return syncReminders(context);
+        if ("getReminderStatus".equals(method)) return reminderStatus(context);
+        if ("requestExactAlarmPermission".equals(method)) return requestExactAlarmPermission(context);
+        if ("requestIgnoreBatteryOptimizations".equals(method)) return requestIgnoreBatteryOptimizations(context);
         if ("showNewMail".equals(method)) {
-            JSONObject notification = args == null ? new JSONObject() : args;
+            JSONObject notification = params;
             JSONObject messageObject = notification.optJSONObject("message");
             JSObject message = messageObject == null ? null : JSObject.fromJSONObject(messageObject);
             boolean shown = postNewMailNotification(
@@ -1714,14 +1836,54 @@ public class InboxoraNativePlugin extends Plugin {
             result.put("shown", shown);
             return result;
         }
-
-        if ("installDownloadedUpdate".equals(method) && instance != null) {
-            return instance.showUpdateReadyDialog();
+        if ("getPendingActions".equals(method)) return pendingActionsResult();
+        if ("ackAction".equals(method)) {
+            ackAction(params.optString("id", null));
+            return new JSObject();
+        }
+        if ("getPendingOpenMessage".equals(method)) {
+            JSObject pending = readPendingOpenMessage(context);
+            return pending != null ? pending : new JSObject();
+        }
+        if ("ackPendingOpenMessage".equals(method)) {
+            clearPendingOpenMessage(context, params.optString("messageId", null));
+            return new JSObject();
+        }
+        if ("downloadAttachment".equals(method)) {
+            try {
+                return enqueueAttachmentDownload(context, params.optString("url", null), params.optString("filename", null));
+            } catch (Exception error) {
+                throw new JSONException(error.getMessage() == null ? "Attachment download failed" : error.getMessage());
+            }
+        }
+        if ("saveAttachmentBegin".equals(method)) {
+            try {
+                return beginAttachmentSave(context, params.optString("filename", null), params.optString("mimeType", null));
+            } catch (Exception error) {
+                throw new JSONException(error.getMessage() == null ? "Attachment save failed" : error.getMessage());
+            }
+        }
+        if ("saveAttachmentChunk".equals(method)) {
+            try {
+                return appendAttachmentSaveChunk(context, params.optString("id", null), params.optString("data", null));
+            } catch (Exception error) {
+                throw new JSONException(error.getMessage() == null ? "Attachment save failed" : error.getMessage());
+            }
+        }
+        if ("saveAttachmentFinish".equals(method)) {
+            try {
+                return finishAttachmentSave(context, params.optString("id", null));
+            } catch (Exception error) {
+                throw new JSONException(error.getMessage() == null ? "Attachment save failed" : error.getMessage());
+            }
+        }
+        if ("saveAttachmentAbort".equals(method)) {
+            abortAttachmentSave(context, params.optString("id", null));
+            return new JSObject();
         }
 
         JSObject result = new JSObject();
-        result.put("installed", false);
-        result.put("reason", "unavailable");
+        result.put("status", "unavailable");
         return result;
     }
 
@@ -1770,43 +1932,34 @@ public class InboxoraNativePlugin extends Plugin {
         }
     }
 
-    private final Map<String, AttachmentSaveSession> attachmentSaves = new HashMap<>();
+    private static final Map<String, AttachmentSaveSession> attachmentSaves = new HashMap<>();
 
-    @PluginMethod
-    public void downloadAttachment(PluginCall call) {
-        String url = call.getString("url");
-        if (url == null || !isConfiguredHost(getContext(), url)) {
-            call.reject("Attachments can only be downloaded from the configured Inboxora server.");
-            return;
+    static JSObject enqueueAttachmentDownload(Context context, String url, String filenameValue) throws Exception {
+        if (url == null || !isConfiguredHost(context, url)) {
+            throw new Exception("Attachments can only be downloaded from the configured Inboxora server.");
         }
-        String filename = sanitizeAttachmentName(call.getString("filename"));
-        try {
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-            request.setTitle(filename);
-            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Inboxora/" + filename);
-            // The server requires the same CSRF header the API client sends.
-            request.addRequestHeader("X-Requested-With", "MailFlow");
-            String cookies = CookieManager.getInstance().getCookie(url);
-            if (cookies != null && !cookies.isEmpty()) request.addRequestHeader("Cookie", cookies);
-            DownloadManager manager = (DownloadManager) getContext().getSystemService(Context.DOWNLOAD_SERVICE);
-            if (manager == null) throw new Exception("The download manager is unavailable.");
-            long downloadId = manager.enqueue(request);
-            JSObject result = new JSObject();
-            result.put("queued", true);
-            result.put("id", downloadId);
-            result.put("filename", filename);
-            call.resolve(result);
-        } catch (Exception error) {
-            Log.w(TAG, "Attachment download could not be queued", error);
-            call.reject("The download could not be started.");
-        }
+        String filename = sanitizeAttachmentName(filenameValue);
+        DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+        request.setTitle(filename);
+        request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Inboxora/" + filename);
+        // The server requires the same CSRF header the API client sends.
+        request.addRequestHeader("X-Requested-With", "MailFlow");
+        String cookies = CookieManager.getInstance().getCookie(url);
+        if (cookies != null && !cookies.isEmpty()) request.addRequestHeader("Cookie", cookies);
+        DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager == null) throw new Exception("The download manager is unavailable.");
+        long downloadId = manager.enqueue(request);
+        JSObject result = new JSObject();
+        result.put("queued", true);
+        result.put("id", downloadId);
+        result.put("filename", filename);
+        return result;
     }
 
-    @PluginMethod
-    public void saveAttachmentBegin(PluginCall call) {
-        String filename = sanitizeAttachmentName(call.getString("filename"));
-        String mimeType = call.getString("mimeType");
+    static JSObject beginAttachmentSave(Context context, String filenameValue, String mimeTypeValue) throws Exception {
+        String filename = sanitizeAttachmentName(filenameValue);
+        String mimeType = mimeTypeValue;
         if (mimeType == null || mimeType.trim().isEmpty()) mimeType = "application/octet-stream";
         AttachmentSaveSession session = new AttachmentSaveSession();
         session.filename = filename;
@@ -1818,10 +1971,10 @@ public class InboxoraNativePlugin extends Plugin {
                 values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
                 values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Inboxora");
                 values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                session.pendingUri = getContext().getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (session.pendingUri != null) session.stream = getContext().getContentResolver().openOutputStream(session.pendingUri);
+                session.pendingUri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (session.pendingUri != null) session.stream = context.getContentResolver().openOutputStream(session.pendingUri);
             } else {
-                File directory = new File(getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Inboxora");
+                File directory = new File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Inboxora");
                 if (!directory.exists()) directory.mkdirs();
                 session.legacyFile = uniqueDownloadFile(directory, filename);
                 session.stream = new FileOutputStream(session.legacyFile);
@@ -1833,25 +1986,20 @@ public class InboxoraNativePlugin extends Plugin {
             }
             JSObject result = new JSObject();
             result.put("id", id);
-            call.resolve(result);
+            return result;
         } catch (Exception error) {
-            session.discard(getContext());
-            Log.w(TAG, "Attachment save could not start", error);
-            call.reject("The download could not be started.");
+            session.discard(context);
+            throw error;
         }
     }
 
-    @PluginMethod
-    public void saveAttachmentChunk(PluginCall call) {
-        String id = call.getString("id");
-        String data = call.getString("data");
+    static JSObject appendAttachmentSaveChunk(Context context, String id, String data) throws Exception {
         AttachmentSaveSession session;
         synchronized (attachmentSaves) {
             session = attachmentSaves.get(id);
         }
         if (session == null || data == null) {
-            call.reject("This download is no longer active.");
-            return;
+            throw new Exception("This download is no longer active.");
         }
         try {
             byte[] chunk = Base64.decode(data, Base64.NO_WRAP);
@@ -1859,12 +2007,75 @@ public class InboxoraNativePlugin extends Plugin {
             JSObject result = new JSObject();
             result.put("id", id);
             result.put("bytes", chunk.length);
-            call.resolve(result);
+            return result;
         } catch (Exception error) {
             synchronized (attachmentSaves) {
                 attachmentSaves.remove(id);
             }
-            session.discard(getContext());
+            session.discard(context);
+            throw error;
+        }
+    }
+
+    static JSObject finishAttachmentSave(Context context, String id) throws Exception {
+        AttachmentSaveSession session;
+        synchronized (attachmentSaves) {
+            session = attachmentSaves.remove(id);
+        }
+        if (session == null) {
+            throw new Exception("This download is no longer active.");
+        }
+        try {
+            session.closeQuietly();
+            if (session.pendingUri != null && context != null) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                context.getContentResolver().update(session.pendingUri, values, null, null);
+            }
+            JSObject result = new JSObject();
+            result.put("ok", true);
+            result.put("filename", session.filename);
+            if (session.legacyFile != null) result.put("path", session.legacyFile.getAbsolutePath());
+            return result;
+        } catch (Exception error) {
+            session.discard(context);
+            throw error;
+        }
+    }
+
+    static void abortAttachmentSave(Context context, String id) {
+        AttachmentSaveSession session;
+        synchronized (attachmentSaves) {
+            session = attachmentSaves.remove(id);
+        }
+        if (session != null) session.discard(context);
+    }
+
+    @PluginMethod
+    public void downloadAttachment(PluginCall call) {
+        try {
+            call.resolve(enqueueAttachmentDownload(getContext(), call.getString("url"), call.getString("filename")));
+        } catch (Exception error) {
+            Log.w(TAG, "Attachment download could not be queued", error);
+            call.reject("The download could not be started.");
+        }
+    }
+
+    @PluginMethod
+    public void saveAttachmentBegin(PluginCall call) {
+        try {
+            call.resolve(beginAttachmentSave(getContext(), call.getString("filename"), call.getString("mimeType")));
+        } catch (Exception error) {
+            Log.w(TAG, "Attachment save could not start", error);
+            call.reject("The download could not be started.");
+        }
+    }
+
+    @PluginMethod
+    public void saveAttachmentChunk(PluginCall call) {
+        try {
+            call.resolve(appendAttachmentSaveChunk(getContext(), call.getString("id"), call.getString("data")));
+        } catch (Exception error) {
             Log.w(TAG, "Attachment save chunk failed", error);
             call.reject("The download could not be saved.");
         }
@@ -1872,29 +2083,9 @@ public class InboxoraNativePlugin extends Plugin {
 
     @PluginMethod
     public void saveAttachmentFinish(PluginCall call) {
-        String id = call.getString("id");
-        AttachmentSaveSession session;
-        synchronized (attachmentSaves) {
-            session = attachmentSaves.remove(id);
-        }
-        if (session == null) {
-            call.reject("This download is no longer active.");
-            return;
-        }
         try {
-            session.closeQuietly();
-            if (session.pendingUri != null) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                getContext().getContentResolver().update(session.pendingUri, values, null, null);
-            }
-            JSObject result = new JSObject();
-            result.put("ok", true);
-            result.put("filename", session.filename);
-            if (session.legacyFile != null) result.put("path", session.legacyFile.getAbsolutePath());
-            call.resolve(result);
+            call.resolve(finishAttachmentSave(getContext(), call.getString("id")));
         } catch (Exception error) {
-            session.discard(getContext());
             Log.w(TAG, "Attachment save failed", error);
             call.reject("The download could not be saved.");
         }
@@ -1902,12 +2093,7 @@ public class InboxoraNativePlugin extends Plugin {
 
     @PluginMethod
     public void saveAttachmentAbort(PluginCall call) {
-        String id = call.getString("id");
-        AttachmentSaveSession session;
-        synchronized (attachmentSaves) {
-            session = attachmentSaves.remove(id);
-        }
-        if (session != null) session.discard(getContext());
+        abortAttachmentSave(getContext(), call.getString("id"));
         call.resolve();
     }
 

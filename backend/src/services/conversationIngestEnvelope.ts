@@ -1,4 +1,5 @@
 import { providerMetadataForMessage } from './providerConversationMetadata.js';
+import { allowedCatchAllDomains } from './accountCatchAllDomains.js';
 
 /** A message envelope whose headers may be a raw string, a plain object, or a Map-like bag. */
 interface RawHeadersInput {
@@ -89,6 +90,7 @@ interface OwnIdentityRow {
   user_id?: string;
   email_address?: string | null;
   aliases?: IdentityAddress[] | null;
+  catch_all_domains?: unknown;
 }
 
 /** The DB slice resolveOwnIdentityAddresses uses: one account/alias lookup returning OwnIdentityRow. */
@@ -98,6 +100,9 @@ interface OwnIdentityLookup {
 
 /** A message row/envelope from which delivery identities are derived. */
 interface IngestMessageInput {
+  from_email?: unknown;
+  to_addresses?: unknown;
+  cc_addresses?: unknown;
   delivery_addresses?: unknown;
   parsedHeaders?: unknown;
   headers?: unknown;
@@ -108,17 +113,40 @@ export async function resolveOwnIdentityAddresses(db: OwnIdentityLookup, account
   // Direction is account-local. Another managed account owned by the same user is
   // an external correspondent from this account's perspective.
   const result = await db.query(`
-    SELECT a.user_id, a.email_address,
+    SELECT a.user_id, a.email_address, a.catch_all_domains,
            COALESCE(json_agg(DISTINCT jsonb_build_object('email', aa.email))
              FILTER (WHERE aa.email IS NOT NULL), '[]'::json) AS aliases
       FROM email_accounts a
       LEFT JOIN account_aliases aa ON aa.account_id = a.id
      WHERE a.id = $1
-     GROUP BY a.user_id, a.email_address
+     GROUP BY a.user_id, a.email_address, a.catch_all_domains
   `, [accountId]);
   const account: OwnIdentityRow = result?.rows?.[0] || {};
   const aliases = Array.isArray(account.aliases) ? account.aliases : [];
   const identities = [account.email_address, ...aliases.map(aliasAddress)].filter(Boolean);
+  const catchAllDomains = new Set(allowedCatchAllDomains(account));
+  const addCatchAllAddress = (raw: unknown) => {
+    if (!catchAllDomains.size) return;
+    const candidate = typeof raw === 'string'
+      ? raw
+      : isRecord(raw) ? (raw.email || raw.address) : null;
+    const email = normalizeAddress(candidate);
+    if (!email) return;
+    const domain = email.slice(email.lastIndexOf('@') + 1);
+    if (catchAllDomains.has(domain)) identities.push(email);
+  };
+  const addCatchAllList = (raw: unknown) => {
+    if (!catchAllDomains.size) return;
+    let list: unknown = raw;
+    if (typeof raw === 'string') {
+      try { list = JSON.parse(raw); } catch { list = []; }
+    }
+    if (Array.isArray(list)) for (const item of list) addCatchAllAddress(item);
+  };
+  addCatchAllAddress(message?.from_email);
+  addCatchAllList(message?.to_addresses);
+  addCatchAllList(message?.cc_addresses);
+  addCatchAllList(message?.delivery_addresses);
 
   // Delivery headers identify aliases/catch-all addresses that delivered this copy
   // to the current account; they do not import identities from other managed accounts.

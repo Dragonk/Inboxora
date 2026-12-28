@@ -19,6 +19,12 @@ describe('initialComposeSender', () => {
     assert.equal(select({ accountId: 'a', aliasId: 'billing' }), 'alias:billing:a');
     assert.equal(select({ accountId: 'a', aliasId: null }), 'account:a');
   });
+  it('prefers an explicit saved catch-all address and preserves it on drafts', () => {
+    assert.equal(select({ accountId: 'a', fromAddress: ' Shop@Catch.example.com ' }), 'catchall:Shop@Catch.example.com:a');
+    assert.equal(select({ accountId: 'a', aliasId: 'billing', fromAddress: 'shop@catch.example.com' }), 'alias:billing:a');
+    assert.equal(select({ accountId: 'a', fromAddress: 'shop@catch.example.com', draftUid: 4 }), 'catchall:shop@catch.example.com:a');
+    assert.equal(select({ accountId: 'a', fromAddress: '  ' }), 'alias:work:a');
+  });
   it('never replaces a reply or reply-all primary identity with the new-message default', () => {
     assert.equal(select({ accountId: 'a', isReply: true }), 'account:a');
     assert.equal(select({ accountId: 'a', isReplyAll: true }), 'account:a');

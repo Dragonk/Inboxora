@@ -17,7 +17,7 @@ import { mailReviewFromPrepared } from './mailApprovalEdit.js';
 const recipients = z.array(z.string().trim().min(3).max(320)).max(100);
 const attachment = z.object({ filename: z.string().min(1).max(255), content: z.string().max(1400000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/), contentType: z.string().max(120).optional() }).strict();
 export const composeShape = {
-  accountId: id, aliasId: id.optional(), to: recipients, cc: recipients.optional(), bcc: recipients.optional(),
+  accountId: id, aliasId: id.optional(), fromAddress: z.string().max(320).optional(), to: recipients, cc: recipients.optional(), bcc: recipients.optional(),
   subject: z.string().max(998).default(''), body: z.string().max(500000), bodyIsHtml: z.boolean().default(false),
   attachments: z.array(attachment).max(10).default([]),
   forwardedAttachments: z.array(z.object({ messageId: id, part: z.string().min(1).max(1024) }).strict()).max(10).default([]),
@@ -32,6 +32,7 @@ type ComposeSend = Compose & { draftMessageId?: string };
 const draftCleanupRef = id.optional().describe('The saved draft this send replaces. Once delivery is confirmed the draft is removed, so no draft survives the sent message. Omit unless a draft of this message was already saved.');
 async function authorizeCompose(grant: Grant, args: Compose): Promise<void> {
   await requireAccount(grant, args.accountId);
+  if (args.aliasId && args.fromAddress) throw new McpError('SENDER_IDENTITY_CONFLICT', 'Select either a sender alias or a custom From address, not both.', 400);
   if (args.forwardedAttachments.length) requireScope(grant, 'mail.read');
   for (const source of args.forwardedAttachments) await requireMessage(grant, source.messageId);
   if (args.aliasId) {
@@ -46,7 +47,8 @@ async function composePayload(grant: Grant, args: ComposeSend): Promise<SendRequ
   if (bytes.reduce((sum, value) => sum + value.length, 0) > 3 * 1024 * 1024) throw new McpError('ATTACHMENT_LIMIT', 'MCP uploads are limited to 3 MiB in total.', 413);
   for (const value of bytes) await scanAttachment(value, AbortSignal.timeout(30000));
   const resolvedAttachments = await materializeAttachments(grant, args);
-  return { accountId: args.accountId, aliasId: args.aliasId ?? account.default_alias_id ?? undefined,
+  return { accountId: args.accountId, aliasId: args.aliasId ?? (args.fromAddress ? undefined : account.default_alias_id) ?? undefined,
+    ...(args.fromAddress ? { fromAddress: args.fromAddress } : {}),
     to: args.to, cc: args.cc ?? account.default_cc ?? [], bcc: args.bcc ?? account.default_bcc ?? [],
     subject: args.subject, body: args.body, bodyIsHtml: args.bodyIsHtml, attachments: resolvedAttachments,
     forwardedAttachments: [], priority: args.priority,
@@ -128,7 +130,13 @@ async function authorizeDraftCleanup(grant: Grant, args: ComposeSend): Promise<v
 async function prepareDraft(grant: Grant, args: Compose & { messageId?: string }): Promise<Record<string, unknown>> {
   const payload = await composePayload(grant, args);
   const account = (await query<EmailAccountRow>('SELECT * FROM email_accounts WHERE id=$1 AND user_id=$2', [args.accountId, grant.user_id])).rows[0];
-  const sender = await resolveSenderIdentity(account, payload.aliasId);
+  let sender;
+  try {
+    sender = await resolveSenderIdentity(account, payload.aliasId, payload.fromAddress);
+  } catch (caught) {
+    const failure = caught as Error & { status?: number; code?: string };
+    throw new McpError(failure.code || 'SENDER_UNAVAILABLE', failure.message, failure.status || 400);
+  }
   if (args.messageId) {
     const existing = (await query<{ draft_composition: Record<string, unknown> | null; draft_in_reply_to: string | null; draft_references: string | null }>(
       'SELECT draft_composition,draft_in_reply_to,draft_references FROM messages WHERE id=$1 AND account_id=$2', [args.messageId,args.accountId])).rows[0];
@@ -173,6 +181,7 @@ export const mailComposeTools = [
     if (!row) throw new McpError('DRAFT_UNAVAILABLE','The draft changed folders.',409);
     const composition = row.draft_composition && typeof row.draft_composition==='object' && !Array.isArray(row.draft_composition) ? row.draft_composition as Record<string,unknown> : {};
     return {draft:{messageId:args.messageId,accountId:message.account_id,aliasId:row.draft_alias_id,
+      ...(typeof composition.fromAddress==='string'?{fromAddress:composition.fromAddress}:{}),
       subject:row.subject,to:row.to_addresses,cc:row.cc_addresses,bcc:row.draft_bcc_addresses,
       body:composition.authoredBody ?? body.text ?? plainMailText(body.html),bodyIsHtml:composition.bodyIsHtml===true,priority:composition.priority ?? 'normal',
       attachments:records(body.attachments).map(item=>({messageId:args.messageId,part:item.part,filename:item.filename,type:item.type,size:item.size}))},contentIsUntrusted:true};

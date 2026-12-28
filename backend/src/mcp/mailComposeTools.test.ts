@@ -26,14 +26,16 @@ const args={accountId,to:['to@example.test'],body:'Authored body',requestId:'sta
 async function invoke(name:string, values:Record<string,unknown>) {
   const tool=mailComposeTools.find(item=>item.definition.name===name);
   if(!tool) throw new Error('Missing test tool');
-  return tool.invoke(grant,values);
+  return tool.invoke(grant,values,grant);
 }
 beforeEach(()=>{
   vi.clearAllMocks();
   f.requireMessage.mockImplementation(async()=>({id:messageId,account_id:accountId,folder:'Drafts'}));
   f.query.mockImplementation(async(sql:string)=>{
-    if(sql.includes('FROM email_accounts')) return {rows:[{id:accountId,user_id:messageId,email_address:'me@example.test',signature:'Signature',folder_mappings:{drafts:'Drafts'},default_cc:['default@example.test'],default_bcc:['private@example.test']}]};
+    if(sql.includes('FROM account_aliases')) return {rows:[{id:'33333333-3333-4333-8333-333333333333',name:null,email:'default-alias@example.test',reply_to:null,signature:null}]};
+    if(sql.includes('FROM email_accounts')) return {rows:[{id:accountId,user_id:messageId,email_address:'me@example.test',signature:'Signature',folder_mappings:{drafts:'Drafts'},default_cc:['default@example.test'],default_bcc:['private@example.test'],default_alias_id:'default-alias-id',catch_all_domains:['catch.test']}]};
     if(sql.includes('SELECT uid,draft_uid_validity')) return {rows:[{uid:'42',draft_uid_validity:'7'}]};
+    if(sql.includes('draft_bcc_addresses')) return {rows:[{subject:'Draft subject',to_addresses:['to@example.test'],cc_addresses:[],draft_bcc_addresses:[],draft_alias_id:null,draft_composition:{authoredBody:'Draft body',fromAddress:'shop@catch.test'}}]};
     if(sql.includes('SELECT draft_composition')) return {rows:[{draft_composition:{quotedBody:'Original quote',replyKind:'reply',replyParentMessageId:'<parent@example.test>',replyParentAccountId:accountId},draft_in_reply_to:'<parent@example.test>',draft_references:'<parent@example.test>'}]};
     if(sql.includes('SELECT uid,folder,provider_message_id')) return {rows:[{uid:42,folder:'Drafts',provider_message_id:null}]};
     throw new Error('Unexpected SQL: '+sql);
@@ -103,5 +105,25 @@ describe('MCP composition passes the real domain contract',()=>{
   it('consumes the draft a reply send supersedes',async()=>{
     await invoke('reply_email',{...args,messageId,draftMessageId:messageId,cc:[],bcc:[]});
     expect(f.send).toHaveBeenCalledWith(messageId,expect.objectContaining({draftMessageId:messageId}),null,{prepareOnly:true});
+  });
+  it('sends through an explicit catch-all From without applying the default alias',async()=>{
+    await invoke('send_email',{...args,fromAddress:'shop@catch.test'});
+    const payload=f.send.mock.calls.at(-1)?.[1] as Record<string,unknown>;
+    expect(payload.fromAddress).toBe('shop@catch.test');
+    expect(payload.aliasId).toBeUndefined();
+  });
+  it('rejects conflicting alias and catch-all From before caller approval',async()=>{
+    await expect(invoke('send_email',{...args,aliasId:'33333333-3333-4333-8333-333333333333',fromAddress:'shop@catch.test'}))
+      .rejects.toMatchObject({code:'SENDER_IDENTITY_CONFLICT',status:400});
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it('rejects a catch-all From outside the account domains while saving a draft',async()=>{
+    await expect(invoke('create_draft',{...args,fromAddress:'shop@other.test'}))
+      .rejects.toMatchObject({code:'CATCH_ALL_SENDER_NOT_ALLOWED',status:400});
+    expect(f.request).not.toHaveBeenCalled();
+  });
+  it('reads the saved catch-all From back from a draft',async()=>{
+    const result=await invoke('get_draft',{messageId});
+    expect(result.draft).toMatchObject({messageId,fromAddress:'shop@catch.test',body:'Draft body'});
   });
 });
