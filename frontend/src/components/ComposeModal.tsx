@@ -38,7 +38,7 @@ import { normalizeMailbox, partitionRejectedRecipients } from '../utils/retryRec
 import { postSendRefreshManager } from '../utils/postSendRefresh.ts';
 import { DefaultRecipients, defaultRecipientsForSender, type RecipientField } from '../utils/defaultRecipients.ts';
 import { initialComposeSender } from '../utils/composeSender.ts';
-import { allowedCatchAllDomains, validateCatchAllSenderAddress } from '../utils/catchAllSenders.ts';
+import { composeSenderRequest, resolveComposeSender, resolveComposeSenderValue } from '../utils/catchAllSenders.ts';
 
 const ComposeAttachmentPreview = lazy(() => import('./attachments/ComposeAttachmentPreview.tsx'));
 
@@ -406,34 +406,16 @@ export default function ComposeModal() {
   });
   if (initialFromRef.current === null) initialFromRef.current = fromValue;
 
-  const resolveFrom = (val: string | null | undefined) => {
-    if (!val) return { accountId: '', aliasId: null, fromAddress: null };
-    if (val.startsWith('alias:')) {
-      const parts = val.split(':');
-      return { aliasId: parts[1], accountId: parts[2], fromAddress: null };
-    }
-    if (val.startsWith('catchall:')) {
-      const end = val.lastIndexOf(':');
-      if (end > 'catchall:'.length) {
-        return { accountId: val.slice(end + 1), aliasId: null, fromAddress: val.slice('catchall:'.length, end) };
-      }
-      return { accountId: '', aliasId: null, fromAddress: null };
-    }
-    return { accountId: val.replace('account:', ''), aliasId: null, fromAddress: null };
-  };
-
-  const fromResolved = resolveFrom(fromValue);
+  const resolveFrom = resolveComposeSenderValue;
+  const senderResolution = resolveComposeSender(fromValue, accounts, customFrom.length > 0);
+  const fromResolved = senderResolution.value;
   const fromAccount = accounts.find(a => a.id === fromResolved.accountId);
-  const fromCatchAllDomains = allowedCatchAllDomains(fromAccount);
-  const customFromValidation = fromResolved.fromAddress !== null
-    ? validateCatchAllSenderAddress(fromResolved.fromAddress, fromCatchAllDomains)
-    : null;
-  const customFromError = customFromValidation && !('address' in customFromValidation)
-    ? t(customFromValidation.error === 'domain' ? 'compose.fromDomainNotAllowed' : 'compose.fromInvalidAddress')
+  const customFromError = senderResolution.validationError
+    ? t(senderResolution.validationError === 'domain' ? 'compose.fromDomainNotAllowed' : 'compose.fromInvalidAddress')
     : '';
-  const resolvedFromAddress = customFromValidation && 'address' in customFromValidation ? customFromValidation.address : null;
-  const showCustomFrom = fromCatchAllDomains.length > 0 || customFrom.length > 0 || fromResolved.fromAddress !== null;
-  const senderBaseKey = fromResolved.fromAddress !== null ? `account:${fromResolved.accountId}` : fromValue;
+  const resolvedFromAddress = senderResolution.fromAddress;
+  const showCustomFrom = senderResolution.showCustomInput;
+  const senderBaseKey = senderResolution.scopeKey;
 
   const renderFromOptions = () => (
     <>
@@ -1118,7 +1100,7 @@ export default function ComposeModal() {
 
   /** Capture the complete queued payload, including attachment bytes and explicit sender identity. */
   const buildMessage = () => {
-    const { accountId, aliasId } = resolveFrom(fromValue);
+    const senderRequest = composeSenderRequest(fromValue, accounts);
     const toFinal = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])];
     const ccFinal = [...ccChips, ...(ccInput.trim() ? [ccInput.trim()] : [])];
     const bccFinal = [...bccChips, ...(bccInput.trim() ? [bccInput.trim()] : [])];
@@ -1126,9 +1108,7 @@ export default function ComposeModal() {
     const signatureToSend = plaintextCompose ? plainSig : signatureContentRef.current;
     const hasSignatureOverride = shouldIncludeSignatureOverride(signatureToSend, hasPersistedSignature, fromSignature);
     return {
-        accountId,
-        ...(aliasId ? { aliasId } : {}),
-        ...(resolvedFromAddress ? { fromAddress: resolvedFromAddress } : {}),
+        ...senderRequest,
         // The saved draft this send supersedes. The backend consumes the provider draft
         // and its local rows once delivery is confirmed, so no draft survives the message
         // it became — including sends routed through the undo/scheduled queue or a merge,

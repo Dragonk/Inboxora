@@ -91,7 +91,7 @@ both packages.
 
 - Full backend suite: 5201 passed, 882 skipped (PostgreSQL integration suites skip without a test
   database), plus backend type checking, ESLint and a clean production audit.
-- Full frontend suite (4237 tests), frontend type checking, ESLint, the translation completeness
+- Full frontend suite (4239 tests), frontend type checking, ESLint, the translation completeness
   gate (2732 tests across all ten locales) and a production build.
 - Android `:app:testDebugUnitTest --offline` passed, including the compatibility-asset test (asset
   API markers, plugin asset loading and document-start injection wiring).

@@ -13,6 +13,7 @@ import { conversationApi } from '../utils/conversationApi.ts';
 import { useWebSocket } from '../hooks/useWebSocket.ts';
 import { useBackLayer, useBackNavigation } from '../hooks/useBackNavigation.ts';
 import { useMobile } from '../hooks/useMobile.ts';
+import { useNativeBridgeReady } from '../hooks/useNativeBridgeReady.ts';
 import { useMobileDrawerGesture } from '../hooks/useMobileDrawerGesture.ts';
 import { useZoomedViewportPan } from '../hooks/useZoomedViewportPan.ts';
 import { useCompactLayout } from '../hooks/useCompactLayout.ts';
@@ -168,16 +169,7 @@ function MailApp() {
   const [nativeThreadId, setNativeThreadId] = useState<string | null>(null);
   const [nativeFolder, setNativeFolder] = useState<string | null>(null);
   const [nativeThreadUnavailable, setNativeThreadUnavailable] = useState(false);
-  const [hasNativeBridge, setHasNativeBridge] = useState(() => Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.()));
-
-  useEffect(() => {
-    const refreshNativeBridge = () => {
-      setHasNativeBridge(Boolean(window.inboxoraNative || window.Capacitor?.isNativePlatform?.()));
-    };
-    refreshNativeBridge();
-    window.addEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
-    return () => window.removeEventListener('inboxora:native-bridge-ready', refreshNativeBridge);
-  }, []);
+  const hasNativeBridge = useNativeBridgeReady();
   const fallbackMarkReadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedMessageIdRef = useRef(selectedMessageId);
   useEffect(() => { selectedMessageIdRef.current = selectedMessageId; }, [selectedMessageId]);

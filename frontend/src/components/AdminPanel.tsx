@@ -4,7 +4,7 @@ import { Switch as SettingSwitch, IconButton as AccountIconButton } from './acco
 import { DavAccountsList, DavAccountEditor, type DavAccount } from './accountUi/DavAccounts.tsx';
 import MailIndexDiagnostics from './accountUi/MailIndexDiagnostics.tsx';
 import { splitDefaultRecipients } from '../utils/defaultRecipients.ts';
-import { parseCatchAllDomainsInput } from '../utils/catchAllSenders.ts';
+import { catchAllDomainsForSave } from '../utils/catchAllSenders.ts';
 import StorageRetentionSettings from './StorageRetentionSettings.tsx';
 import MailPrefetchSettings from './MailPrefetchSettings.tsx';
 import UndoSendSettings from './UndoSendSettings.tsx';
@@ -256,17 +256,14 @@ function AccountForm({ initial = undefined, onSave, onCancel, onReload, onComple
       setError(t('admin.accounts.errorPasswordRequired'));
       return;
     }
-    let catchAllDomainsValue: string[] = [];
-    if (catchAllEnabled) {
-      const parsed = parseCatchAllDomainsInput(catchAllDomains);
-      if ('error' in parsed || !parsed.domains.length) {
-        setError(t(!('error' in parsed) || parsed.error === 'invalid'
-          ? 'admin.accounts.catchAllInvalid'
-          : 'admin.accounts.catchAllTooMany'));
-        return;
-      }
-      catchAllDomainsValue = parsed.domains;
+    const catchAll = catchAllDomainsForSave(catchAllEnabled, catchAllDomains);
+    if ('error' in catchAll) {
+      setError(t(catchAll.error === 'invalid'
+        ? 'admin.accounts.catchAllInvalid'
+        : 'admin.accounts.catchAllTooMany'));
+      return;
     }
+    const catchAllDomainsValue = catchAll.domains;
     setSaving(true);
     setError('');
     try {

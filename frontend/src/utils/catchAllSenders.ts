@@ -65,3 +65,93 @@ export function validateCatchAllSenderAddress(
   if (!allowed.includes(domain)) return { error: 'domain' };
   return { address };
 }
+
+export interface ComposeSenderAccount {
+  id: string;
+  catch_all_domains?: unknown;
+}
+
+export interface ComposeSenderValue {
+  accountId: string;
+  aliasId: string | null;
+  fromAddress: string | null;
+}
+
+/** Parse a compose From selection value (`account:`, `alias:`, or `catchall:`). */
+export function resolveComposeSenderValue(value: string | null | undefined): ComposeSenderValue {
+  if (!value) return { accountId: '', aliasId: null, fromAddress: null };
+  if (value.startsWith('alias:')) {
+    const parts = value.split(':');
+    return { aliasId: parts[1], accountId: parts[2], fromAddress: null };
+  }
+  if (value.startsWith('catchall:')) {
+    const end = value.lastIndexOf(':');
+    if (end > 'catchall:'.length) {
+      return {
+        accountId: value.slice(end + 1),
+        aliasId: null,
+        fromAddress: value.slice('catchall:'.length, end),
+      };
+    }
+    return { accountId: '', aliasId: null, fromAddress: null };
+  }
+  return { accountId: value.replace('account:', ''), aliasId: null, fromAddress: null };
+}
+
+export interface ComposeSenderResolution {
+  value: ComposeSenderValue;
+  domains: string[];
+  validationError: 'invalid' | 'domain' | null;
+  fromAddress: string | null;
+  showCustomInput: boolean;
+  scopeKey: string;
+}
+
+/** Resolve the live catch-all sender selection shown and submitted by the composer. */
+export function resolveComposeSender(
+  fromValue: string,
+  accounts: ReadonlyArray<ComposeSenderAccount>,
+  hasCustomInput = false,
+): ComposeSenderResolution {
+  const value = resolveComposeSenderValue(fromValue);
+  const account = accounts.find(candidate => candidate.id === value.accountId);
+  const domains = allowedCatchAllDomains(account);
+  const validation = value.fromAddress !== null
+    ? validateCatchAllSenderAddress(value.fromAddress, domains)
+    : null;
+  const validationError = validation && !('address' in validation) ? validation.error : null;
+  const fromAddress = validation && 'address' in validation ? validation.address : null;
+  return {
+    value,
+    domains,
+    validationError,
+    fromAddress,
+    showCustomInput: domains.length > 0 || hasCustomInput || value.fromAddress !== null,
+    scopeKey: value.fromAddress !== null ? `account:${value.accountId}` : fromValue,
+  };
+}
+
+/** Build the sender fields submitted by a compose or draft request. */
+export function composeSenderRequest(
+  fromValue: string,
+  accounts: ReadonlyArray<ComposeSenderAccount>,
+): { accountId: string; aliasId?: string; fromAddress?: string } {
+  const resolved = resolveComposeSender(fromValue, accounts);
+  return {
+    accountId: resolved.value.accountId,
+    ...(resolved.value.aliasId ? { aliasId: resolved.value.aliasId } : {}),
+    ...(resolved.fromAddress ? { fromAddress: resolved.fromAddress } : {}),
+  };
+}
+
+/** Persist catch-all domains only while the account switch is enabled. */
+export function catchAllDomainsForSave(
+  enabled: boolean,
+  input: string,
+): { domains: string[] } | { error: 'invalid' | 'tooMany' } {
+  if (!enabled) return { domains: [] };
+  const parsed = parseCatchAllDomainsInput(input);
+  if ('error' in parsed) return parsed;
+  if (!parsed.domains.length) return { error: 'invalid' };
+  return { domains: parsed.domains };
+}
